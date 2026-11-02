@@ -1,0 +1,684 @@
+//! Remote client (spec.md "Remote access and execution", "Cache design —
+//! Correctness-first access").
+//!
+//! Read path: cached objects are sent along with their edition; the server
+//! resolves within its transaction snapshot and answers with either an
+//! edition certificate (cache valid; no payload crosses the wire) or the
+//! authoritative value. The cache is pruned from committed change batches —
+//! own commits prune immediately; `refreshChanges()` replays the ordered
+//! durable change stream and detects gaps and incarnation changes.
+
+const std = @import("std");
+const net = @import("net.zig");
+const protocol = @import("protocol.zig");
+const transaction_mod = @import("../transaction/transaction.zig");
+
+pub const Error = anyerror;
+
+pub const ChangeBatch = struct {
+    sequence: u64,
+    incarnation: u64,
+    schema_epoch: u64,
+    changed_serials: []u64,
+    deleted_serials: []u64,
+    changed_collections: []u64,
+    roots_changed: bool,
+};
+
+const CacheEntry = struct {
+    edition: u64,
+    payload: []const u8, // arena-owned
+};
+
+pub const Client = struct {
+    alloc: std.mem.Allocator,
+    conn: net.Conn,
+    database_id: [16]u8,
+    incarnation: u64,
+    schema_epoch: u64,
+    session_id: [16]u8,
+    next_request_id: u64 = 1,
+    arena_state: std.heap.ArenaAllocator,
+    /// Decoded-object cache keyed by serial (INV-07/08: entries are
+    /// immutable; refresh replaces, never rewrites).
+    cache: std.AutoHashMapUnmanaged(u64, CacheEntry) = .empty,
+    /// Last change sequence applied to the cache.
+    last_change_seq: u64 = 0,
+    coherent: bool = true,
+    /// Writes staged by open remote transactions (serial -> txn_id), used
+    /// to prune this client's own cache on commit/abort.
+    pending_writes: std.AutoHashMapUnmanaged(u64, u64) = .empty,
+    /// Wire statistics (diagnostics; "Remote batched reads" evaluation).
+    stats: struct { round_trips: u64 = 0, bytes_sent: u64 = 0, bytes_received: u64 = 0 } = .{},
+
+    /// Connect and open an authenticated session.
+    pub fn connect(alloc: std.mem.Allocator, host: []const u8, port: u16, token: [16]u8) !*Client {
+        const conn = try net.Conn.open(host, port);
+        errdefer conn.close();
+        const self = try alloc.create(Client);
+        errdefer alloc.destroy(self);
+        self.* = .{
+            .alloc = alloc,
+            .conn = conn,
+            .database_id = undefined,
+            .incarnation = 0,
+            .schema_epoch = 0,
+            .session_id = undefined,
+            .arena_state = std.heap.ArenaAllocator.init(alloc),
+        };
+        errdefer self.arena_state.deinit();
+
+        var enc = protocol.Encoder.init();
+        const a = self.arena_state.allocator();
+        try protocol.encodeRequestHeader(&enc, a, .{
+            .database_id = @splat(0),
+            .incarnation = 0,
+            .session_id = @splat(0),
+            .request_id = 0,
+            .op = .open_session,
+        });
+        try enc.id16(a, token);
+        const reply = try self.roundTrip(enc.buf.items);
+        defer a.free(reply);
+        var dec = protocol.Decoder.init(reply);
+        const parsed = try protocol.decodeResponseHeader(&dec);
+        if (parsed.header.status != .ok) return protocol.errorFor(parsed.header.status);
+        self.session_id = try dec.id16(); // server-assigned
+        self.database_id = try dec.id16();
+        self.incarnation = try dec.u64v();
+        self.schema_epoch = try dec.u64v();
+        _ = try dec.u64v(); // current commit seq
+        self.last_change_seq = 0;
+        return self;
+    }
+
+    pub fn close(self: *Client) void {
+        self.cache.deinit(self.arena_state.allocator());
+        self.pending_writes.deinit(self.arena_state.allocator());
+        self.arena_state.deinit();
+        self.conn.close();
+        self.alloc.destroy(self);
+    }
+
+    /// One request/response exchange. The reply buffer is arena-owned;
+    /// free it with the client arena when done.
+    fn roundTrip(self: *Client, request_bytes: []const u8) ![]u8 {
+        self.stats.round_trips += 1;
+        self.stats.bytes_sent += request_bytes.len + 4;
+        var len_buf: [4]u8 = undefined;
+        std.mem.writeInt(u32, &len_buf, @intCast(request_bytes.len), .little);
+        try self.conn.sendAll(&len_buf);
+        try self.conn.sendAll(request_bytes);
+
+        try self.conn.recvAll(&len_buf);
+        const len = std.mem.readInt(u32, &len_buf, .little);
+        if (len == 0 or len > protocol.max_frame_len) return error.ProtocolMismatch;
+        const a = self.arena_state.allocator();
+        const reply = try a.alloc(u8, len);
+        errdefer a.free(reply);
+        try self.conn.recvAll(reply);
+        self.stats.bytes_received += len + 4;
+        return reply;
+    }
+
+    fn beginRequest(self: *Client, enc: *protocol.Encoder, op: protocol.Op) !void {
+        const a = self.arena_state.allocator();
+        try protocol.encodeRequestHeader(enc, a, .{
+            .database_id = self.database_id,
+            .incarnation = self.incarnation,
+            .session_id = self.session_id,
+            .request_id = self.next_request_id,
+            .op = op,
+        });
+    }
+
+    fn request(self: *Client, op: protocol.Op, body: []const u8) ![]u8 {
+        const a = self.arena_state.allocator();
+        var enc = protocol.Encoder.init();
+        try self.beginRequest(&enc, op);
+        try enc.buf.appendSlice(a, body);
+        const request_id = self.next_request_id;
+        self.next_request_id += 1;
+
+        const reply = try self.roundTrip(enc.buf.items);
+        var dec = protocol.Decoder.init(reply);
+        const parsed = try protocol.decodeResponseHeader(&dec);
+        if (parsed.header.status != .ok) return protocol.errorFor(parsed.header.status);
+        if (parsed.header.request_id != request_id) return error.ProtocolMismatch;
+        // Return just the body (still arena-owned).
+        return reply[dec.pos..];
+    }
+
+    // ---- remote transactions -----------------------------------------------
+
+    pub const RemoteTxn = struct {
+        client: *Client,
+        txn_id: u64,
+        snapshot_seq: u64,
+        mode: transaction_mod.Mode,
+
+        /// Stage an object creation; returns the server-allocated serial.
+        pub fn create(self: RemoteTxn, class_id: u64, layout_version: u32, payload: []const u8) !u64 {
+            const a = self.client.arena_state.allocator();
+            var enc = protocol.Encoder.init();
+            try enc.u64v(a, self.txn_id);
+            try enc.u64v(a, class_id);
+            try enc.u32v(a, layout_version);
+            try enc.bytes(a, payload);
+            const body = try self.client.request(.create_object, enc.buf.items);
+            var dec = protocol.Decoder.init(body);
+            const serial = try dec.u64v();
+            try self.client.pending_writes.put(self.client.arena_state.allocator(), serial, self.txn_id);
+            return serial;
+        }
+
+        pub fn update(self: RemoteTxn, serial: u64, class_id: u64, layout_version: u32, payload: []const u8) !void {
+            const a = self.client.arena_state.allocator();
+            var enc = protocol.Encoder.init();
+            try enc.u64v(a, self.txn_id);
+            try enc.u64v(a, serial);
+            try enc.u64v(a, class_id);
+            try enc.u32v(a, layout_version);
+            try enc.bytes(a, payload);
+            _ = try self.client.request(.update_object, enc.buf.items);
+            try self.client.pending_writes.put(a, serial, self.txn_id);
+        }
+
+        pub fn delete(self: RemoteTxn, serial: u64) !void {
+            const a = self.client.arena_state.allocator();
+            var enc = protocol.Encoder.init();
+            try enc.u64v(a, self.txn_id);
+            try enc.u64v(a, serial);
+            _ = try self.client.request(.delete_object, enc.buf.items);
+            try self.client.pending_writes.put(a, serial, self.txn_id);
+        }
+
+        pub const ReadResult = struct {
+            edition: u64,
+            /// Borrowed from the client arena; valid until `client.close()`
+            /// or cache refresh of this object.
+            payload: []const u8,
+        };
+
+        /// Read one object through the snapshot-aware cache: the cached
+        /// edition is validated by the server inside this transaction's
+        /// snapshot (certificate) or replaced with the snapshot value.
+        pub fn read(self: RemoteTxn, serial: u64) !ReadResult {
+            const a = self.client.arena_state.allocator();
+            var enc = protocol.Encoder.init();
+            try enc.u64v(a, self.txn_id);
+            try enc.u32v(a, 1);
+            try enc.u64v(a, serial);
+            if (self.client.cache.get(serial)) |entry| {
+                try enc.u8v(a, 1);
+                try enc.u64v(a, entry.edition);
+            } else {
+                try enc.u8v(a, 0);
+            }
+            const body = try self.client.request(.read_objects, enc.buf.items);
+            var dec = protocol.Decoder.init(body);
+            const count = try dec.u32v();
+            if (count != 1) return error.ProtocolMismatch;
+            const got_serial = try dec.u64v();
+            if (got_serial != serial) return error.ProtocolMismatch;
+            const kind = try dec.u8v();
+            const edition = try dec.u64v();
+            const payload = try dec.bytes();
+            if (kind == 2) return error.NotFound; // absent in this snapshot
+            if (kind == 0) {
+                // Certificate: the cached copy is valid for this snapshot.
+                const entry = self.client.cache.get(serial) orelse return error.ProtocolMismatch;
+                return .{ .edition = entry.edition, .payload = entry.payload };
+            }
+            // Value: replace the cache entry (immutable swap, INV-08).
+            const owned = try self.client.arena_state.allocator().dupe(u8, payload);
+            try self.client.cache.put(a, serial, .{ .edition = edition, .payload = owned });
+            return .{ .edition = edition, .payload = owned };
+        }
+
+        pub const BatchEntry = struct {
+            serial: u64,
+            present: bool,
+            edition: u64,
+            /// Borrowed; VALUE entries are arena-duplicated and cached.
+            payload: []const u8,
+        };
+
+        /// Batched read: one round trip for N objects, each validated
+        /// against the client cache with edition certificates.
+        pub fn readBatch(self: RemoteTxn, serials: []const u64) ![]BatchEntry {
+            if (serials.len == 0) return &.{};
+            if (serials.len > 4096) return error.ProtocolMismatch;
+            const a = self.client.arena_state.allocator();
+            var enc = protocol.Encoder.init();
+            try enc.u64v(a, self.txn_id);
+            try enc.u32v(a, @intCast(serials.len));
+            for (serials) |serial| {
+                try enc.u64v(a, serial);
+                if (self.client.cache.get(serial)) |entry| {
+                    try enc.u8v(a, 1);
+                    try enc.u64v(a, entry.edition);
+                } else {
+                    try enc.u8v(a, 0);
+                }
+            }
+            const body = try self.client.request(.read_objects, enc.buf.items);
+            var dec = protocol.Decoder.init(body);
+            const count = try dec.u32v();
+            if (count != serials.len) return error.ProtocolMismatch;
+            const out = try a.alloc(BatchEntry, count);
+            for (0..count) |i| {
+                const serial = try dec.u64v();
+                const kind = try dec.u8v();
+                const edition = try dec.u64v();
+                const payload = try dec.bytes();
+                out[i] = .{ .serial = serial, .present = kind != 2, .edition = edition, .payload = &.{} };
+                if (kind == 2) continue;
+                if (kind == 0) {
+                    const entry = self.client.cache.get(serial) orelse return error.ProtocolMismatch;
+                    out[i].payload = entry.payload;
+                } else {
+                    const owned = try self.client.arena_state.allocator().dupe(u8, payload);
+                    try self.client.cache.put(a, serial, .{ .edition = edition, .payload = owned });
+                    out[i].payload = owned;
+                }
+            }
+            return out;
+        }
+
+        /// Registered server execution: invoke a pre-registered method
+        /// inside this transaction. Returns the method's output payload.
+        pub fn executeMethod(self: RemoteTxn, method_id: u32, input: []const u8) ![]const u8 {
+            const a = self.client.arena_state.allocator();
+            var enc = protocol.Encoder.init();
+            try enc.u64v(a, self.txn_id);
+            try enc.u32v(a, method_id);
+            try enc.bytes(a, input);
+            const body = try self.client.request(.execute_method, enc.buf.items);
+            var dec = protocol.Decoder.init(body);
+            return try dec.bytes();
+        }
+
+        // ---- raw collections / inverses / member keys ---------------------
+
+        pub fn createSet(self: RemoteTxn, element_class_id: u64) !u64 {
+            const a = self.client.arena_state.allocator();
+            var enc = protocol.Encoder.init();
+            try enc.u64v(a, self.txn_id);
+            try enc.u8v(a, 0);
+            try enc.u64v(a, element_class_id);
+            const body = try self.client.request(.create_collection, enc.buf.items);
+            var dec = protocol.Decoder.init(body);
+            return dec.u64v();
+        }
+
+        pub fn createDict(self: RemoteTxn, element_class_id: u64, key_kind: u8, unique: bool) !u64 {
+            const a = self.client.arena_state.allocator();
+            var enc = protocol.Encoder.init();
+            try enc.u64v(a, self.txn_id);
+            try enc.u8v(a, 1);
+            try enc.u64v(a, element_class_id);
+            try enc.u8v(a, key_kind);
+            try enc.u8v(a, if (unique) 1 else 0);
+            const body = try self.client.request(.create_collection, enc.buf.items);
+            var dec = protocol.Decoder.init(body);
+            return dec.u64v();
+        }
+
+        pub fn deleteCollection(self: RemoteTxn, coll: u64) !void {
+            const a = self.client.arena_state.allocator();
+            var enc = protocol.Encoder.init();
+            try enc.u64v(a, self.txn_id);
+            try enc.u64v(a, coll);
+            _ = try self.client.request(.delete_collection, enc.buf.items);
+        }
+
+        pub fn setAdd(self: RemoteTxn, coll: u64, member: u64) !void {
+            const a = self.client.arena_state.allocator();
+            var enc = protocol.Encoder.init();
+            try enc.u64v(a, self.txn_id);
+            try enc.u64v(a, coll);
+            try enc.u64v(a, member);
+            _ = try self.client.request(.set_add, enc.buf.items);
+        }
+
+        pub fn setRemove(self: RemoteTxn, coll: u64, member: u64) !void {
+            const a = self.client.arena_state.allocator();
+            var enc = protocol.Encoder.init();
+            try enc.u64v(a, self.txn_id);
+            try enc.u64v(a, coll);
+            try enc.u64v(a, member);
+            _ = try self.client.request(.set_remove, enc.buf.items);
+        }
+
+        pub fn setContains(self: RemoteTxn, coll: u64, member: u64) !bool {
+            const a = self.client.arena_state.allocator();
+            var enc = protocol.Encoder.init();
+            try enc.u64v(a, self.txn_id);
+            try enc.u64v(a, coll);
+            try enc.u64v(a, member);
+            const body = try self.client.request(.set_contains, enc.buf.items);
+            var dec = protocol.Decoder.init(body);
+            return (try dec.u8v()) != 0;
+        }
+
+        pub fn setMembers(self: RemoteTxn, coll: u64) ![]u64 {
+            const a = self.client.arena_state.allocator();
+            var enc = protocol.Encoder.init();
+            try enc.u64v(a, self.txn_id);
+            try enc.u64v(a, coll);
+            const body = try self.client.request(.set_members, enc.buf.items);
+            var dec = protocol.Decoder.init(body);
+            const count = try dec.u32v();
+            const out = try a.alloc(u64, count);
+            for (out) |*m| m.* = try dec.u64v();
+            return out;
+        }
+
+        pub fn dictPut(self: RemoteTxn, coll: u64, key_bytes: []const u8, member: u64) !void {
+            const a = self.client.arena_state.allocator();
+            var enc = protocol.Encoder.init();
+            try enc.u64v(a, self.txn_id);
+            try enc.u64v(a, coll);
+            try enc.bytes(a, key_bytes);
+            try enc.u64v(a, member);
+            _ = try self.client.request(.dict_put, enc.buf.items);
+        }
+
+        pub fn dictRemove(self: RemoteTxn, coll: u64, key_bytes: []const u8) !void {
+            const a = self.client.arena_state.allocator();
+            var enc = protocol.Encoder.init();
+            try enc.u64v(a, self.txn_id);
+            try enc.u64v(a, coll);
+            try enc.bytes(a, key_bytes);
+            _ = try self.client.request(.dict_remove, enc.buf.items);
+        }
+
+        pub fn dictGet(self: RemoteTxn, coll: u64, key_bytes: []const u8) !?u64 {
+            const a = self.client.arena_state.allocator();
+            var enc = protocol.Encoder.init();
+            try enc.u64v(a, self.txn_id);
+            try enc.u64v(a, coll);
+            try enc.bytes(a, key_bytes);
+            const body = try self.client.request(.dict_get, enc.buf.items);
+            var dec = protocol.Decoder.init(body);
+            if ((try dec.u8v()) == 0) return null;
+            return try dec.u64v();
+        }
+
+        pub const RawEntry = struct { key: []const u8, member: u64 };
+
+        pub fn dictEntries(self: RemoteTxn, coll: u64) ![]RawEntry {
+            const a = self.client.arena_state.allocator();
+            var enc = protocol.Encoder.init();
+            try enc.u64v(a, self.txn_id);
+            try enc.u64v(a, coll);
+            const body = try self.client.request(.dict_entries, enc.buf.items);
+            var dec = protocol.Decoder.init(body);
+            const count = try dec.u32v();
+            const out = try a.alloc(RawEntry, count);
+            for (out) |*e| {
+                const key = try dec.bytes();
+                e.* = .{ .key = try a.dupe(u8, key), .member = try dec.u64v() };
+            }
+            return out;
+        }
+
+        pub fn inverseOf(self: RemoteTxn, rel_id: u32, target: u64) ![]u64 {
+            const a = self.client.arena_state.allocator();
+            var enc = protocol.Encoder.init();
+            try enc.u64v(a, self.txn_id);
+            try enc.u32v(a, rel_id);
+            try enc.u64v(a, target);
+            const body = try self.client.request(.inverse_of, enc.buf.items);
+            var dec = protocol.Decoder.init(body);
+            const count = try dec.u32v();
+            const out = try a.alloc(u64, count);
+            for (out) |*m| m.* = try dec.u64v();
+            return out;
+        }
+
+        pub fn mkEntries(self: RemoteTxn, rel_id: u32, owner: u64) ![]RawEntry {
+            const a = self.client.arena_state.allocator();
+            var enc = protocol.Encoder.init();
+            try enc.u64v(a, self.txn_id);
+            try enc.u32v(a, rel_id);
+            try enc.u64v(a, owner);
+            const body = try self.client.request(.mk_entries, enc.buf.items);
+            var dec = protocol.Decoder.init(body);
+            const count = try dec.u32v();
+            const out = try a.alloc(RawEntry, count);
+            for (out) |*e| {
+                const key = try dec.bytes();
+                e.* = .{ .key = try a.dupe(u8, key), .member = try dec.u64v() };
+            }
+            return out;
+        }
+
+        pub const RootRecord = struct { serial: u64, class_id: u64 };
+
+        pub fn getRoot(self: RemoteTxn, name: []const u8) !?RootRecord {
+            const a = self.client.arena_state.allocator();
+            var enc = protocol.Encoder.init();
+            try enc.u64v(a, self.txn_id);
+            try enc.bytes(a, name);
+            const body = try self.client.request(.get_root, enc.buf.items);
+            var dec = protocol.Decoder.init(body);
+            const present = try dec.u8v();
+            if (present == 0) return null;
+            return .{ .serial = try dec.u64v(), .class_id = try dec.u64v() };
+        }
+
+        pub fn setRoot(self: RemoteTxn, name: []const u8, serial: u64, class_id: u64) !void {
+            const a = self.client.arena_state.allocator();
+            var enc = protocol.Encoder.init();
+            try enc.u64v(a, self.txn_id);
+            try enc.bytes(a, name);
+            try enc.u64v(a, serial);
+            try enc.u64v(a, class_id);
+            _ = try self.client.request(.set_root, enc.buf.items);
+        }
+
+        /// Commit; returns the same structured value semantics as the
+        /// embedded runtime. On `committed`, the client cache is pruned for
+        /// everything this transaction changed.
+        pub fn commit(self: RemoteTxn, request_key: ?transaction_mod.RequestKey) !transaction_mod.CommitResult {
+            const a = self.client.arena_state.allocator();
+            var enc = protocol.Encoder.init();
+            try enc.u64v(a, self.txn_id);
+            if (request_key) |key| {
+                try enc.u8v(a, 1);
+                try enc.id16(a, key.client_id);
+                try enc.id16(a, key.request_id);
+                try enc.u64v(a, key.request_seq);
+            } else {
+                try enc.u8v(a, 0);
+            }
+            const body = try self.client.request(.commit_transaction, enc.buf.items);
+            var dec = protocol.Decoder.init(body);
+            const kind = try dec.u8v();
+            if (kind == 0) {
+                const seq = try dec.u64v();
+                self.client.applyLocalCommit(self.txn_id, seq);
+                return .{ .committed = .{ .commit_sequence = seq } };
+            }
+            const code = try dec.u16v();
+            const serial = try dec.u64v();
+            const expected = try dec.u64v();
+            const found = try dec.u64v();
+            self.client.pruneTxn(self.txn_id);
+            return .{ .conflict = .{
+                .kind = protocol.conflictKindFromCode(@fromBackingInt(@intCast(code))),
+                .serial = serial,
+                .expected_edition = expected,
+                .found_edition = found,
+            } };
+        }
+
+        pub fn abort(self: RemoteTxn) !void {
+            const a = self.client.arena_state.allocator();
+            var enc = protocol.Encoder.init();
+            try enc.u64v(a, self.txn_id);
+            _ = try self.client.request(.abort_transaction, enc.buf.items);
+        }
+    };
+
+    fn pruneTxn(self: *Client, txn_id: u64) void {
+        // Remove cache entries for writes staged through this transaction.
+        // (Serials are tracked in pending_writes.)
+        var it = self.pending_writes.iterator();
+        while (it.next()) |e| {
+            if (e.value_ptr.* == txn_id) {
+                _ = self.cache.remove(e.key_ptr.*);
+            }
+        }
+    }
+
+    fn applyLocalCommit(self: *Client, txn_id: u64, seq: u64) void {
+        self.pruneTxn(txn_id);
+        if (seq > self.last_change_seq) self.last_change_seq = seq;
+    }
+
+    pub fn begin(self: *Client, mode: transaction_mod.Mode) !RemoteTxn {
+        const a = self.arena_state.allocator();
+        var enc = protocol.Encoder.init();
+        try enc.u8v(a, if (mode == .read_write) 1 else 0);
+        const body = try self.request(.begin_transaction, enc.buf.items);
+        var dec = protocol.Decoder.init(body);
+        const txn_id = try dec.u64v();
+        const snapshot_seq = try dec.u64v();
+        return .{ .client = self, .txn_id = txn_id, .snapshot_seq = snapshot_seq, .mode = mode };
+    }
+
+    /// Durable outcome lookup (INV-13: a lost response is not proof of
+    /// rollback).
+    pub fn lookupOutcome(self: *Client, client_id: [16]u8, request_id: [16]u8) !?u64 {
+        const a = self.arena_state.allocator();
+        var enc = protocol.Encoder.init();
+        try enc.id16(a, client_id);
+        try enc.id16(a, request_id);
+        const body = try self.request(.get_commit_outcome, enc.buf.items);
+        var dec = protocol.Decoder.init(body);
+        const present = try dec.u8v();
+        if (present == 0) return null;
+        return try dec.u64v();
+    }
+
+    /// Replay the ordered change stream after `last_change_seq`, prune the
+    /// cache, and detect gaps/incarnation changes (client state machine:
+    /// Coherent -> GapDetected -> Synchronising -> Coherent).
+    pub fn refreshChanges(self: *Client) !void {
+        const batches = try self.getChanges(self.last_change_seq);
+        defer batches.deinit(self.arena_state.allocator());
+        self.coherent = false; // GapDetected -> Synchronising
+        for (batches.items) |b| {
+            const gap = (self.last_change_seq != 0 and b.sequence != self.last_change_seq + 1) or
+                (self.last_change_seq == 0 and b.sequence > 1);
+            const incarnation_changed = b.incarnation != self.incarnation;
+            if (gap or incarnation_changed) {
+                // Missed invalidations cannot be reconstructed: drop the
+                // whole cache (mark untrusted) and resynchronise from
+                // authoritative validation.
+                self.cache.clearRetainingCapacity();
+                self.incarnation = b.incarnation;
+            }
+            self.last_change_seq = b.sequence;
+            for (b.changed_serials) |s| _ = self.cache.remove(s);
+            for (b.deleted_serials) |s| _ = self.cache.remove(s);
+        }
+        self.coherent = true; // Coherent again (cache trusted as of last seq)
+    }
+
+    /// Establish this session's change subscription; returns the starting
+    /// sequence (the current committed sequence).
+    pub fn subscribeChanges(self: *Client) !u64 {
+        const body = try self.request(.subscribe_changes, &.{});
+        var dec = protocol.Decoder.init(body);
+        return dec.u64v();
+    }
+
+    /// Long-poll the ordered change stream until new batches arrive or the
+    /// timeout elapses; prunes the client cache from the delivered batches.
+    pub fn pollChanges(self: *Client, timeout_ms: u32) !ChangeBatchList {
+        const a = self.arena_state.allocator();
+        var enc = protocol.Encoder.init();
+        try enc.u32v(a, timeout_ms);
+        const body = try self.request(.poll_changes, enc.buf.items);
+        var dec = protocol.Decoder.init(body);
+        const count = try dec.u32v();
+        const items = try a.alloc(ChangeBatch, count);
+        for (0..count) |i| {
+            const seq = try dec.u64v();
+            const inc = try dec.u64v();
+            const epoch = try dec.u64v();
+            const changed = try decodeSerialsOwned(a, &dec);
+            const deleted = try decodeSerialsOwned(a, &dec);
+            const collections = try decodeSerialsOwned(a, &dec);
+            const roots = try dec.u8v();
+            items[i] = .{
+                .sequence = seq,
+                .incarnation = inc,
+                .schema_epoch = epoch,
+                .changed_serials = changed,
+                .deleted_serials = deleted,
+                .changed_collections = collections,
+                .roots_changed = roots != 0,
+            };
+            if (seq > self.last_change_seq) self.last_change_seq = seq;
+            for (changed) |sr| _ = self.cache.remove(sr);
+            for (deleted) |sr| _ = self.cache.remove(sr);
+        }
+        return .{ .items = items };
+    }
+
+    pub const ChangeBatchList = struct {
+        items: []ChangeBatch,
+        pub fn deinit(self: ChangeBatchList, alloc: std.mem.Allocator) void {
+            for (self.items) |b| {
+                alloc.free(b.changed_serials);
+                alloc.free(b.deleted_serials);
+                alloc.free(b.changed_collections);
+            }
+            alloc.free(self.items);
+        }
+    };
+
+    fn getChanges(self: *Client, since: u64) !ChangeBatchList {
+        const a = self.arena_state.allocator();
+        var enc = protocol.Encoder.init();
+        try enc.u64v(a, since);
+        try enc.u32v(a, 256);
+        const body = try self.request(.get_changes, enc.buf.items);
+        var dec = protocol.Decoder.init(body);
+        const count = try dec.u32v();
+        const items = try a.alloc(ChangeBatch, count);
+        for (0..count) |i| {
+            const seq = try dec.u64v();
+            const inc = try dec.u64v();
+            const epoch = try dec.u64v();
+            const changed = try decodeSerialsOwned(a, &dec);
+            const deleted = try decodeSerialsOwned(a, &dec);
+            const collections = try decodeSerialsOwned(a, &dec);
+            const roots = try dec.u8v();
+            items[i] = .{
+                .sequence = seq,
+                .incarnation = inc,
+                .schema_epoch = epoch,
+                .changed_serials = changed,
+                .deleted_serials = deleted,
+                .changed_collections = collections,
+                .roots_changed = roots != 0,
+            };
+        }
+        return .{ .items = items };
+    }
+
+    fn decodeSerialsOwned(a: std.mem.Allocator, dec: *protocol.Decoder) ![]u64 {
+        const count = try dec.u32v();
+        const out = try a.alloc(u64, count);
+        for (0..count) |i| {
+            out[i] = try dec.u64v();
+        }
+        return out;
+    }
+};

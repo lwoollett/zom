@@ -1,0 +1,479 @@
+//! Runtime relationship registry (spec.md "Relationships and inverses",
+//! "Metadata and schema registry").
+//!
+//! Classes declare relationships in their comptime `jom` metadata; this
+//! module turns those declarations into ordinary runtime data plus a small
+//! per-class vtable so the commit-time planner can walk payloads of any
+//! registered class without compile-time type information.
+//!
+//! Canonical state: the reference FIELD on the source object is the single
+//! authoritative representation. The reference-edge inventory is derived
+//! and maintained at commit; inverse collections are computed from it.
+
+const std = @import("std");
+const ids = @import("ids.zig");
+const schema = @import("schema.zig");
+const codec = @import("codec.zig");
+
+pub const Error = error{
+    DuplicateClassId,
+    DuplicateRelationshipId,
+    InvalidRelationshipDeclaration,
+    NotFound,
+    ClassMismatch,
+    OutOfMemory,
+    CorruptionDetected,
+};
+
+pub const Cardinality = enum { one_to_one, one_to_many };
+
+/// Deletion policy applied to INCOMING references when the target object
+/// is deleted (spec.md "Deletion and ownership").
+pub const Policy = enum {
+    /// Reject deletion while references exist.
+    restrict,
+    /// Clear optional references on the referencing objects.
+    nullify,
+    /// Delete the referencing objects (ownership: at most one owner per
+    /// object, cycles rejected, atomic cascade).
+    cascade,
+};
+
+/// Conditional inverse membership (spec "Conditional relationships"):
+/// a pure, deterministic predicate over one declared property of the
+/// SOURCE (member) object. Stored as canonical key bytes so evaluation is
+/// a byte comparison — no runtime code, no network, clock, or queries.
+pub const Condition = struct {
+    property_id: u32,
+    expected_key: []const u8,
+};
+
+pub const RelationshipDesc = struct {
+    id: u32,
+    name: []const u8,
+    property_id: u32,
+    source_class_id: u64,
+    target_class_id: u64,
+    cardinality: Cardinality,
+    policy: Policy,
+    condition: ?Condition = null,
+    /// Member-key dictionary (spec "Member-key maintenance"): key property
+    /// on the SOURCE (member) class; zero property id when not keyed.
+    member_key_property_id: u32 = 0,
+    member_key_field: ?[]const u8 = null,
+    member_key_unique: bool = false,
+};
+
+pub const Edge = struct {
+    property_id: u32,
+    relationship_id: u32,
+    to_serial: u64,
+};
+
+pub const ClassVTable = struct {
+    class_id: u64,
+    layout_version: u32,
+    rels: []const RelationshipDesc,
+    /// Extract all reference edges from a canonical payload.
+    edges_of: *const fn (payload: []const u8, alloc: std.mem.Allocator) Error![]const Edge,
+    /// Return a new payload with one reference field nulled. Returns null
+    /// when the field is already null. The result is allocated with `alloc`.
+    null_edge: *const fn (payload: []const u8, property_id: u32, alloc: std.mem.Allocator) Error!?[]const u8,
+    /// Canonical member-key bytes for one property id of this class, or
+    /// null when the property is absent from the payload.
+    key_of: *const fn (payload: []const u8, property_id: u32, alloc: std.mem.Allocator) Error!?[]const u8,
+};
+
+pub const DynamicValueKind = enum(u8) {
+    boolean = 1,
+    int_signed = 2,
+    int_unsigned = 3,
+    text = 4,
+    reference = 5,
+};
+
+/// Descriptor-backed runtime property (spec "Dynamic properties"): stable
+/// id, explicit kind, validation, and reference tracking. Not a runtime
+/// addition to any native struct layout — values live in the canonical
+/// payload keyed by property id.
+pub const DynamicPropertyDesc = struct {
+    class_id: u64,
+    property_id: u32,
+    name: []const u8,
+    kind: DynamicValueKind,
+    optional: bool = false,
+};
+
+pub const Registry = struct {
+    alloc: std.mem.Allocator,
+    by_class: std.AutoHashMapUnmanaged(u64, *const ClassVTable) = .empty,
+    dynamic: std.ArrayList(*DynamicPropertyDesc) = .empty,
+    dynamic_by_class: std.AutoHashMapUnmanaged(u64, std.ArrayList(*DynamicPropertyDesc)) = .empty,
+    by_rel_id: std.AutoHashMapUnmanaged(u32, *const RelationshipDesc) = .empty,
+    /// relationship id -> owner class vtable (for staged-payload walks).
+    rel_owner: std.AutoHashMapUnmanaged(u32, *const ClassVTable) = .empty,
+    /// Vtables allocated by registerClass, freed in deinit.
+    allocated: std.ArrayList(*ClassVTable) = .empty,
+
+    pub fn init(alloc: std.mem.Allocator) Registry {
+        return .{ .alloc = alloc };
+    }
+
+    pub fn deinit(self: *Registry) void {
+        for (self.dynamic.items) |d| {
+            self.alloc.free(d.name);
+            self.alloc.destroy(d);
+        }
+        self.dynamic.deinit(self.alloc);
+        var dit = self.dynamic_by_class.valueIterator();
+        while (dit.next()) |list| list.deinit(self.alloc);
+        self.dynamic_by_class.deinit(self.alloc);
+        for (self.allocated.items) |vt| self.alloc.destroy(vt);
+        self.allocated.deinit(self.alloc);
+        self.by_class.deinit(self.alloc);
+        self.by_rel_id.deinit(self.alloc);
+        self.rel_owner.deinit(self.alloc);
+    }
+
+    pub fn registerClass(self: *Registry, comptime T: type) Error!void {
+        const vt = comptime classVTable(T);
+        if (self.by_class.contains(vt.class_id)) return error.DuplicateClassId;
+        for (vt.rels) |rel| {
+            if (self.by_rel_id.contains(rel.id)) return error.DuplicateRelationshipId;
+        }
+        const stored = self.alloc.create(ClassVTable) catch return error.OutOfMemory;
+        stored.* = vt;
+        self.allocated.append(self.alloc, stored) catch {
+            self.alloc.destroy(stored);
+            return error.OutOfMemory;
+        };
+        self.by_class.put(self.alloc, vt.class_id, stored) catch return error.OutOfMemory;
+        for (stored.rels) |*rel| {
+            self.by_rel_id.put(self.alloc, rel.id, rel) catch return error.OutOfMemory;
+            self.rel_owner.put(self.alloc, rel.id, stored) catch return error.OutOfMemory;
+        }
+    }
+
+    pub fn classFor(self: *const Registry, class_id: u64) ?*const ClassVTable {
+        return self.by_class.get(class_id);
+    }
+
+    /// Define (or redefine) a dynamic property descriptor. Applications
+    /// re-declare descriptors at startup alongside registerClass; VALUES
+    /// persist in object payloads across restarts.
+    pub fn defineDynamicProperty(self: *Registry, desc: DynamicPropertyDesc) Error!void {
+        for (self.dynamic.items) |d| {
+            if (d.class_id == desc.class_id and d.property_id == desc.property_id) {
+                return error.DuplicateRelationshipId; // stable ids are never redefined
+            }
+        }
+        const stored = self.alloc.create(DynamicPropertyDesc) catch return error.OutOfMemory;
+        errdefer self.alloc.destroy(stored);
+        stored.* = .{
+            .class_id = desc.class_id,
+            .property_id = desc.property_id,
+            .name = self.alloc.dupe(u8, desc.name) catch return error.OutOfMemory,
+            .kind = desc.kind,
+            .optional = desc.optional,
+        };
+        self.dynamic.append(self.alloc, stored) catch return error.OutOfMemory;
+        const gop = self.dynamic_by_class.getOrPut(self.alloc, desc.class_id) catch return error.OutOfMemory;
+        if (!gop.found_existing) gop.value_ptr.* = .empty;
+        gop.value_ptr.append(self.alloc, stored) catch return error.OutOfMemory;
+    }
+
+    pub fn dynamicPropertyFor(self: *const Registry, class_id: u64, property_id: u32) ?*const DynamicPropertyDesc {
+        const list = self.dynamic_by_class.get(class_id) orelse return null;
+        for (list.items) |d| {
+            if (d.property_id == property_id) return d;
+        }
+        return null;
+    }
+
+    pub fn dynamicPropertiesOf(self: *const Registry, class_id: u64) []const *DynamicPropertyDesc {
+        const list = self.dynamic_by_class.get(class_id) orelse return &.{};
+        return list.items;
+    }
+
+    pub fn relationship(self: *const Registry, rel_id: u32) ?*const RelationshipDesc {
+        return self.by_rel_id.get(rel_id);
+    }
+};
+
+/// Comptime relationship id of `T.field_sel` (used for typed inverse reads).
+pub fn relIdOf(comptime T: type, comptime field_sel: anytype) u32 {
+    const field_name = comptime schema.fieldName(field_sel);
+    const j = T.jom;
+    if (!@hasField(@TypeOf(j), "relationships")) {
+        @compileError(@typeName(T) ++ " declares no relationships");
+    }
+    const rels = j.relationships;
+    if (!@hasField(@TypeOf(rels), field_name)) {
+        @compileError(@typeName(T) ++ " has no relationship \"" ++ field_name ++ "\"");
+    }
+    const rel = @field(rels, field_name);
+    return rel.id;
+}
+
+/// Build the runtime vtable for a class with relationship declarations.
+///
+/// Declaration format inside `pub const jom`:
+///   .relationships = .{
+///       .customer = .{ .id = 10, .cardinality = .one_to_many,
+///                      .on_delete = .nullify },
+///   },
+/// The target class is the referenced type of the field; `on_delete =
+/// .cascade` marks ownership.
+pub fn classVTable(comptime T: type) ClassVTable {
+    comptime {
+        const def = schema.classDefOf(T);
+        const j = T.jom;
+        const has_rels = @hasField(@TypeOf(j), "relationships");
+
+        const rels_info: []const RelationshipDesc = if (has_rels) build: {
+            const rels = j.relationships;
+            const R = @TypeOf(rels);
+            const rfields = @typeInfo(R).@"struct".field_names;
+            var out: [rfields.len]RelationshipDesc = undefined;
+            for (rfields, 0..) |rname, i| {
+                const rel = @field(rels, rname);
+                const RT = @TypeOf(rel);
+                if (!@hasField(RT, "id")) {
+                    @compileError("relationship " ++ @typeName(T) ++ "." ++ rname ++ " must declare .id");
+                }
+                if (!@hasField(RT, "on_delete")) {
+                    @compileError("relationship " ++ @typeName(T) ++ "." ++ rname ++ " must declare .on_delete (.restrict/.nullify/.cascade)");
+                }
+                const FT = @FieldType(T, rname);
+                const target = refTargetOf(FT) orelse
+                    @compileError("relationship field " ++ @typeName(T) ++ "." ++ rname ++ " must be Ref(...) or ?Ref(...)");
+                const policy: Policy = switch (rel.on_delete) {
+                    .restrict => .restrict,
+                    .nullify => .nullify,
+                    .cascade => .cascade,
+                    else => @compileError("relationship " ++ @typeName(T) ++ "." ++ rname ++ ": on_delete must be .restrict, .nullify, or .cascade"),
+                };
+                if (policy == .nullify and @typeInfo(FT) != .optional) {
+                    @compileError("relationship " ++ @typeName(T) ++ "." ++ rname ++ " with on_delete = .nullify must use an optional ?Ref(...) field");
+                }
+                const cardinality: Cardinality = if (@hasField(RT, "cardinality") and rel.cardinality == .one_to_one)
+                    .one_to_one
+                else
+                    .one_to_many;
+                // Find the property id declared for this field.
+                var pid: u32 = 0;
+                for (def.props) |p| {
+                    if (std.mem.eql(u8, p.name, rname)) pid = p.id;
+                }
+                if (pid == 0) {
+                    @compileError("relationship field " ++ @typeName(T) ++ "." ++ rname ++ " must appear in jom.property_ids");
+                }
+                var mk_pid: u32 = 0;
+                var mk_field: ?[]const u8 = null;
+                var mk_unique = false;
+                if (@hasField(RT, "member_key")) {
+                    const mk = rel.member_key;
+                    const MK = @TypeOf(mk);
+                    if (!@hasField(MK, "field")) {
+                        @compileError("member_key of " ++ @typeName(T) ++ "." ++ rname ++ " must declare .field");
+                    }
+                    // The key property lives on the MEMBER (source) class:
+                    // Customer.ordersByNumber keys by Order.order_number.
+                    const kname = schema.fieldName(mk.field);
+                    var found = false;
+                    for (def.props) |tp| {
+                        if (std.mem.eql(u8, tp.name, kname)) {
+                            mk_pid = tp.id;
+                            found = true;
+                        }
+                    }
+                    if (!found) {
+                        @compileError("member_key field \"" ++ kname ++ "\" is not a declared property of " ++ @typeName(T));
+                    }
+                    const KT = @FieldType(T, kname);
+                    if (KT != i64 and KT != u64 and KT != []const u8) {
+                        @compileError("member_key field " ++ @typeName(T) ++ "." ++ kname ++ " must be i64, u64, or []const u8");
+                    }
+                    mk_field = kname;
+                    mk_unique = @hasField(MK, "unique") and mk.unique;
+                }
+                var cond: ?Condition = null;
+                if (@hasField(RT, "condition")) {
+                    const cd = rel.condition;
+                    const CD = @TypeOf(cd);
+                    if (!@hasField(CD, "field") or !@hasField(CD, "equals")) {
+                        @compileError("condition of " ++ @typeName(T) ++ "." ++ rname ++ " must declare .field and .equals");
+                    }
+                    const cname = schema.fieldName(cd.field);
+                    var cpid: u32 = 0;
+                    var ckind: u8 = 0; // 1=bool 2=i64 3=u64 4=text
+                    for (def.props) |tp| {
+                        if (std.mem.eql(u8, tp.name, cname)) {
+                            cpid = tp.id;
+                        }
+                    }
+                    const CT = @FieldType(T, cname);
+                    if (CT == bool) {
+                        ckind = 1;
+                    } else if (CT == i64 or CT == i32 or CT == i16) {
+                        ckind = 2;
+                    } else if (CT == u64 or CT == u32 or CT == u16) {
+                        ckind = 3;
+                    } else if (CT == []const u8) {
+                        ckind = 4;
+                    } else {
+                        @compileError("condition field " ++ @typeName(T) ++ "." ++ cname ++ " must be bool, integer, or string");
+                    }
+                    if (cpid == 0) {
+                        @compileError("condition field \"" ++ cname ++ "\" is not a declared property of " ++ @typeName(T));
+                    }
+                    cond = .{ .property_id = cpid, .expected_key = conditionKey(CT, cd.equals) };
+                }
+                out[i] = .{
+                    .id = @as(u32, @intCast(rel.id)),
+                    .name = rname,
+                    .property_id = pid,
+                    .source_class_id = def.class_id,
+                    .target_class_id = schema.classDefOf(target).class_id,
+                    .cardinality = cardinality,
+                    .policy = policy,
+                    .member_key_property_id = mk_pid,
+                    .member_key_field = mk_field,
+                    .member_key_unique = mk_unique,
+                    .condition = cond,
+                };
+            }
+            const frozen = out;
+            break :build &frozen;
+        } else &.{};
+
+        return .{
+            .class_id = def.class_id,
+            .layout_version = def.layout_version,
+            .rels = rels_info,
+            .edges_of = edgesOfFn(T),
+            .null_edge = nullEdgeFn(T),
+            .key_of = keyOfFn(T),
+        };
+    }
+}
+
+fn refTargetOf(comptime FT: type) ?type {
+    if (comptime ids.isRefType(FT)) return FT.jom_ref_target;
+    if (@typeInfo(FT) == .optional) {
+        const child = @typeInfo(FT).optional.child;
+        if (comptime ids.isRefType(child)) return child.jom_ref_target;
+    }
+    return null;
+}
+
+fn edgesOfFn(comptime T: type) *const fn ([]const u8, std.mem.Allocator) Error![]const Edge {
+    return struct {
+        fn edgesOf(payload: []const u8, alloc: std.mem.Allocator) Error![]const Edge {
+            const def = comptime schema.classDefOf(T);
+            const j = T.jom;
+            const has_rels = comptime @hasField(@TypeOf(j), "relationships");
+            const value = try codec.decode(T, payload, alloc);
+            var out: std.ArrayList(Edge) = .empty;
+            if (has_rels) {
+                const rels = j.relationships;
+                const R = @TypeOf(rels);
+                const rfields = comptime @typeInfo(R).@"struct".field_names;
+                inline for (rfields) |rname| {
+                    const field_ref = @field(value, rname);
+                    const FT = @FieldType(T, rname);
+                    const maybe: ?ids.Oid = if (@typeInfo(FT) == .optional)
+                        (if (field_ref) |r| r.oid else null)
+                    else
+                        field_ref.oid;
+                    if (maybe) |oid| {
+                        var pid: u32 = 0;
+                        for (def.props) |p| {
+                            if (std.mem.eql(u8, p.name, rname)) pid = p.id;
+                        }
+                        out.append(alloc, .{
+                            .property_id = pid,
+                            .relationship_id = @as(u32, @intCast(@field(rels, rname).id)),
+                            .to_serial = oid.serial,
+                        }) catch return error.OutOfMemory;
+                    }
+                }
+            }
+            return out.items;
+        }
+    }.edgesOf;
+}
+
+/// Canonical condition bytes for a comptime equality value (must match
+/// the runtime key_of encoding: 1 byte bool, big-endian ints, raw text).
+fn conditionKey(comptime FT: type, comptime equals: anytype) []const u8 {
+    if (FT == bool) {
+        return &[_]u8{@intFromBool(equals)};
+    }
+    if (FT == []const u8) {
+        const s: []const u8 = equals;
+        return s;
+    }
+    // Integer: big-endian 8 bytes, sign-flipped exactly like the runtime
+    // dict-key encoding (encodeKey flips the top bit for ALL signed values).
+    const v: i64 = @intCast(equals);
+    const bits: u64 = @as(u64, @bitCast(v)) ^ (@as(u64, 1) << 63);
+    const frozen: [8]u8 = @bitCast(bits);
+    var out: [8]u8 = undefined;
+    for (0..8) |i| out[i] = frozen[8 - 1 - i];
+    const final = out;
+    return &final;
+}
+
+const collections_mod = @import("../collection/collections.zig");
+
+fn keyOfFn(comptime T: type) *const fn ([]const u8, u32, std.mem.Allocator) Error!?[]const u8 {
+    return struct {
+        fn keyOf(payload: []const u8, property_id: u32, alloc: std.mem.Allocator) Error!?[]const u8 {
+            const def = comptime schema.classDefOf(T);
+            const value = try codec.decode(T, payload, alloc);
+            inline for (def.props) |p| {
+                if (p.id == property_id) {
+                    const FT = @FieldType(T, p.name);
+                    const raw = @field(value, p.name);
+                    if (FT == i64 or FT == u64) {
+                        var buf: [8]u8 = undefined;
+                        const enc = if (FT == i64)
+                            collections_mod.encodeKey(i64, raw, &buf)
+                        else
+                            collections_mod.encodeKey(u64, raw, &buf);
+                        return alloc.dupe(u8, enc) catch return error.OutOfMemory;
+                    } else if (FT == bool) {
+                        return alloc.dupe(u8, &[_]u8{@intFromBool(raw)}) catch return error.OutOfMemory;
+                    } else if (FT == []const u8) {
+                        if (raw.len > collections_mod.max_key_len) return error.CorruptionDetected;
+                        return alloc.dupe(u8, raw) catch return error.OutOfMemory;
+                    }
+                    return error.InvalidRelationshipDeclaration;
+                }
+            }
+            return null;
+        }
+    }.keyOf;
+}
+
+fn nullEdgeFn(comptime T: type) *const fn ([]const u8, u32, std.mem.Allocator) Error!?[]const u8 {
+    return struct {
+        fn nullEdge(payload: []const u8, property_id: u32, alloc: std.mem.Allocator) Error!?[]const u8 {
+            const def = comptime schema.classDefOf(T);
+            var value = try codec.decode(T, payload, alloc);
+            inline for (def.props) |p| {
+                if (p.id == property_id) {
+                    const FT = @FieldType(T, p.name);
+                    if (@typeInfo(FT) != .optional) return error.InvalidRelationshipDeclaration;
+                    if (@field(value, p.name) == null) return null;
+                    @field(value, p.name) = null;
+                    var buf: std.ArrayList(u8) = .empty;
+                    codec.encode(T, alloc, &value, &buf) catch return error.OutOfMemory;
+                    return buf.items;
+                }
+            }
+            return error.InvalidRelationshipDeclaration;
+        }
+    }.nullEdge;
+}

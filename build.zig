@@ -1,0 +1,63 @@
+const std = @import("std");
+
+pub fn build(b: *std.Build) void {
+    const target = b.standardTargetOptions(.{});
+    const optimize = b.standardOptimizeOption(.{});
+
+    // Vendored, pinned SQLite reference backend (spec.md "Storage model").
+    // The version is injected as a build option and cross-checked against
+    // sqlite3_libversion() at Database.open, so a vendor bump cannot pass
+    // silently.
+    const sqlite_version = "3.45.3";
+
+    const mod = b.addModule("jom", .{
+        .root_source_file = b.path("src/root.zig"),
+        .target = target,
+        .link_libc = true,
+    });
+    mod.addCSourceFile(.{
+        .file = b.path("vendor/sqlite/sqlite3.c"),
+        .flags = &.{ "-DSQLITE_THREADSAFE=1", "-DSQLITE_OMIT_DEPRECATED" },
+    });
+    const build_options = b.addOptions();
+    build_options.addOption([]const u8, "sqlite_version", sqlite_version);
+    mod.addOptions("jom_build_options", build_options);
+
+    const exe = b.addExecutable(.{
+        .name = "jom",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/main.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+            .imports = &.{.{ .name = "jom", .module = mod }},
+        }),
+    });
+    b.installArtifact(exe);
+
+    const run_step = b.step("run", "Run the app");
+    const run_cmd = b.addRunArtifact(exe);
+    run_step.dependOn(&run_cmd.step);
+    run_cmd.step.dependOn(b.getInstallStep());
+    run_cmd.addPassthruArgs();
+
+    const bench_mod = b.createModule(.{
+        .root_source_file = b.path("src/bench.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{.{ .name = "jom", .module = mod }},
+    });
+    const bench_exe = b.addExecutable(.{ .name = "jom-bench", .root_module = bench_mod });
+    const bench_step = b.step("bench", "Run performance benchmarks");
+    const bench_run = b.addRunArtifact(bench_exe);
+    bench_step.dependOn(&bench_run.step);
+
+    const mod_tests = b.addTest(.{ .root_module = mod });
+    const run_mod_tests = b.addRunArtifact(mod_tests);
+    const exe_tests = b.addTest(.{ .root_module = exe.root_module });
+    const run_exe_tests = b.addRunArtifact(exe_tests);
+
+    const test_step = b.step("test", "Run tests");
+    test_step.dependOn(&run_mod_tests.step);
+    test_step.dependOn(&run_exe_tests.step);
+}

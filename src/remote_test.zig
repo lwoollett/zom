@@ -1,0 +1,531 @@
+//! P2 remote-runtime tests (spec.md "Remote access and execution").
+//!
+//! The semantic core runs against BOTH the embedded runtime and the remote
+//! authority through one payload-level interface — the P2 exit criterion —
+//! plus remote-specific behaviour: authentication, snapshot-aware cache
+//! validation, lost-response outcome resolution (INV-13), ordered change
+//! replay, and abandoned-transaction cleanup on disconnect.
+
+const std = @import("std");
+const jom = @import("root.zig");
+
+const Customer = struct {
+    pub const jom = .{
+        .class_id = 9001,
+        .layout_version = 1,
+        .property_ids = .{ .name = 1, .credit_limit = 2 },
+    };
+    name: []const u8,
+    credit_limit: i64,
+};
+
+const class_id = 9001;
+const layout = 1;
+
+const token = [16]u8{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16 };
+
+fn encodeCustomer(alloc: std.mem.Allocator, name: []const u8, credit: i64) ![]const u8 {
+    var value = Customer{ .name = name, .credit_limit = credit };
+    var buf: std.ArrayList(u8) = .empty;
+    try jom.codec.encode(Customer, alloc, &value, &buf);
+    return buf.items;
+}
+
+fn decodeCustomer(alloc: std.mem.Allocator, payload: []const u8) !Customer {
+    return try jom.codec.decode(Customer, payload, alloc);
+}
+
+// ---------------------------------------------------------------------------
+// Payload-level backend interface (embedded and remote implementations)
+// ---------------------------------------------------------------------------
+
+const ReadResult = struct { edition: u64, payload: []const u8 };
+
+const Backend = struct {
+    ctx: *anyopaque,
+    beginFn: *const fn (*anyopaque, bool) anyerror!u64,
+    createFn: *const fn (*anyopaque, u64, []const u8) anyerror!u64,
+    readFn: *const fn (*anyopaque, u64, u64) anyerror!ReadResult,
+    updateFn: *const fn (*anyopaque, u64, u64, []const u8) anyerror!void,
+    deleteFn: *const fn (*anyopaque, u64, u64) anyerror!void,
+    commitFn: *const fn (*anyopaque, u64, ?jom.RequestKey) anyerror!jom.CommitResult,
+    abortFn: *const fn (*anyopaque, u64) anyerror!void,
+
+    fn begin(self: Backend, read_write: bool) !u64 {
+        return self.beginFn(self.ctx, read_write);
+    }
+    fn create(self: Backend, txn: u64, payload: []const u8) !u64 {
+        return self.createFn(self.ctx, txn, payload);
+    }
+    fn read(self: Backend, txn: u64, serial: u64) !ReadResult {
+        return self.readFn(self.ctx, txn, serial);
+    }
+    fn update(self: Backend, txn: u64, serial: u64, payload: []const u8) !void {
+        return self.updateFn(self.ctx, txn, serial, payload);
+    }
+    fn delete(self: Backend, txn: u64, serial: u64) !void {
+        return self.deleteFn(self.ctx, txn, serial);
+    }
+    fn commit(self: Backend, txn: u64, key: ?jom.RequestKey) !jom.CommitResult {
+        return self.commitFn(self.ctx, txn, key);
+    }
+    fn abort(self: Backend, txn: u64) !void {
+        return self.abortFn(self.ctx, txn);
+    }
+};
+
+// Embedded backend ----------------------------------------------------------
+
+const EmbeddedCtx = struct {
+    arena_state: std.heap.ArenaAllocator,
+    db: *jom.Database,
+    txns: std.AutoHashMapUnmanaged(u64, *jom.Transaction) = .empty,
+    next_txn: u64 = 1,
+
+    fn backend(self: *EmbeddedCtx) Backend {
+        return .{
+            .ctx = self,
+            .beginFn = eBegin,
+            .createFn = eCreate,
+            .readFn = eRead,
+            .updateFn = eUpdate,
+            .deleteFn = eDelete,
+            .commitFn = eCommit,
+            .abortFn = eAbort,
+        };
+    }
+
+    fn deinit(self: *EmbeddedCtx) void {
+        var it = self.txns.iterator();
+        while (it.next()) |e| {
+            e.value_ptr.*.abort();
+            e.value_ptr.*.deinit();
+            std.testing.allocator.destroy(e.value_ptr.*);
+        }
+        self.txns.deinit(self.arena_state.allocator());
+        self.arena_state.deinit();
+    }
+
+    fn eBegin(ctx: *anyopaque, read_write: bool) anyerror!u64 {
+        const self: *EmbeddedCtx = @ptrCast(@alignCast(ctx));
+        const tx = try std.testing.allocator.create(jom.Transaction);
+        errdefer std.testing.allocator.destroy(tx);
+        tx.* = try jom.Transaction.beginUnowned(self.db, if (read_write) .read_write else .read_only);
+        const id = self.next_txn;
+        self.next_txn += 1;
+        try self.txns.put(self.arena_state.allocator(), id, tx);
+        return id;
+    }
+
+    fn txFor(self: *EmbeddedCtx, id: u64) !*jom.Transaction {
+        return self.txns.get(id) orelse error.TransactionClosed;
+    }
+
+    fn eCreate(ctx: *anyopaque, txn: u64, payload: []const u8) anyerror!u64 {
+        const self: *EmbeddedCtx = @ptrCast(@alignCast(ctx));
+        return try (try self.txFor(txn)).createRaw(class_id, layout, payload);
+    }
+
+    fn eRead(ctx: *anyopaque, txn: u64, serial: u64) anyerror!ReadResult {
+        const self: *EmbeddedCtx = @ptrCast(@alignCast(ctx));
+        const raw = try (try self.txFor(txn)).readRaw(serial);
+        return .{ .edition = raw.edition, .payload = raw.payload };
+    }
+
+    fn eUpdate(ctx: *anyopaque, txn: u64, serial: u64, payload: []const u8) anyerror!void {
+        const self: *EmbeddedCtx = @ptrCast(@alignCast(ctx));
+        try (try self.txFor(txn)).updateRaw(serial, class_id, layout, payload);
+    }
+
+    fn eDelete(ctx: *anyopaque, txn: u64, serial: u64) anyerror!void {
+        const self: *EmbeddedCtx = @ptrCast(@alignCast(ctx));
+        try (try self.txFor(txn)).deleteBySerial(serial);
+    }
+
+    fn eCommit(ctx: *anyopaque, txn: u64, key: ?jom.RequestKey) anyerror!jom.CommitResult {
+        const self: *EmbeddedCtx = @ptrCast(@alignCast(ctx));
+        const tx = try self.txFor(txn);
+        if (key) |k| try tx.setRequestKey(k);
+        const result = try tx.commit();
+        _ = self.txns.remove(txn);
+        tx.deinit();
+        std.testing.allocator.destroy(tx);
+        return result;
+    }
+
+    fn eAbort(ctx: *anyopaque, txn: u64) anyerror!void {
+        const self: *EmbeddedCtx = @ptrCast(@alignCast(ctx));
+        const tx = try self.txFor(txn);
+        tx.abort();
+        _ = self.txns.remove(txn);
+        tx.deinit();
+        std.testing.allocator.destroy(tx);
+    }
+};
+
+// Remote backend ------------------------------------------------------------
+
+const RemoteCtx = struct {
+    client: *jom.Client,
+    txns: std.AutoHashMapUnmanaged(u64, jom.Client.RemoteTxn) = .empty,
+
+    fn backend(self: *RemoteCtx) Backend {
+        return .{
+            .ctx = self,
+            .beginFn = rBegin,
+            .createFn = rCreate,
+            .readFn = rRead,
+            .updateFn = rUpdate,
+            .deleteFn = rDelete,
+            .commitFn = rCommit,
+            .abortFn = rAbort,
+        };
+    }
+
+    fn deinit(self: *RemoteCtx) void {
+        self.txns.deinit(std.testing.allocator);
+    }
+
+    fn rBegin(ctx: *anyopaque, read_write: bool) anyerror!u64 {
+        const self: *RemoteCtx = @ptrCast(@alignCast(ctx));
+        const tx = try self.client.begin(if (read_write) .read_write else .read_only);
+        try self.txns.put(std.testing.allocator, tx.txn_id, tx);
+        return tx.txn_id;
+    }
+
+    fn txFor(self: *RemoteCtx, id: u64) !jom.Client.RemoteTxn {
+        return self.txns.get(id) orelse error.TransactionClosed;
+    }
+
+    fn rCreate(ctx: *anyopaque, txn: u64, payload: []const u8) anyerror!u64 {
+        const self: *RemoteCtx = @ptrCast(@alignCast(ctx));
+        return try (try self.txFor(txn)).create(class_id, layout, payload);
+    }
+
+    fn rRead(ctx: *anyopaque, txn: u64, serial: u64) anyerror!ReadResult {
+        const self: *RemoteCtx = @ptrCast(@alignCast(ctx));
+        const r = try (try self.txFor(txn)).read(serial);
+        return .{ .edition = r.edition, .payload = r.payload };
+    }
+
+    fn rUpdate(ctx: *anyopaque, txn: u64, serial: u64, payload: []const u8) anyerror!void {
+        const self: *RemoteCtx = @ptrCast(@alignCast(ctx));
+        try (try self.txFor(txn)).update(serial, class_id, layout, payload);
+    }
+
+    fn rDelete(ctx: *anyopaque, txn: u64, serial: u64) anyerror!void {
+        const self: *RemoteCtx = @ptrCast(@alignCast(ctx));
+        try (try self.txFor(txn)).delete(serial);
+    }
+
+    fn rCommit(ctx: *anyopaque, txn: u64, key: ?jom.RequestKey) anyerror!jom.CommitResult {
+        const self: *RemoteCtx = @ptrCast(@alignCast(ctx));
+        const result = try (try self.txFor(txn)).commit(key);
+        _ = self.txns.remove(txn);
+        return result;
+    }
+
+    fn rAbort(ctx: *anyopaque, txn: u64) anyerror!void {
+        const self: *RemoteCtx = @ptrCast(@alignCast(ctx));
+        try (try self.txFor(txn)).abort();
+        _ = self.txns.remove(txn);
+    }
+};
+
+// ---------------------------------------------------------------------------
+// Semantic core: the SAME suite against both backends (P2 exit criterion)
+// ---------------------------------------------------------------------------
+
+fn expectCommittedSeq(result: jom.CommitResult) !u64 {
+    return switch (result) {
+        .committed => |c| c.commit_sequence,
+        .conflict => |c| blk: {
+            std.debug.print("unexpected conflict: {any}\n", .{c});
+            break :blk error.TestUnexpectedConflict;
+        },
+    };
+}
+
+fn semanticCore(b: Backend, arena: std.mem.Allocator) !void {
+    var serial: u64 = 0;
+
+    // Create + read-your-writes + commit.
+    {
+        const tx = try b.begin(true);
+        const payload = try encodeCustomer(arena, "Acme", 1000);
+        serial = try b.create(tx, payload);
+        const r = try b.read(tx, serial);
+        const value = try decodeCustomer(arena, r.payload);
+        try std.testing.expectEqualStrings("Acme", value.name);
+        try std.testing.expectEqual(@as(i64, 1000), value.credit_limit);
+        const seq = try expectCommittedSeq(try b.commit(tx, null));
+        try std.testing.expectEqual(@as(u64, 1), seq);
+    }
+    // Fresh read: edition equals the committing sequence.
+    var edition: u64 = 0;
+    {
+        const tx = try b.begin(false);
+        const r = try b.read(tx, serial);
+        edition = r.edition;
+        try std.testing.expectEqual(@as(u64, 1), edition);
+        const value = try decodeCustomer(arena, r.payload);
+        try std.testing.expectEqualStrings("Acme", value.name);
+        _ = try b.commit(tx, null);
+    }
+    // No-op update does not advance the edition.
+    {
+        const tx = try b.begin(true);
+        _ = try b.read(tx, serial);
+        try b.update(tx, serial, try encodeCustomer(arena, "Acme", 1000));
+        _ = try expectCommittedSeq(try b.commit(tx, null));
+        const tx2 = try b.begin(false);
+        const r = try b.read(tx2, serial);
+        try std.testing.expectEqual(edition, r.edition);
+        _ = try b.commit(tx2, null);
+    }
+    // T-06: two transactions on the same edition; the second conflicts.
+    {
+        const tx_a = try b.begin(true);
+        const tx_b = try b.begin(true);
+        _ = try b.read(tx_a, serial);
+        _ = try b.read(tx_b, serial);
+        try b.update(tx_a, serial, try encodeCustomer(arena, "A", 1));
+        _ = try expectCommittedSeq(try b.commit(tx_a, null));
+        try b.update(tx_b, serial, try encodeCustomer(arena, "B", 2));
+        const result = try b.commit(tx_b, null);
+        switch (result) {
+            .conflict => |c| try std.testing.expectEqual(jom.ConflictKind.edition_mismatch, c.kind),
+            .committed => return error.TestExpectedConflict,
+        }
+    }
+    // Abort: the serial never resolves.
+    {
+        const tx = try b.begin(true);
+        const dead = try b.create(tx, try encodeCustomer(arena, "Doomed", 0));
+        try b.abort(tx);
+        const tx2 = try b.begin(false);
+        const result = b.read(tx2, dead);
+        try std.testing.expectError(error.NotFound, result);
+        _ = try b.commit(tx2, null);
+    }
+    // Delete: gone after commit.
+    {
+        const tx = try b.begin(true);
+        try b.delete(tx, serial);
+        _ = try expectCommittedSeq(try b.commit(tx, null));
+        const tx2 = try b.begin(false);
+        try std.testing.expectError(error.NotFound, b.read(tx2, serial));
+        _ = try b.commit(tx2, null);
+    }
+}
+
+test "embedded runtime passes the remote semantic core" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+
+    var tmp = std.testing.tmpDir(.{});
+    const path = try std.fmt.allocPrintSentinel(std.testing.allocator, ".zig-cache/tmp/{s}/t.db", .{tmp.sub_path}, 0);
+    defer std.testing.allocator.free(path);
+    defer tmp.cleanup();
+
+    const db = try jom.Database.open(std.testing.allocator, path, .{ .event_log = .off });
+    defer db.close();
+
+    var ctx = EmbeddedCtx{ .arena_state = std.heap.ArenaAllocator.init(std.testing.allocator), .db = db };
+    defer ctx.deinit();
+    try semanticCore(ctx.backend(), arena_state.allocator());
+}
+
+// ---------------------------------------------------------------------------
+// Remote environment
+// ---------------------------------------------------------------------------
+
+const Env = struct {
+    path: [:0]u8,
+    tmp: std.testing.TmpDir,
+    db: *jom.Database,
+    server: *jom.Server,
+
+    fn init() !Env {
+        const tmp = std.testing.tmpDir(.{});
+        const path = try std.fmt.allocPrintSentinel(std.testing.allocator, ".zig-cache/tmp/{s}/t.db", .{tmp.sub_path}, 0);
+        const db = try jom.Database.open(std.testing.allocator, path, .{ .event_log = .off });
+        errdefer db.close();
+        const server = try jom.Server.start(std.testing.allocator, db, token);
+        return .{ .path = path, .tmp = tmp, .db = db, .server = server };
+    }
+
+    fn deinit(self: *Env) void {
+        self.server.stop();
+        self.db.close();
+        std.testing.allocator.free(self.path);
+        self.tmp.cleanup();
+    }
+
+    fn client(self: *Env) !*jom.Client {
+        return jom.Client.connect(std.testing.allocator, "127.0.0.1", self.server.port(), token);
+    }
+};
+
+test "remote authority passes the same semantic core" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+
+    var env = try Env.init();
+    defer env.deinit();
+    const c = try env.client();
+    defer c.close();
+
+    var ctx = RemoteCtx{ .client = c };
+    defer ctx.deinit();
+    try semanticCore(ctx.backend(), arena_state.allocator());
+}
+
+test "authentication: wrong token is rejected" {
+    var env = try Env.init();
+    defer env.deinit();
+    var bad = token;
+    bad[0] = bad[0] +% 1;
+    try std.testing.expectError(
+        error.PermissionDenied,
+        jom.Client.connect(std.testing.allocator, "127.0.0.1", env.server.port(), bad),
+    );
+}
+
+test "cache correctness: reads through transactions always see fresh values" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a_alloc = arena_state.allocator();
+
+    var env = try Env.init();
+    defer env.deinit();
+    const a = try env.client();
+    defer a.close();
+    const b = try env.client();
+    defer b.close();
+
+    // A creates and reads (populating its cache).
+    var serial: u64 = 0;
+    {
+        const tx = try a.begin(.read_write);
+        serial = try tx.create(class_id, layout, try encodeCustomer(a_alloc, "v1", 1));
+        const r = try tx.read(serial);
+        try std.testing.expectEqualStrings("v1", (try decodeCustomer(a_alloc, r.payload)).name);
+        _ = try expectCommittedSeq(try tx.commit(null));
+    }
+    // B (another node) updates the object and commits.
+    {
+        const tx = try b.begin(.read_write);
+        _ = try tx.read(serial);
+        try tx.update(serial, class_id, layout, try encodeCustomer(a_alloc, "v2", 2));
+        _ = try expectCommittedSeq(try tx.commit(null));
+    }
+    // A's next transactional read must observe v2: the cached edition is
+    // validated inside the server snapshot; a mismatch returns the value.
+    {
+        const tx = try a.begin(.read_only);
+        const r = try tx.read(serial);
+        try std.testing.expectEqualStrings("v2", (try decodeCustomer(a_alloc, r.payload)).name);
+        try std.testing.expectEqual(@as(u64, 2), r.edition);
+        _ = try tx.commit(null);
+    }
+    // A refreshes the change stream: its cache is coherent afterwards.
+    try a.refreshChanges();
+    try std.testing.expect(a.coherent);
+    try std.testing.expectEqual(@as(u64, 2), a.last_change_seq);
+}
+
+test "INV-13: lost commit response resolves via durable outcome" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+
+    var env = try Env.init();
+    defer env.deinit();
+    const c = try env.client();
+    defer c.close();
+
+    const key = jom.RequestKey{
+        .client_id = @splat(0xE1),
+        .request_id = @splat(0x01),
+        .request_seq = 1,
+    };
+
+    // The commit IS durable; the response is lost.
+    env.db.fault_point = .after_backend_commit;
+    var serial: u64 = 0;
+    {
+        const tx = try c.begin(.read_write);
+        serial = try tx.create(class_id, layout, try encodeCustomer(arena_state.allocator(), "Kept", 5));
+        try std.testing.expectError(error.OutcomeUnknown, tx.commit(key));
+    }
+    env.db.fault_point = .none;
+
+    // A network timeout is not proof of rollback: the durable outcome
+    // resolves the original result.
+    const seq = try c.lookupOutcome(key.client_id, key.request_id);
+    try std.testing.expect(seq != null);
+    try std.testing.expectEqual(@as(u64, 1), seq.?);
+
+    // And the object is durably present for a fresh transaction.
+    {
+        const tx = try c.begin(.read_only);
+        const r = try tx.read(serial);
+        try std.testing.expectEqualStrings("Kept", (try decodeCustomer(arena_state.allocator(), r.payload)).name);
+        _ = try tx.commit(null);
+    }
+}
+
+test "change stream: ordered replay after reconnect" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+
+    var env = try Env.init();
+    defer env.deinit();
+
+    // A writer client makes three commits.
+    {
+        const w = try env.client();
+        defer w.close();
+        var i: u64 = 0;
+        while (i < 3) : (i += 1) {
+            const tx = try w.begin(.read_write);
+            _ = try tx.create(class_id, layout, try encodeCustomer(arena_state.allocator(), "x", @intCast(i)));
+            _ = try expectCommittedSeq(try tx.commit(null));
+        }
+    }
+
+    // A fresh reader replays the ordered stream from the beginning.
+    const r = try env.client();
+    defer r.close();
+    try r.refreshChanges();
+    try std.testing.expect(r.coherent);
+    try std.testing.expectEqual(@as(u64, 3), r.last_change_seq);
+    try std.testing.expectEqual(@as(u64, 1), r.incarnation);
+}
+
+test "disconnect: abandoned transactions never commit" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+
+    var env = try Env.init();
+    defer env.deinit();
+
+    var serial: u64 = 0;
+    {
+        // Stage a creation, then drop the connection without committing.
+        const c = try env.client();
+        serial = blk: {
+            const tx = try c.begin(.read_write);
+            break :blk try tx.create(class_id, layout, try encodeCustomer(arena_state.allocator(), "Ghost", 0));
+        };
+        c.close();
+    }
+    // The abandoned transaction expired with its connection.
+    {
+        const c = try env.client();
+        defer c.close();
+        const tx = try c.begin(.read_only);
+        try std.testing.expectError(error.NotFound, tx.read(serial));
+        _ = try tx.commit(null);
+    }
+}

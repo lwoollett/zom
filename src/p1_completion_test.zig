@@ -1,0 +1,529 @@
+//! P1 completion tests: member-key dictionaries (T-13), node-shared
+//! transients, inspection, offline migration (T-27), the logical certifier
+//! (T-28), and consistent backup/restore (T-29).
+
+const std = @import("std");
+const jom = @import("root.zig");
+const Ref = jom.Ref;
+
+const Customer = struct {
+    pub const jom = .{
+        .class_id = 8001,
+        .layout_version = 1,
+        .property_ids = .{ .name = 1, .credit_limit = 2 },
+    };
+    name: []const u8,
+    credit_limit: i64,
+};
+
+const Order = struct {
+    pub const jom = .{
+        .class_id = 8002,
+        .layout_version = 1,
+        .property_ids = .{ .order_number = 1, .amount = 2, .customer = 3 },
+        .relationships = .{
+            .customer = .{
+                .id = 30,
+                .cardinality = .one_to_many,
+                .on_delete = .nullify,
+                .member_key = .{ .field = .order_number, .unique = true },
+            },
+        },
+    };
+    order_number: i64,
+    amount: f64,
+    customer: ?Ref(Customer) = null,
+};
+
+const ItemV1 = struct {
+    pub const jom = .{
+        .class_id = 8003,
+        .layout_version = 1,
+        .property_ids = .{ .a = 1 },
+    };
+    a: i64,
+};
+
+const ItemV2 = struct {
+    pub const jom = .{
+        .class_id = 8003,
+        .layout_version = 2,
+        .property_ids = .{ .a = 1, .b = 2 },
+    };
+    a: i64,
+    b: i64,
+};
+
+const TestDb = struct {
+    path: [:0]u8,
+    tmp: std.testing.TmpDir,
+
+    fn init() !TestDb {
+        const tmp = std.testing.tmpDir(.{});
+        const path = try std.fmt.allocPrintSentinel(
+            std.testing.allocator,
+            ".zig-cache/tmp/{s}/t.db",
+            .{tmp.sub_path},
+            0,
+        );
+        return .{ .path = path, .tmp = tmp };
+    }
+
+    fn deinit(self: *TestDb) void {
+        std.testing.allocator.free(self.path);
+        self.tmp.cleanup();
+    }
+
+    fn open(self: *TestDb) !*jom.Database {
+        const db = try jom.Database.open(std.testing.allocator, self.path, .{ .event_log = .off });
+        errdefer db.close();
+        try db.registerClass(Customer);
+        try db.registerClass(Order);
+        return db;
+    }
+};
+
+fn expectCommitted(result: jom.CommitResult) !u64 {
+    return switch (result) {
+        .committed => |info| info.commit_sequence,
+        .conflict => |c| blk: {
+            std.debug.print("unexpected conflict: {any}\n", .{c});
+            break :blk error.TestUnexpectedConflict;
+        },
+    };
+}
+
+// ---------------------------------------------------------------------------
+// Member-key dictionaries
+// ---------------------------------------------------------------------------
+
+test "T-13 change indexed member key: old entry gone, new key resolves" {
+    var tdb = try TestDb.init();
+    defer tdb.deinit();
+
+    const db = try tdb.open();
+    defer db.close();
+    var session = db.session();
+    defer session.deinit();
+
+    var c_oid: jom.Oid = undefined;
+    var o_oid: jom.Oid = undefined;
+    {
+        var tx = try session.begin(.read_write);
+        defer tx.deinit();
+        const c = try tx.create(Customer, .{ .name = "Acme", .credit_limit = 1 });
+        const o = try tx.create(Order, .{ .order_number = 5, .amount = 1, .customer = c });
+        c_oid = c.oid;
+        o_oid = o.oid;
+        _ = try expectCommitted(try tx.commit());
+    }
+    {
+        // The dictionary resolves by member property before the rekey.
+        var tx = try session.begin(.read_only);
+        defer tx.deinit();
+        const c = Ref(Customer).fromOid(c_oid);
+        const got = try tx.mkGet(c, Order, .customer, @as(i64, 5));
+        try std.testing.expect(got != null);
+        try std.testing.expect(got.?.oid.eql(o_oid));
+    }
+    {
+        // Rekey: change Order.order_number; membership re-keys automatically.
+        var tx = try session.begin(.read_write);
+        defer tx.deinit();
+        try tx.set(Ref(Order).fromOid(o_oid), .order_number, @as(i64, 6));
+        _ = try expectCommitted(try tx.commit());
+    }
+    {
+        var tx = try session.begin(.read_only);
+        defer tx.deinit();
+        const c = Ref(Customer).fromOid(c_oid);
+        try std.testing.expect((try tx.mkGet(c, Order, .customer, @as(i64, 5))) == null);
+        const got = try tx.mkGet(c, Order, .customer, @as(i64, 6));
+        try std.testing.expect(got != null);
+        try std.testing.expect(got.?.oid.eql(o_oid));
+        try std.testing.expectEqual(@as(u64, 1), try tx.mkCount(c, Order, .customer));
+
+        // Iteration is keyed by the member property, ordered.
+        var it = try tx.mkIter(c, Order, .customer);
+        const e = it.next().?;
+        try std.testing.expectEqual(@as(i64, 6), e.key);
+        try std.testing.expect(it.next() == null);
+    }
+}
+
+test "member-key uniqueness: duplicate final keys rejected, swap-in-txn allowed" {
+    var tdb = try TestDb.init();
+    defer tdb.deinit();
+
+    const db = try tdb.open();
+    defer db.close();
+    var session = db.session();
+    defer session.deinit();
+
+    var c_oid: jom.Oid = undefined;
+    {
+        var tx = try session.begin(.read_write);
+        defer tx.deinit();
+        const c = try tx.create(Customer, .{ .name = "Acme", .credit_limit = 1 });
+        c_oid = c.oid;
+        _ = try expectCommitted(try tx.commit());
+    }
+    {
+        // Two orders under one customer sharing order_number=7.
+        var tx = try session.begin(.read_write);
+        defer tx.deinit();
+        const c = Ref(Customer).fromOid(c_oid);
+        _ = try tx.create(Order, .{ .order_number = 7, .amount = 1, .customer = c });
+        _ = try tx.create(Order, .{ .order_number = 7, .amount = 2, .customer = c });
+        const result = try tx.commit();
+        switch (result) {
+            .conflict => |cf| try std.testing.expectEqual(jom.ConflictKind.duplicate_key, cf.kind),
+            .committed => return error.TestExpectedConflict,
+        }
+    }
+    {
+        // Same start state, but the transaction fixes the duplicate: the
+        // final state is valid, so it commits (final-state uniqueness).
+        var tx = try session.begin(.read_write);
+        defer tx.deinit();
+        const c = Ref(Customer).fromOid(c_oid);
+        const o1 = try tx.create(Order, .{ .order_number = 7, .amount = 1, .customer = c });
+        _ = try tx.create(Order, .{ .order_number = 7, .amount = 2, .customer = c });
+        try tx.set(o1, .order_number, @as(i64, 8));
+        _ = try expectCommitted(try tx.commit());
+    }
+}
+
+test "member-key read conflicts with concurrent rekey" {
+    var tdb = try TestDb.init();
+    defer tdb.deinit();
+
+    const db = try tdb.open();
+    defer db.close();
+    var session = db.session();
+    defer session.deinit();
+
+    var c_oid: jom.Oid = undefined;
+    var o_oid: jom.Oid = undefined;
+    {
+        var tx = try session.begin(.read_write);
+        defer tx.deinit();
+        const c = try tx.create(Customer, .{ .name = "Acme", .credit_limit = 1 });
+        const o = try tx.create(Order, .{ .order_number = 5, .amount = 1, .customer = c });
+        c_oid = c.oid;
+        o_oid = o.oid;
+        _ = try expectCommitted(try tx.commit());
+    }
+    {
+        // Y reads the dictionary; X rekeys the member and commits; Y's
+        // commit must conflict (edition dependency on the member).
+        var tx_y = try session.begin(.read_write);
+        defer tx_y.deinit();
+        const got = try tx_y.mkGet(Ref(Customer).fromOid(c_oid), Order, .customer, @as(i64, 5));
+        try std.testing.expect(got != null);
+
+        var tx_x = try session.begin(.read_write);
+        defer tx_x.deinit();
+        try tx_x.set(Ref(Order).fromOid(o_oid), .order_number, @as(i64, 6));
+        _ = try expectCommitted(try tx_x.commit());
+
+        _ = try tx_y.create(Customer, .{ .name = "Y", .credit_limit = 0 });
+        const result = try tx_y.commit();
+        switch (result) {
+            .conflict => |c| {
+                try std.testing.expect(c.kind == .edition_mismatch or c.kind == .reference_conflict);
+            },
+            .committed => return error.TestExpectedConflict,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Node-shared transients
+// ---------------------------------------------------------------------------
+
+test "shared transients: node-visible, never persistently resolvable" {
+    var tdb = try TestDb.init();
+    defer tdb.deinit();
+
+    const db = try tdb.open();
+    defer db.close();
+
+    const t = try db.createSharedTransient(Customer, .{ .name = "Shared", .credit_limit = 9 });
+    try db.setSharedTransient(t, .credit_limit, @as(i64, 10));
+
+    // Visible across sessions of the same node.
+    var session1 = db.session();
+    defer session1.deinit();
+    var session2 = db.session();
+    defer session2.deinit();
+    _ = try session1.begin(.read_only);
+    try std.testing.expectEqual(@as(i64, 10), try db.getSharedTransient(t, .credit_limit));
+
+    // A shared-transient serial can never resolve persistently.
+    var tx = try session2.begin(.read_only);
+    defer tx.deinit();
+    try std.testing.expectError(
+        error.LifetimeViolation,
+        tx.get(Ref(Customer).fromOid(.{ .database_id = db.db_id, .serial = t.serial }), .name),
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Inspection
+// ---------------------------------------------------------------------------
+
+test "inspection reports database state" {
+    var tdb = try TestDb.init();
+    defer tdb.deinit();
+
+    const db = try tdb.open();
+    defer db.close();
+    var session = db.session();
+    defer session.deinit();
+    {
+        var tx = try session.begin(.read_write);
+        defer tx.deinit();
+        const c = try tx.create(Customer, .{ .name = "Acme", .credit_limit = 1 });
+        _ = try tx.create(Order, .{ .order_number = 1, .amount = 1, .customer = c });
+        _ = try expectCommitted(try tx.commit());
+    }
+    const info = try db.inspect();
+    try std.testing.expectEqual(@as(u64, 2), info.objects);
+    try std.testing.expectEqual(@as(u64, 1), info.reference_edges);
+    try std.testing.expectEqual(@as(u32, 2), info.registered_classes);
+    try std.testing.expectEqual(@as(u32, 1), info.registered_relationships);
+    try std.testing.expectEqual(@as(u64, 1), info.commit_seq);
+    try std.testing.expectEqual(@as(u64, 1), info.schema_epoch);
+}
+
+// ---------------------------------------------------------------------------
+// Offline migration (T-27)
+// ---------------------------------------------------------------------------
+
+fn migrateItemV1toV2(alloc: std.mem.Allocator, old_payload: []const u8) anyerror![]const u8 {
+    const jom_codec = @import("root.zig").codec;
+    const old = try jom_codec.decode(ItemV1, old_payload, alloc);
+    const new_value = ItemV2{ .a = old.a, .b = old.a * 10 };
+    var buf: std.ArrayList(u8) = .empty;
+    try jom_codec.encode(ItemV2, alloc, &new_value, &buf);
+    return buf.items;
+}
+
+test "T-27 migration: transform + epoch bump, crash leaves old schema" {
+    var tdb = try TestDb.init();
+    defer tdb.deinit();
+
+    const db = try jom.Database.open(std.testing.allocator, tdb.path, .{ .event_log = .off });
+    defer db.close();
+    var session = db.session();
+    defer session.deinit();
+
+    var item_oid: jom.Oid = undefined;
+    {
+        var tx = try session.begin(.read_write);
+        defer tx.deinit();
+        const item = try tx.create(ItemV1, .{ .a = 7 });
+        item_oid = item.oid;
+        _ = try expectCommitted(try tx.commit());
+    }
+
+    // A crash at the durability boundary leaves the OLD coherent schema.
+    db.fault_point = .before_backend_commit;
+    try std.testing.expectError(error.InjectedFault, db.migrateSchema(.{
+        .new_epoch = 2,
+        .steps = &.{.{ .class_id = 8003, .new_layout_version = 2, .transform = migrateItemV1toV2 }},
+    }));
+    db.fault_point = .none;
+    {
+        var tx = try session.begin(.read_only);
+        defer tx.deinit();
+        try std.testing.expectEqual(@as(i64, 7), try tx.get(Ref(ItemV1).fromOid(item_oid), .a));
+        // Reading with the new layout against the old records is rejected.
+        try std.testing.expectError(error.SchemaMismatch, tx.get(Ref(ItemV2).fromOid(item_oid), .b));
+    }
+
+    // A transaction begun before the migration fails epoch validation after.
+    var stale = try session.begin(.read_write);
+    defer stale.deinit();
+
+    try db.migrateSchema(.{
+        .new_epoch = 2,
+        .steps = &.{.{ .class_id = 8003, .new_layout_version = 2, .transform = migrateItemV1toV2 }},
+    });
+    try std.testing.expectEqual(@as(u64, 2), db.schema_epoch);
+
+    _ = try stale.create(ItemV1, .{ .a = 1 });
+    try std.testing.expectError(error.SchemaMismatch, stale.commit());
+
+    {
+        var tx = try session.begin(.read_only);
+        defer tx.deinit();
+        const item = Ref(ItemV2).fromOid(item_oid);
+        try std.testing.expectEqual(@as(i64, 7), try tx.get(item, .a));
+        try std.testing.expectEqual(@as(i64, 70), try tx.get(item, .b));
+    }
+    {
+        const info = try db.inspect();
+        try std.testing.expectEqual(@as(u64, 2), info.schema_epoch);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Logical certifier (T-28)
+// ---------------------------------------------------------------------------
+
+test "T-28 certifier: healthy database passes, corruption is detected" {
+    var tdb = try TestDb.init();
+    defer tdb.deinit();
+
+    {
+        const db = try tdb.open();
+        defer db.close();
+        var session = db.session();
+        defer session.deinit();
+        var tx = try session.begin(.read_write);
+        defer tx.deinit();
+        const c = try tx.create(Customer, .{ .name = "Acme", .credit_limit = 1 });
+        const o = try tx.create(Order, .{ .order_number = 5, .amount = 1, .customer = c });
+        const d = try tx.createDict(Order, i64);
+        try tx.dictPut(d, @as(i64, 5), o);
+        _ = try expectCommitted(try tx.commit());
+
+        var report = try db.certify(std.testing.allocator);
+        defer report.deinit();
+        try std.testing.expect(report.ok());
+        try std.testing.expectEqual(@as(u64, 2), report.checked_objects);
+    }
+    {
+        // Corrupt a derived dictionary entry out-of-band: the certifier
+        // must detect the malformed (non-int-width) key.
+        var raw = try jom.sqlite.Conn.open(tdb.path);
+        defer raw.close();
+        try raw.exec("UPDATE collection_entries SET key = X'0102' WHERE collection_serial = (SELECT max(serial) FROM collections);");
+
+        const db = try tdb.open();
+        defer db.close();
+        var report = try db.certify(std.testing.allocator);
+        defer report.deinit();
+        try std.testing.expect(!report.ok());
+        var found = false;
+        for (report.problems) |p| {
+            if (p.kind == .malformed_collection_key) found = true;
+        }
+        try std.testing.expect(found);
+    }
+    {
+        // Remove an authoritative edge row: payload agreement breaks.
+        var raw = try jom.sqlite.Conn.open(tdb.path);
+        defer raw.close();
+        try raw.exec("DELETE FROM reference_edges WHERE to_serial = (SELECT max(serial) FROM objects WHERE class_id = 8001);");
+
+        const db = try tdb.open();
+        defer db.close();
+        var report = try db.certify(std.testing.allocator);
+        defer report.deinit();
+        try std.testing.expect(!report.ok());
+        var found = false;
+        for (report.problems) |p| {
+            if (p.kind == .edge_payload_mismatch) found = true;
+        }
+        try std.testing.expect(found);
+    }
+    {
+        // Fabricate an edge to a nonexistent target: dangling reference.
+        var raw = try jom.sqlite.Conn.open(tdb.path);
+        defer raw.close();
+        try raw.exec(
+            \\INSERT INTO reference_edges(from_serial, property_id, to_serial, relationship_id)
+            \\VALUES ((SELECT max(serial) FROM objects WHERE class_id = 8002), 3, 999999, 30);
+        );
+
+        const db = try tdb.open();
+        defer db.close();
+        var report = try db.certify(std.testing.allocator);
+        defer report.deinit();
+        var found = false;
+        for (report.problems) |p| {
+            if (p.kind == .dangling_reference) found = true;
+        }
+        try std.testing.expect(found);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Consistent backup + restore (T-29)
+// ---------------------------------------------------------------------------
+
+test "T-29 backup under an open snapshot, restore yields coherent database" {
+    var tdb = try TestDb.init();
+    defer tdb.deinit();
+
+    const backup_path = try std.fmt.allocPrintSentinel(
+        std.testing.allocator,
+        ".zig-cache/tmp/{s}/backup.db",
+        .{tdb.tmp.sub_path},
+        0,
+    );
+    defer std.testing.allocator.free(backup_path);
+
+    var first_oid: jom.Oid = undefined;
+    var second_oid: jom.Oid = undefined;
+    {
+        const db = try tdb.open();
+        defer db.close();
+        var session = db.session();
+        defer session.deinit();
+        {
+            var tx = try session.begin(.read_write);
+            defer tx.deinit();
+            const c = try tx.create(Customer, .{ .name = "First", .credit_limit = 1 });
+            const o = try tx.create(Order, .{ .order_number = 1, .amount = 1, .customer = c });
+            first_oid = c.oid;
+            second_oid = o.oid;
+            _ = try expectCommitted(try tx.commit());
+        }
+
+        // A long-running read holds a snapshot while the backup runs: the
+        // backup must still be transactionally consistent.
+        var reader = try session.begin(.read_only);
+        defer reader.deinit();
+        try db.backupTo(backup_path);
+
+        // Post-backup commits must not appear in the backup.
+        var tx = try session.begin(.read_write);
+        defer tx.deinit();
+        _ = try tx.create(Customer, .{ .name = "AfterBackup", .credit_limit = 2 });
+        _ = try expectCommitted(try tx.commit());
+    }
+    {
+        // Restore: overwrite the database file with the backup bytes
+        // (checkpointed state included; stale WAL sidecars removed).
+        const io = std.testing.io;
+        const cwd = std.Io.Dir.cwd();
+        var buf: [1 << 20]u8 = undefined;
+        const bytes = try cwd.readFile(io, backup_path, &buf);
+
+        const db_copy = try jom.Database.open(std.testing.allocator, tdb.path, .{ .event_log = .off });
+        db_copy.close();
+
+        cwd.deleteFile(io, tdb.path) catch {};
+        try cwd.writeFile(io, .{ .sub_path = tdb.path, .data = bytes });
+
+        const db = try tdb.open();
+        defer db.close();
+        var session = db.session();
+        defer session.deinit();
+        var tx = try session.begin(.read_only);
+        defer tx.deinit();
+
+        try std.testing.expectEqualStrings("First", try tx.get(Ref(Customer).fromOid(first_oid), .name));
+        const got = try tx.mkGet(Ref(Customer).fromOid(first_oid), Order, .customer, @as(i64, 1));
+        try std.testing.expect(got != null);
+        try std.testing.expect(got.?.oid.eql(second_oid));
+        // The post-backup commit is gone; the restored database is coherent.
+        try std.testing.expect((try tx.getRoot(Customer, "missing")) == null);
+        const info = try db.inspect();
+        try std.testing.expectEqual(@as(u64, 2), info.objects);
+    }
+}

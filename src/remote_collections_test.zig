@@ -1,0 +1,299 @@
+//! P2 pass 3 tests: remote collections, inverses, member-key dictionaries,
+//! and change subscription with long-poll push semantics.
+
+const std = @import("std");
+const jom = @import("root.zig");
+const Ref = jom.Ref;
+
+const Customer = struct {
+    pub const jom = .{
+        .class_id = 9201,
+        .layout_version = 1,
+        .property_ids = .{ .name = 1, .credit_limit = 2 },
+    };
+    name: []const u8,
+    credit_limit: i64,
+};
+
+const Order = struct {
+    pub const jom = .{
+        .class_id = 9202,
+        .layout_version = 1,
+        .property_ids = .{ .order_number = 1, .amount = 2, .customer = 3 },
+        .relationships = .{
+            .customer = .{
+                .id = 40,
+                .cardinality = .one_to_many,
+                .on_delete = .nullify,
+                .member_key = .{ .field = .order_number, .unique = true },
+            },
+        },
+    };
+    order_number: i64,
+    amount: f64,
+    customer: ?Ref(Customer) = null,
+};
+
+const token = [16]u8{ 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7 };
+
+const Env = struct {
+    path: [:0]u8,
+    tmp: std.testing.TmpDir,
+    db: *jom.Database,
+    server: *jom.Server,
+
+    fn init() !Env {
+        const tmp = std.testing.tmpDir(.{});
+        const path = try std.fmt.allocPrintSentinel(std.testing.allocator, ".zig-cache/tmp/{s}/t.db", .{tmp.sub_path}, 0);
+        const db = try jom.Database.open(std.testing.allocator, path, .{ .event_log = .off });
+        errdefer db.close();
+        try db.registerClass(Customer);
+        try db.registerClass(Order);
+        const server = try jom.Server.start(std.testing.allocator, db, token);
+        return .{ .path = path, .tmp = tmp, .db = db, .server = server };
+    }
+
+    fn deinit(self: *Env) void {
+        self.server.stop();
+        self.db.close();
+        std.testing.allocator.free(self.path);
+        self.tmp.cleanup();
+    }
+
+    fn client(self: *Env) !*jom.Client {
+        return jom.Client.connect(std.testing.allocator, "127.0.0.1", self.server.port(), token);
+    }
+};
+
+fn expectCommittedSeq(result: jom.CommitResult) !u64 {
+    return switch (result) {
+        .committed => |c| c.commit_sequence,
+        .conflict => return error.TestUnexpectedConflict,
+    };
+}
+
+fn keyBytes(k: i64) [8]u8 {
+    var buf: [8]u8 = undefined;
+    _ = jom.encodeKey(i64, k, &buf);
+    return buf;
+}
+
+test "remote set: membership with overlay, persistence, deletion" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    var env = try Env.init();
+    defer env.deinit();
+    const c = try env.client();
+    defer c.close();
+
+    var set: u64 = 0;
+    var m1: u64 = 0;
+    var m2: u64 = 0;
+    {
+        const tx = try c.begin(.read_write);
+        set = try tx.createSet(9202);
+        m1 = try tx.create(9202, 1, try encodeOrder(a, 1, 1, null));
+        m2 = try tx.create(9202, 1, try encodeOrder(a, 2, 2, null));
+        try tx.setAdd(set, m1);
+        try tx.setAdd(set, m2);
+        try tx.setRemove(set, m2);
+        // Read-your-writes through the overlay.
+        try std.testing.expect(try tx.setContains(set, m1));
+        try std.testing.expect(!try tx.setContains(set, m2));
+        _ = try expectCommittedSeq(try tx.commit(null));
+    }
+    {
+        const tx = try c.begin(.read_only);
+        const members = try tx.setMembers(set);
+        try std.testing.expectEqual(@as(usize, 1), members.len);
+        try std.testing.expectEqual(m1, members[0]);
+        _ = try tx.commit(null);
+    }
+    {
+        // Delete the collection; it stops resolving.
+        const tx = try c.begin(.read_write);
+        try tx.deleteCollection(set);
+        _ = try expectCommittedSeq(try tx.commit(null));
+        const tx2 = try c.begin(.read_only);
+        const result = tx2.setMembers(set);
+        try std.testing.expectError(error.NotFound, result);
+        _ = try tx2.commit(null);
+    }
+}
+
+test "remote dict: keys as canonical bytes, ordered iteration, overwrite" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    var env = try Env.init();
+    defer env.deinit();
+    const c = try env.client();
+    defer c.close();
+
+    var dict: u64 = 0;
+    var o1: u64 = 0;
+    var o2: u64 = 0;
+    {
+        const tx = try c.begin(.read_write);
+        dict = try tx.createDict(9202, 1, true); // int_signed keys, unique
+        o1 = try tx.create(9202, 1, try encodeOrder(a, 10, 1, null));
+        o2 = try tx.create(9202, 1, try encodeOrder(a, 20, 2, null));
+        try tx.dictPut(dict, &keyBytes(20), o2);
+        try tx.dictPut(dict, &keyBytes(10), o1);
+        // Unique overwrite: key 10 now maps to o2.
+        try tx.dictPut(dict, &keyBytes(10), o2);
+        _ = try expectCommittedSeq(try tx.commit(null));
+    }
+    {
+        const tx = try c.begin(.read_only);
+        const got = try tx.dictGet(dict, &keyBytes(10));
+        try std.testing.expect(got != null);
+        try std.testing.expectEqual(o2, got.?);
+        try std.testing.expect((try tx.dictGet(dict, &keyBytes(999))) == null);
+
+        // Ordered iteration by canonical key bytes (big-endian integers:
+        // negative keys sort first).
+        const entries = try tx.dictEntries(dict);
+        try std.testing.expectEqual(@as(usize, 2), entries.len);
+        var kb1: [8]u8 = undefined;
+        _ = jom.encodeKey(i64, 10, &kb1);
+        try std.testing.expectEqualSlices(u8, &kb1, entries[0].key);
+        try std.testing.expectEqual(o2, entries[0].member);
+        _ = try tx.commit(null);
+    }
+}
+
+test "remote inverses and member-key dictionaries from payloads" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    var env = try Env.init();
+    defer env.deinit();
+    const c = try env.client();
+    defer c.close();
+
+    var customer: u64 = 0;
+    var order: u64 = 0;
+    {
+        const tx = try c.begin(.read_write);
+        customer = try tx.create(9201, 1, try encodeCustomer(a, "Acme", 1));
+        order = try tx.create(9202, 1, try encodeOrder(a, 5, 1, customer));
+        _ = try expectCommittedSeq(try tx.commit(null));
+    }
+    {
+        // Derived inverse computed from the reference-edge inventory.
+        const tx = try c.begin(.read_only);
+        const members = try tx.inverseOf(40, customer);
+        try std.testing.expectEqual(@as(usize, 1), members.len);
+        try std.testing.expectEqual(order, members[0]);
+        _ = try tx.commit(null);
+    }
+    {
+        // Rekey the member: the member-key dictionary follows the payload.
+        const tx = try c.begin(.read_write);
+        _ = try tx.read(order);
+        try tx.update(order, 9202, 1, try encodeOrder(a, 6, 1, customer));
+        _ = try expectCommittedSeq(try tx.commit(null));
+    }
+    {
+        const tx = try c.begin(.read_only);
+        const entries = try tx.mkEntries(40, customer);
+        try std.testing.expectEqual(@as(usize, 1), entries.len);
+        var kb6: [8]u8 = undefined;
+        _ = jom.encodeKey(i64, 6, &kb6);
+        try std.testing.expectEqualSlices(u8, &kb6, entries[0].key);
+        try std.testing.expectEqual(order, entries[0].member);
+        _ = try tx.commit(null);
+    }
+}
+
+test "subscription: long-poll delivers commits made by another client" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    var env = try Env.init();
+    defer env.deinit();
+
+    const watcher = try env.client();
+    defer watcher.close();
+    const writer = try env.client();
+    defer writer.close();
+
+    var serial: u64 = 0;
+    {
+        const tx = try watcher.begin(.read_write);
+        serial = try tx.create(9201, 1, try encodeCustomer(a, "v1", 1));
+        _ = try expectCommittedSeq(try tx.commit(null));
+    }
+
+    // Subscribe after the first commit.
+    const start = try watcher.subscribeChanges();
+    try std.testing.expect(start >= 1);
+
+    // Another client commits while the watcher is (about to be) idle.
+    {
+        const tx = try writer.begin(.read_write);
+        _ = try tx.read(serial);
+        try tx.update(serial, 9201, 1, try encodeCustomer(a, "v2", 2));
+        _ = try expectCommittedSeq(try tx.commit(null));
+    }
+
+    // Long-poll returns the missed batch and prunes the watcher's cache.
+    const t0 = @import("diagnostics/events.zig").wallClockMillis();
+    const batches = try watcher.pollChanges(2000);
+    defer batches.deinit(watcher.arena_state.allocator());
+    const elapsed = @import("diagnostics/events.zig").wallClockMillis() - t0;
+    try std.testing.expect(batches.items.len >= 1);
+    try std.testing.expect(elapsed < 1500); // returned well before timeout
+    try std.testing.expect(watcher.coherent);
+
+    // The next transactional read observes the fresh value (cache pruned).
+    {
+        const tx = try watcher.begin(.read_only);
+        const r = try tx.read(serial);
+        const value = try jom.codec.decode(Customer, r.payload, a);
+        try std.testing.expectEqualStrings("v2", value.name);
+        _ = try tx.commit(null);
+    }
+
+    // With no further commits, a short poll times out empty.
+    {
+        const t1 = @import("diagnostics/events.zig").wallClockMillis();
+        const empty = try watcher.pollChanges(50);
+        defer empty.deinit(watcher.arena_state.allocator());
+        const took = @import("diagnostics/events.zig").wallClockMillis() - t1;
+        try std.testing.expectEqual(@as(usize, 0), empty.items.len);
+        try std.testing.expect(took >= 40);
+    }
+}
+
+// ---- helpers --------------------------------------------------------------
+
+fn encodeCustomer(alloc: std.mem.Allocator, name: []const u8, credit: i64) ![]const u8 {
+    var value = Customer{ .name = name, .credit_limit = credit };
+    var buf: std.ArrayList(u8) = .empty;
+    try jom.codec.encode(Customer, alloc, &value, &buf);
+    return buf.items;
+}
+
+fn encodeOrder(alloc: std.mem.Allocator, order_number: i64, amount: f64, customer: ?u64) ![]const u8 {
+    // The wire payload carries the reference by serial; the database id
+    // component is not authoritative for raw creates (existence is
+    // validated by serial at commit).
+    const value = Order{
+        .order_number = order_number,
+        .amount = amount,
+        .customer = if (customer) |s|
+            Ref(Customer).fromOid(.{ .database_id = @splat(0), .serial = s })
+        else
+            null,
+    };
+    var buf: std.ArrayList(u8) = .empty;
+    try jom.codec.encode(Order, alloc, &value, &buf);
+    return buf.items;
+}
