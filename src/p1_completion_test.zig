@@ -527,3 +527,58 @@ test "T-29 backup under an open snapshot, restore yields coherent database" {
         try std.testing.expectEqual(@as(u64, 2), info.objects);
     }
 }
+
+test "member-key index: rebuilt on restart, certifier verifies both directions" {
+    var tdb = try TestDb.init();
+    defer tdb.deinit();
+
+    var c_oid: jom.Oid = undefined;
+    var o_oid: jom.Oid = undefined;
+    {
+        const db = try tdb.open();
+        defer db.close();
+        var session = db.session();
+        defer session.deinit();
+        var tx = try session.begin(.read_write);
+        defer tx.deinit();
+        const c = try tx.create(Customer, .{ .name = "Acme", .credit_limit = 1 });
+        const o = try tx.create(Order, .{ .order_number = 5, .amount = 1, .customer = c });
+        c_oid = c.oid;
+        o_oid = o.oid;
+        _ = try expectCommitted(try tx.commit());
+    }
+    {
+        // Restart: the index is rebuilt by registerClass from authoritative
+        // payloads; reads and the certifier both hold.
+        const db = try tdb.open();
+        defer db.close();
+        var session = db.session();
+        defer session.deinit();
+        var tx = try session.begin(.read_only);
+        defer tx.deinit();
+        const got = try tx.mkGet(Ref(Customer).fromOid(c_oid), Order, .customer, @as(i64, 5));
+        try std.testing.expect(got != null);
+        try std.testing.expect(got.?.oid.eql(o_oid));
+        try std.testing.expectEqual(@as(u64, 1), try tx.mkCount(Ref(Customer).fromOid(c_oid), Order, .customer));
+        _ = try tx.commit();
+        var report = try db.certify(std.testing.allocator);
+        defer report.deinit();
+        try std.testing.expect(report.ok());
+    }
+    {
+        // Out-of-band corruption of the derived index (after the rebuild at
+        // open) is detected by the certifier in both directions.
+        const db = try tdb.open();
+        defer db.close();
+        var raw = try jom.sqlite.Conn.open(tdb.path);
+        defer raw.close();
+        try raw.exec("DELETE FROM member_key_index;");
+        var report = try db.certify(std.testing.allocator);
+        defer report.deinit();
+        var found = false;
+        for (report.problems) |p| {
+            if (p.kind == .member_key_index_mismatch) found = true;
+        }
+        try std.testing.expect(found);
+    }
+}

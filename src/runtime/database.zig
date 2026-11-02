@@ -134,6 +134,9 @@ pub const Database = struct {
     certifier_counts: struct { objects: u64 = 0, edges: u64 = 0, collections: u64 = 0 } = .{},
     /// Structured event log for debugging; disabled unless it opens.
     event_log: EventLog = EventLog.disabled(),
+    /// Prepared-statement cache for the WRITER connection's hot commit
+    /// paths (guarded by `mutex`; SQL literals hash by content).
+    stmt_cache: std.StringHashMapUnmanaged(sqlite.Stmt) = .empty,
 
     pub fn open(allocator: std.mem.Allocator, path: [:0]const u8, options: OpenOptions) Error!*Database {
         // INV: pin a supported backend version; a vendor bump cannot pass
@@ -194,11 +197,31 @@ pub const Database = struct {
         return self;
     }
 
+    /// Fetch a cached prepared statement for `sql` (writer connection;
+    /// caller must hold `mutex` — all commit paths do). Returned statements
+    /// are reset and unbound; release with `release()` (reset only), never
+    /// finalize.
+    pub fn prepareCached(self: *Database, sql: []const u8) error{ StorageError, OutOfMemory }!sqlite.Stmt {
+        if (self.stmt_cache.get(sql)) |stmt| {
+            stmt.resetForReuse();
+            return stmt;
+        }
+        const stmt = self.writer.prepare(sql) catch return error.StorageError;
+        self.stmt_cache.put(self.allocator, sql, stmt) catch {
+            stmt.finalize();
+            return error.OutOfMemory;
+        };
+        return stmt;
+    }
+
     pub fn close(self: *Database) void {
         if (self.closed) return;
         self.closed = true;
         self.event_log.logPlain("db_close");
         self.event_log.close();
+        var cit = self.stmt_cache.valueIterator();
+        while (cit.next()) |stmt| stmt.finalize();
+        self.stmt_cache.deinit(self.allocator);
         self.registry.deinit();
         self.shared_transients.deinit(self.shared_arena_state.allocator());
         self.shared_arena_state.deinit();
@@ -293,6 +316,14 @@ pub const Database = struct {
                 \\  name TEXT PRIMARY KEY,
                 \\  acked_position INTEGER NOT NULL
                 \\);
+                \\CREATE TABLE member_key_index(
+                \\  relationship_id INTEGER NOT NULL,
+                \\  owner_serial INTEGER NOT NULL,
+                \\  key BLOB NOT NULL,
+                \\  member_serial INTEGER NOT NULL,
+                \\  PRIMARY KEY (relationship_id, owner_serial, key, member_serial)
+                \\) WITHOUT ROWID;
+                \\CREATE INDEX member_key_index_by_member ON member_key_index(member_serial);
                 \\CREATE TABLE change_batches(
                 \\  sequence INTEGER PRIMARY KEY,
                 \\  incarnation INTEGER NOT NULL,
@@ -404,6 +435,14 @@ pub const Database = struct {
             \\  name TEXT PRIMARY KEY,
             \\  acked_position INTEGER NOT NULL
             \\);
+            \\CREATE TABLE IF NOT EXISTS member_key_index(
+            \\  relationship_id INTEGER NOT NULL,
+            \\  owner_serial INTEGER NOT NULL,
+            \\  key BLOB NOT NULL,
+            \\  member_serial INTEGER NOT NULL,
+            \\  PRIMARY KEY (relationship_id, owner_serial, key, member_serial)
+            \\) WITHOUT ROWID;
+            \\CREATE INDEX IF NOT EXISTS member_key_index_by_member ON member_key_index(member_serial);
             \\CREATE TABLE IF NOT EXISTS change_batches(
             \\  sequence INTEGER PRIMARY KEY,
             \\  incarnation INTEGER NOT NULL,
@@ -592,7 +631,68 @@ pub const Database = struct {
     /// duplicate id: re-registering the same class id errors).
     pub fn registerClass(self: *Database, comptime T: type) Error!void {
         try self.registry.registerClass(T);
-        self.event_log.log("class_register", "class_id={d}", .{comptime schema.classDefOf(T).class_id});
+        const def = comptime schema.classDefOf(T);
+        self.event_log.log("class_register", "class_id={d}", .{def.class_id});
+        // Rebuild the derived member-key index for this class's keyed
+        // relationships (cheap: one scan per relationship; keeps the
+        // index correct across restarts and schema additions).
+        for (self.registry.classFor(def.class_id).?.rels) |rel| {
+            if (rel.member_key_property_id != 0) {
+                try self.rebuildMemberKeyIndexRel(&rel);
+            }
+        }
+    }
+
+    /// Rebuild one relationship's member-key index rows from authoritative
+    /// edges + payloads (derived state, INV-09; certifier verifies both
+    /// directions).
+    fn rebuildMemberKeyIndexRel(self: *Database, rel: *const registry_mod.RelationshipDesc) Error!void {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        try self.writer.exec("BEGIN IMMEDIATE;");
+        errdefer self.writer.exec("ROLLBACK;") catch {};
+
+        {
+            var del = try self.writer.prepare("DELETE FROM member_key_index WHERE relationship_id = ?;");
+            defer del.finalize();
+            try del.bindInt(1, @intCast(rel.id));
+            _ = try del.step();
+        }
+        const vt = self.registry.classFor(rel.source_class_id) orelse {
+            try self.writer.exec("COMMIT;");
+            return;
+        };
+        var scratch = std.heap.ArenaAllocator.init(self.allocator);
+        defer scratch.deinit();
+        const a = scratch.allocator();
+
+        var sel = try self.writer.prepare(
+            "SELECT e.from_serial, e.to_serial, o.payload FROM reference_edges e JOIN objects o ON o.serial = e.from_serial WHERE e.relationship_id = ?;",
+        );
+        defer sel.finalize();
+        try sel.bindInt(1, @intCast(rel.id));
+        var rows: std.ArrayList(struct { from: u64, to: u64, payload: []u8 }) = .empty;
+        while (try sel.step() == .row) {
+            try rows.append(a, .{
+                .from = @intCast(@max(sel.columnInt(0), 0)),
+                .to = @intCast(@max(sel.columnInt(1), 0)),
+                .payload = a.dupe(u8, sel.columnBlob(2)) catch return error.OutOfMemory,
+            });
+        }
+        for (rows.items) |row| {
+            const key = (vt.key_of(row.payload, rel.member_key_property_id, a) catch continue) orelse continue;
+            var ins = try self.writer.prepare(
+                "INSERT OR REPLACE INTO member_key_index(relationship_id, owner_serial, key, member_serial) VALUES(?, ?, ?, ?);",
+            );
+            defer ins.finalize();
+            try ins.bindInt(1, @intCast(rel.id));
+            try ins.bindInt(2, @intCast(row.to));
+            try ins.bindBlob(3, key);
+            try ins.bindInt(4, @intCast(row.from));
+            _ = try ins.step();
+        }
+        try self.writer.exec("COMMIT;");
+        self.event_log.log("member_key_rebuild", "rel={d} rows={d}", .{ rel.id, rows.items.len });
     }
 
     /// Create a node-shared transient, visible to every session of this
