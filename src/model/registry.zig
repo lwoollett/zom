@@ -112,6 +112,8 @@ pub const Registry = struct {
     by_rel_id: std.AutoHashMapUnmanaged(u32, *const RelationshipDesc) = .empty,
     /// relationship id -> owner class vtable (for staged-payload walks).
     rel_owner: std.AutoHashMapUnmanaged(u32, *const ClassVTable) = .empty,
+    /// Dense list for ordered scans (certifier).
+    rel_list: std.ArrayList(*const RelationshipDesc) = .empty,
     /// Vtables allocated by registerClass, freed in deinit.
     allocated: std.ArrayList(*ClassVTable) = .empty,
 
@@ -133,6 +135,7 @@ pub const Registry = struct {
         self.by_class.deinit(self.alloc);
         self.by_rel_id.deinit(self.alloc);
         self.rel_owner.deinit(self.alloc);
+        self.rel_list.deinit(self.alloc);
     }
 
     pub fn registerClass(self: *Registry, comptime T: type) Error!void {
@@ -151,6 +154,7 @@ pub const Registry = struct {
         for (stored.rels) |*rel| {
             self.by_rel_id.put(self.alloc, rel.id, rel) catch return error.OutOfMemory;
             self.rel_owner.put(self.alloc, rel.id, stored) catch return error.OutOfMemory;
+            self.rel_list.append(self.alloc, rel) catch return error.OutOfMemory;
         }
     }
 
@@ -193,6 +197,11 @@ pub const Registry = struct {
     pub fn dynamicPropertiesOf(self: *const Registry, class_id: u64) []const *DynamicPropertyDesc {
         const list = self.dynamic_by_class.get(class_id) orelse return &.{};
         return list.items;
+    }
+
+    /// All registered relationship descriptors (certifier scans).
+    pub fn relationships(self: *const Registry) []const *const RelationshipDesc {
+        return self.rel_list.items;
     }
 
     pub fn relationship(self: *const Registry, rel_id: u32) ?*const RelationshipDesc {

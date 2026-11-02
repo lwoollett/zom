@@ -23,6 +23,7 @@ pub const ProblemKind = enum {
     malformed_collection_key,
     duplicate_unique_key,
     ownership_cycle,
+    member_key_index_mismatch,
 };
 
 pub const Problem = struct {
@@ -255,7 +256,85 @@ pub fn certify(db: anytype, alloc: std.mem.Allocator) !Report {
         }
     }
 
-    // 9. Ownership acyclicity: follow cascade edges from every child.
+    // 9. Member-key index agreement, BOTH directions: every index row must
+    // be reproducible from the member's authoritative payload (key matches,
+    // edge exists, condition holds), and every edge of a keyed relationship
+    // whose condition holds must have its index row.
+    {
+        // Direction 1: index rows reproducible from payloads.
+        var istmt = try conn.prepare(
+            "SELECT relationship_id, owner_serial, key, member_serial FROM member_key_index;",
+        );
+        defer istmt.finalize();
+        while (try istmt.step() == .row) {
+            const rel_id: u32 = @intCast(std.math.clamp(istmt.columnInt(0), 0, std.math.maxInt(i32)));
+            const owner: u64 = @intCast(@max(istmt.columnInt(1), 0));
+            const key = istmt.columnBlob(2);
+            const member: u64 = @intCast(@max(istmt.columnInt(3), 0));
+
+            const rel = db.registry.relationship(rel_id) orelse {
+                try problems.append(alloc, .{ .kind = .member_key_index_mismatch, .serial = member });
+                continue;
+            };
+            var fobj = try conn.prepare("SELECT class_id, payload FROM objects WHERE serial = ?;");
+            defer fobj.finalize();
+            try fobj.bindInt(1, @intCast(member));
+            if (try fobj.step() != .row) {
+                try problems.append(alloc, .{ .kind = .member_key_index_mismatch, .serial = member });
+                continue;
+            }
+            const vt = db.registry.classFor(@intCast(@max(fobj.columnInt(0), 0))) orelse continue;
+            const payload_key = (vt.key_of(fobj.columnBlob(1), rel.member_key_property_id, db.certifier_scratch.allocator()) catch continue) orelse {
+                try problems.append(alloc, .{ .kind = .member_key_index_mismatch, .serial = member });
+                continue;
+            };
+            if (!std.mem.eql(u8, payload_key, key)) {
+                try problems.append(alloc, .{ .kind = .member_key_index_mismatch, .serial = member });
+                continue;
+            }
+            var est = try conn.prepare(
+                "SELECT 1 FROM reference_edges WHERE relationship_id = ? AND from_serial = ? AND to_serial = ?;",
+            );
+            defer est.finalize();
+            try est.bindInt(1, @intCast(rel_id));
+            try est.bindInt(2, @intCast(member));
+            try est.bindInt(3, @intCast(owner));
+            if (try est.step() != .row) {
+                try problems.append(alloc, .{ .kind = .member_key_index_mismatch, .serial = member });
+            }
+        }
+
+        // Direction 2: every conditioned edge of a keyed rel is indexed.
+        for (db.registry.relationships()) |rel| {
+            if (rel.member_key_property_id == 0) continue;
+            var estmt = try conn.prepare(
+                "SELECT from_serial, to_serial, o.payload FROM reference_edges e JOIN objects o ON o.serial = e.from_serial WHERE e.relationship_id = ?;",
+            );
+            defer estmt.finalize();
+            try estmt.bindInt(1, @intCast(rel.id));
+            while (try estmt.step() == .row) {
+                const member: u64 = @intCast(@max(estmt.columnInt(0), 0));
+                const owner: u64 = @intCast(@max(estmt.columnInt(1), 0));
+                const vt = db.registry.classFor(rel.source_class_id) orelse continue;
+                if (rel.condition) |cd| {
+                    const ck = (vt.key_of(estmt.columnBlob(2), cd.property_id, db.certifier_scratch.allocator()) catch continue) orelse continue;
+                    if (!std.mem.eql(u8, ck, cd.expected_key)) continue; // condition false: not indexed
+                }
+                var kst = try conn.prepare(
+                    "SELECT 1 FROM member_key_index WHERE relationship_id = ? AND owner_serial = ? AND member_serial = ?;",
+                );
+                defer kst.finalize();
+                try kst.bindInt(1, @intCast(rel.id));
+                try kst.bindInt(2, @intCast(owner));
+                try kst.bindInt(3, @intCast(member));
+                if (try kst.step() != .row) {
+                    try problems.append(alloc, .{ .kind = .member_key_index_mismatch, .serial = member });
+                }
+            }
+        }
+    }
+
+    // 10. Ownership acyclicity: follow cascade edges from every child.
     {
         var rels = try conn.prepare(
             "SELECT DISTINCT relationship_id FROM reference_edges;",

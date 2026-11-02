@@ -1205,7 +1205,9 @@ pub const Transaction = struct {
     }
 
     /// Iterate a member-key dictionary: entries ordered by canonical key,
-    /// then member serial. Keys are decoded member property values.
+    /// then member serial. Reads go through the derived member-key index;
+    /// dependencies are the owner's edge-version token plus each member's
+    /// edition (concurrent rekeys conflict).
     pub fn mkIter(
         self: *Transaction,
         owner_ref: anytype,
@@ -1216,22 +1218,25 @@ pub const Transaction = struct {
         const info = comptime memberKeyInfo(Source, rel_sel);
         const K = @FieldType(Source, info.key_field);
         const a = self.arena();
-        const target = owner_ref.oid.serial;
-
-        // Inverse dependency protects membership; member reads below
-        // protect the key values (rekeys change editions).
-        try self.recordEdgeDep(target);
-        const members = try self.inverseMembersRaw(target, info.rel_id, a);
+        const owner = owner_ref.oid.serial;
+        try self.recordEdgeDep(owner);
 
         var raw: std.ArrayList(coll.Entry) = .empty;
-        for (members.items) |serial| {
-            const r = try self.resolveSerial(serial);
-            const vt = self.db.registry.classFor(r.class_id) orelse continue;
-            const key_bytes = (vt.key_of(r.payload, info_rel_prop(Source, rel_sel), a) catch |err| switch (err) {
-                error.OutOfMemory => return error.OutOfMemory,
-                else => return error.CorruptionDetected,
-            }) orelse continue;
-            try raw.append(a, .{ .key = key_bytes, .member = serial });
+        {
+            var stmt = try self.read_conn.?.prepare(
+                "SELECT key, member_serial FROM member_key_index WHERE relationship_id = ? AND owner_serial = ?;",
+            );
+            defer stmt.finalize();
+            try stmt.bindInt(1, @intCast(info.rel_id));
+            try stmt.bindInt(2, @intCast(owner));
+            while (try stmt.step() == .row) {
+                const key_bytes = stmt.columnBlob(0);
+                if (key_bytes.len > coll.max_key_len) return error.CorruptionDetected;
+                const member: u64 = @intCast(@max(stmt.columnInt(1), 0));
+                // Edition dependency per member (concurrent rekey conflict).
+                _ = try self.resolveSerial(member);
+                try raw.append(a, .{ .key = try a.dupe(u8, key_bytes), .member = member });
+            }
         }
         std.mem.sort(coll.Entry, raw.items, {}, coll.entryLess);
         const entries = try a.alloc(DictEntry(Source, K), raw.items.len);
@@ -1244,17 +1249,6 @@ pub const Transaction = struct {
         return .{ .entries = entries, .i = 0 };
     }
 
-    fn info_rel_prop(comptime Source: type, comptime rel_sel: anytype) u32 {
-        const field_name = comptime schema.fieldName(rel_sel);
-        const rel = @field(Source.jom.relationships, field_name);
-        const kname = comptime schema.fieldName(rel.member_key.field);
-        const def = comptime schema.classDefOf(Source);
-        for (def.props) |p| {
-            if (std.mem.eql(u8, p.name, kname)) return p.id;
-        }
-        return 0;
-    }
-
     pub fn mkGet(
         self: *Transaction,
         owner_ref: anytype,
@@ -1264,16 +1258,24 @@ pub const Transaction = struct {
     ) Error!?ids.Ref(Source) {
         const info = comptime memberKeyInfo(Source, rel_sel);
         const K = @FieldType(Source, info.key_field);
+        const a = self.arena();
+        _ = a;
+        const owner = owner_ref.oid.serial;
+        try self.recordEdgeDep(owner);
         var kb: [8]u8 = undefined;
         const kbytes = coll.encodeKey(K, key, &kb);
-        var it = try self.mkIter(owner_ref, Source, rel_sel);
-        _ = &it;
-        while (it.next()) |entry| {
-            var eb: [8]u8 = undefined;
-            const ebytes = coll.encodeKey(K, entry.key, &eb);
-            if (std.mem.eql(u8, kbytes, ebytes)) return entry.member;
-        }
-        return null;
+
+        var stmt = try self.read_conn.?.prepare(
+            "SELECT member_serial FROM member_key_index WHERE relationship_id = ? AND owner_serial = ? AND key = ? ORDER BY member_serial LIMIT 1;",
+        );
+        defer stmt.finalize();
+        try stmt.bindInt(1, @intCast(info.rel_id));
+        try stmt.bindInt(2, @intCast(owner));
+        try stmt.bindBlob(3, kbytes);
+        if (try stmt.step() != .row) return null;
+        const member: u64 = @intCast(@max(stmt.columnInt(0), 0));
+        _ = try self.resolveSerial(member); // edition dependency
+        return ids.Ref(Source).fromOid(.{ .database_id = self.db.db_id, .serial = member });
     }
 
     pub fn mkCount(self: *Transaction, owner_ref: anytype, comptime Source: type, comptime rel_sel: anytype) Error!u64 {
@@ -1981,32 +1983,30 @@ pub const Transaction = struct {
     pub const RawMkEntry = struct { key: []const u8, member: u64 };
 
     /// Member-key dictionary iteration by relationship id: entries are
-    /// (member-key bytes, member serial) ordered by key then member.
+    /// (member-key bytes, member serial) ordered by key then member. Reads
+    /// through the derived member-key index (edge-version + edition deps).
     pub fn mkIterRaw(self: *Transaction, owner: u64, rel_id: u32, alloc: std.mem.Allocator) Error![]RawMkEntry {
         try self.requireActive();
         const rel = self.db.registry.relationship(rel_id) orelse return error.NotFound;
         if (rel.member_key_property_id == 0) return error.ClassMismatch;
         const a = self.arena();
         try self.recordEdgeDep(owner);
-        const members = try self.inverseMembersRaw(owner, rel_id, a);
 
         var raw: std.ArrayList(RawMkEntry) = .empty;
-        for (members.items) |serial| {
-            const r = try self.resolveSerial(serial);
-            const vt = self.db.registry.classFor(r.class_id) orelse continue;
-            const key_bytes = (vt.key_of(r.payload, rel.member_key_property_id, a) catch |err| switch (err) {
-                error.OutOfMemory => return error.OutOfMemory,
-                else => return error.CorruptionDetected,
-            }) orelse continue;
-            try raw.append(a, .{ .key = key_bytes, .member = serial });
-        }
-        std.mem.sort(RawMkEntry, raw.items, {}, struct {
-            fn lt(_: void, x: RawMkEntry, y: RawMkEntry) bool {
-                const c = std.mem.order(u8, x.key, y.key);
-                if (c != .eq) return c == .lt;
-                return x.member < y.member;
+        {
+            var stmt = try self.read_conn.?.prepare(
+                "SELECT key, member_serial FROM member_key_index WHERE relationship_id = ? AND owner_serial = ?;",
+            );
+            defer stmt.finalize();
+            try stmt.bindInt(1, @intCast(rel_id));
+            try stmt.bindInt(2, @intCast(owner));
+            while (try stmt.step() == .row) {
+                const key_bytes = stmt.columnBlob(0);
+                const member: u64 = @intCast(@max(stmt.columnInt(1), 0));
+                _ = try self.resolveSerial(member); // edition dependency
+                try raw.append(a, .{ .key = try a.dupe(u8, key_bytes), .member = member });
             }
-        }.lt);
+        }
         const out = alloc.alloc(RawMkEntry, raw.items.len) catch return error.OutOfMemory;
         for (raw.items, 0..) |e, i| {
             out[i] = .{
@@ -2122,7 +2122,7 @@ pub const Transaction = struct {
                 var wm = try db.writer.prepare(
                     "SELECT collected_request_seq FROM client_watermarks WHERE client_id = ?;",
                 );
-                defer wm.finalize();
+                defer wm.reset();
                 try wm.bindBlob(1, &key.client_id);
                 if (try wm.step() == .row) {
                     const watermark: u64 = @intCast(@max(wm.columnInt(0), 0));
@@ -2175,6 +2175,10 @@ pub const Transaction = struct {
         // payloads (INV-09) and bump the affected edge-version tokens.
         const touched_rels = try self.applyReferenceEdges(db.writer, new_seq);
 
+        // Maintain the derived member-key index (same invariants; verified
+        // bidirectionally by the certifier).
+        try self.applyMemberKeyIndex();
+
         // Apply collections: create rows, staged deltas, member-deletion
         // propagation, then purges. Order matters: staged adds of members
         // deleted in this same transaction must not survive propagation.
@@ -2184,14 +2188,14 @@ pub const Transaction = struct {
         try self.applyCollectionDeletes(db.writer);
         if (try self.checkUniqueConstraints(db.writer)) |c| return self.rollbackConflict(c);
         if (try self.checkOneToOneUniqueness(db.writer, touched_rels)) |c| return self.rollbackConflict(c);
-        if (try self.checkMemberKeyUniqueness(db.writer, touched_rels)) |c| return self.rollbackConflict(c);
+        if (try self.checkMemberKeyUniqueness()) |c| return self.rollbackConflict(c);
         try self.applyRoots(db.writer, new_seq);
 
         // Advance the durable commit sequence.
         {
             {
-                var stmt = try db.writer.prepare("UPDATE meta SET value = ? WHERE key = 'commit_seq';");
-                defer stmt.finalize();
+                var stmt = try db.prepareCached("UPDATE meta SET value = ? WHERE key = 'commit_seq';");
+                defer stmt.reset();
                 const seq_bytes = le64(new_seq);
                 try stmt.bindBlob(1, &seq_bytes);
                 _ = try stmt.step();
@@ -2209,7 +2213,7 @@ pub const Transaction = struct {
             var stmt = try db.writer.prepare(
                 "INSERT INTO outbox(commit_sequence, topic, payload) VALUES(?, ?, ?);",
             );
-            defer stmt.finalize();
+            defer stmt.reset();
             try stmt.bindInt(1, @intCast(new_seq));
             try stmt.bindText(2, e.topic);
             try stmt.bindBlob(3, e.payload);
@@ -2220,10 +2224,10 @@ pub const Transaction = struct {
         if (self.request_key) |key| {
             const digest = try self.computeDigest();
             const res_bytes = le64(new_seq);
-            var stmt = try db.writer.prepare(
+            var stmt = try db.prepareCached(
                 "INSERT INTO commit_outcomes(client_id, request_id, request_digest, commit_sequence, result, request_seq) VALUES(?, ?, ?, ?, ?, ?);",
             );
-            defer stmt.finalize();
+            defer stmt.reset();
             try stmt.bindBlob(1, &key.client_id);
             try stmt.bindBlob(2, &key.request_id);
             try stmt.bindBlob(3, &digest);
@@ -2266,8 +2270,9 @@ pub const Transaction = struct {
     /// Validate every recorded dependency against the connection's current
     /// committed state. Returns the first violation, if any.
     fn validateReadSet(self: *Transaction, conn: sqlite.Conn) Error!?Conflict {
-        var stmt = try conn.prepare("SELECT edition FROM objects WHERE serial = ?;");
-        defer stmt.finalize();
+        _ = conn; // statements resolve through the db-level cache
+        var stmt = try self.db.prepareCached("SELECT edition FROM objects WHERE serial = ?;");
+        defer stmt.reset();
 
         var it = self.read_set.iterator();
         while (it.next()) |entry| {
@@ -2298,14 +2303,15 @@ pub const Transaction = struct {
     }
 
     fn applyCreated(self: *Transaction, conn: sqlite.Conn, new_seq: u64) Error!void {
+        _ = conn; // statements resolve through the db-level cache
         var it = self.created.iterator();
         while (it.next()) |entry| {
             const serial = entry.key_ptr.*;
             const st = entry.value_ptr.*;
-            var stmt = try conn.prepare(
+            var stmt = try self.db.prepareCached(
                 "INSERT INTO objects(serial, class_id, layout_version, edition, flags, payload) VALUES(?, ?, ?, ?, ?, ?);",
             );
-            defer stmt.finalize();
+            defer stmt.reset();
             try stmt.bindInt(1, @intCast(serial));
             try stmt.bindInt(2, @intCast(st.class_id));
             try stmt.bindInt(3, @intCast(st.layout_version));
@@ -2322,14 +2328,15 @@ pub const Transaction = struct {
     }
 
     fn applyUpdated(self: *Transaction, conn: sqlite.Conn, new_seq: u64) Error!void {
+        _ = conn; // statements resolve through the db-level cache
         var it = self.updated.iterator();
         while (it.next()) |entry| {
             const serial = entry.key_ptr.*;
             const st = entry.value_ptr.*;
-            var stmt = try conn.prepare(
+            var stmt = try self.db.prepareCached(
                 "UPDATE objects SET class_id = ?, layout_version = ?, edition = ?, payload = ?, flags = ? WHERE serial = ?;",
             );
-            defer stmt.finalize();
+            defer stmt.reset();
             try stmt.bindInt(1, @intCast(st.class_id));
             try stmt.bindInt(2, @intCast(st.layout_version));
             try stmt.bindInt(3, @intCast(new_seq));
@@ -2346,11 +2353,12 @@ pub const Transaction = struct {
     }
 
     fn applyDeleted(self: *Transaction, conn: sqlite.Conn) Error!void {
+        _ = conn; // statements resolve through the db-level cache
         var it = self.deleted.iterator();
         while (it.next()) |entry| {
             const serial = entry.key_ptr.*;
-            var stmt = try conn.prepare("DELETE FROM objects WHERE serial = ?;");
-            defer stmt.finalize();
+            var stmt = try self.db.prepareCached("DELETE FROM objects WHERE serial = ?;");
+            defer stmt.reset();
             try stmt.bindInt(1, @intCast(serial));
             _ = try stmt.step();
         }
@@ -2377,8 +2385,9 @@ pub const Transaction = struct {
     }
 
     fn validateCollectionReadSet(self: *Transaction, conn: sqlite.Conn) Error!?Conflict {
-        var stmt = try conn.prepare("SELECT revision FROM collections WHERE serial = ?;");
-        defer stmt.finalize();
+        _ = conn; // statements resolve through the db-level cache
+        var stmt = try self.db.prepareCached("SELECT revision FROM collections WHERE serial = ?;");
+        defer stmt.reset();
         var it = self.collection_read_set.iterator();
         while (it.next()) |entry| {
             const serial = entry.key_ptr.*;
@@ -2416,14 +2425,15 @@ pub const Transaction = struct {
     }
 
     fn applyCollectionCreates(self: *Transaction, conn: sqlite.Conn, new_seq: u64) Error!void {
+        _ = conn; // statements resolve through the db-level cache
         var it = self.created_collections.iterator();
         while (it.next()) |entry| {
             const serial = entry.key_ptr.*;
             const meta = entry.value_ptr.*;
-            var stmt = try conn.prepare(
+            var stmt = try self.db.prepareCached(
                 "INSERT INTO collections(serial, element_class_id, key_kind, unique_keys, revision) VALUES(?, ?, ?, ?, ?);",
             );
-            defer stmt.finalize();
+            defer stmt.reset();
             try stmt.bindInt(1, @intCast(serial));
             try stmt.bindInt(2, @intCast(meta.element_class_id));
             try stmt.bindInt(3, @intFromEnum(meta.key_kind));
@@ -2434,6 +2444,7 @@ pub const Transaction = struct {
     }
 
     fn applyCollectionDeltas(self: *Transaction, conn: sqlite.Conn, new_seq: u64) Error!void {
+        _ = conn; // statements resolve through the db-level cache
         var it = self.collection_deltas.iterator();
         while (it.next()) |entry| {
             const serial = entry.key_ptr.*;
@@ -2447,38 +2458,38 @@ pub const Transaction = struct {
                 switch (op) {
                     .remove => |r| {
                         if (r.member) |m| {
-                            var edel = try conn.prepare(
+                            var edel = try self.db.prepareCached(
                                 "DELETE FROM collection_entries WHERE collection_serial = ? AND key = ? AND member_serial = ?;",
                             );
-                            defer edel.finalize();
+                            defer edel.reset();
                             try edel.bindInt(1, @intCast(serial));
                             try edel.bindBlob(2, r.key);
                             try edel.bindInt(3, @intCast(m));
                             _ = try edel.step();
                         } else {
-                            var edel_all = try conn.prepare(
+                            var edel_all = try self.db.prepareCached(
                                 "DELETE FROM collection_entries WHERE collection_serial = ? AND key = ?;",
                             );
-                            defer edel_all.finalize();
+                            defer edel_all.reset();
                             try edel_all.bindInt(1, @intCast(serial));
                             try edel_all.bindBlob(2, r.key);
                             _ = try edel_all.step();
                         }
                     },
                     .add => |ad| {
-                        var eins = try conn.prepare(
+                        var eins = try self.db.prepareCached(
                             "INSERT OR REPLACE INTO collection_entries(collection_serial, key, member_serial) VALUES(?, ?, ?);",
                         );
-                        defer eins.finalize();
+                        defer eins.reset();
                         try eins.bindInt(1, @intCast(serial));
                         try eins.bindBlob(2, ad.key);
                         try eins.bindInt(3, @intCast(ad.member));
                         _ = try eins.step();
 
-                        var mins = try conn.prepare(
+                        var mins = try self.db.prepareCached(
                             "INSERT OR REPLACE INTO collection_membership(member_serial, collection_serial) VALUES(?, ?);",
                         );
-                        defer mins.finalize();
+                        defer mins.reset();
                         try mins.bindInt(1, @intCast(ad.member));
                         try mins.bindInt(2, @intCast(serial));
                         _ = try mins.step();
@@ -2491,19 +2502,19 @@ pub const Transaction = struct {
             //    (not eager cleanup) keeps the member-deletion propagation
             //    inventory correct when a member still holds other keys.
             if (d.ops.items.len > 0) {
-                var repair = try conn.prepare(
+                var repair = try self.db.prepareCached(
                     \\DELETE FROM collection_membership WHERE collection_serial = ? AND member_serial NOT IN (
                     \\  SELECT member_serial FROM collection_entries WHERE collection_serial = ?
                     \\);
                 );
-                defer repair.finalize();
+                defer repair.reset();
                 try repair.bindInt(1, @intCast(serial));
                 try repair.bindInt(2, @intCast(serial));
                 _ = try repair.step();
             }
 
-            var rev = try conn.prepare("UPDATE collections SET revision = ? WHERE serial = ?;");
-            defer rev.finalize();
+            var rev = try self.db.prepareCached("UPDATE collections SET revision = ? WHERE serial = ?;");
+            defer rev.reset();
             try rev.bindInt(1, @intCast(new_seq));
             try rev.bindInt(2, @intCast(serial));
             _ = try rev.step();
@@ -2514,16 +2525,17 @@ pub const Transaction = struct {
     /// indexed inventory (no whole-database scan). Runs inside the commit's
     /// write transaction, so it sees authoritative committed state.
     fn propagateMemberDeletes(self: *Transaction, conn: sqlite.Conn, new_seq: u64) Error!void {
+        _ = conn; // statements resolve through the db-level cache
         var it = self.deleted.iterator();
         while (it.next()) |entry| {
             const member = entry.key_ptr.*;
             var owning: std.ArrayList(u64) = .empty;
             defer owning.deinit(self.arena());
             {
-                var find = try conn.prepare(
+                var find = try self.db.prepareCached(
                     "SELECT collection_serial FROM collection_membership WHERE member_serial = ?;",
                 );
-                defer find.finalize();
+                defer find.reset();
                 try find.bindInt(1, @intCast(member));
                 while (try find.step() == .row) {
                     try owning.append(self.arena(), @intCast(@max(find.columnInt(0), 0)));
@@ -2531,24 +2543,24 @@ pub const Transaction = struct {
             }
             if (owning.items.len == 0) continue;
             for (owning.items) |cs| {
-                var edel = try conn.prepare(
+                var edel = try self.db.prepareCached(
                     "DELETE FROM collection_entries WHERE collection_serial = ? AND member_serial = ?;",
                 );
-                defer edel.finalize();
+                defer edel.reset();
                 try edel.bindInt(1, @intCast(cs));
                 try edel.bindInt(2, @intCast(member));
                 _ = try edel.step();
 
-                var mdel = try conn.prepare(
+                var mdel = try self.db.prepareCached(
                     "DELETE FROM collection_membership WHERE member_serial = ? AND collection_serial = ?;",
                 );
-                defer mdel.finalize();
+                defer mdel.reset();
                 try mdel.bindInt(1, @intCast(member));
                 try mdel.bindInt(2, @intCast(cs));
                 _ = try mdel.step();
 
-                var rev = try conn.prepare("UPDATE collections SET revision = ? WHERE serial = ?;");
-                defer rev.finalize();
+                var rev = try self.db.prepareCached("UPDATE collections SET revision = ? WHERE serial = ?;");
+                defer rev.reset();
                 try rev.bindInt(1, @intCast(new_seq));
                 try rev.bindInt(2, @intCast(cs));
                 _ = try rev.step();
@@ -2585,7 +2597,7 @@ pub const Transaction = struct {
                 var stmt = try self.db.writer.prepare(
                     "SELECT from_serial, relationship_id FROM reference_edges WHERE to_serial = ?;",
                 );
-                defer stmt.finalize();
+                defer stmt.reset();
                 try stmt.bindInt(1, @intCast(d));
                 while (try stmt.step() == .row) {
                     const from: u64 = @intCast(@max(stmt.columnInt(0), 0));
@@ -2716,6 +2728,7 @@ pub const Transaction = struct {
     /// (writers take no coarse revision dependency, so existence is
     /// validated here against the authoritative write snapshot).
     fn validateDeltaCollections(self: *Transaction, conn: sqlite.Conn) Error!?Conflict {
+        _ = conn; // statements resolve through the db-level cache
         var it = self.collection_deltas.iterator();
         while (it.next()) |entry| {
             if (entry.value_ptr.*.isEmpty()) continue;
@@ -2723,8 +2736,8 @@ pub const Transaction = struct {
             // Created in this same transaction: the row is inserted at
             // apply time, after validation.
             if (self.created_collections.contains(serial)) continue;
-            var stmt = try conn.prepare("SELECT 1 FROM collections WHERE serial = ?;");
-            defer stmt.finalize();
+            var stmt = try self.db.prepareCached("SELECT 1 FROM collections WHERE serial = ?;");
+            defer stmt.reset();
             try stmt.bindInt(1, @intCast(serial));
             if (try stmt.step() != .row) {
                 return Conflict{
@@ -2741,6 +2754,7 @@ pub const Transaction = struct {
     /// Validate fine-grained entry dependencies: each recorded
     /// (collection, key) must still map to the same member serial.
     fn validateEntryReadSet(self: *Transaction, conn: sqlite.Conn) Error!?Conflict {
+        _ = conn; // statements resolve through the db-level cache
         var it = self.entry_read_set.iterator();
         while (it.next()) |entry| {
             const kb = entry.key_ptr.*;
@@ -2750,10 +2764,10 @@ pub const Transaction = struct {
             const expected = entry.value_ptr.*;
 
             const found: u64 = blk: {
-                var stmt = try conn.prepare(
+                var stmt = try self.db.prepareCached(
                     "SELECT member_serial FROM collection_entries WHERE collection_serial = ? AND key = ? ORDER BY member_serial LIMIT 1;",
                 );
-                defer stmt.finalize();
+                defer stmt.reset();
                 try stmt.bindInt(1, @intCast(coll_serial));
                 try stmt.bindBlob(2, key);
                 break :blk if (try stmt.step() == .row)
@@ -2776,8 +2790,9 @@ pub const Transaction = struct {
 
     /// Validate recorded edge-version dependencies (inverse reads).
     fn validateEdgeReadSet(self: *Transaction, conn: sqlite.Conn) Error!?Conflict {
-        var stmt = try conn.prepare("SELECT version FROM ref_edge_versions WHERE serial = ?;");
-        defer stmt.finalize();
+        _ = conn; // statements resolve through the db-level cache
+        var stmt = try self.db.prepareCached("SELECT version FROM ref_edge_versions WHERE serial = ?;");
+        defer stmt.reset();
         var it = self.edge_read_set.iterator();
         while (it.next()) |entry| {
             const serial = entry.key_ptr.*;
@@ -2806,16 +2821,17 @@ pub const Transaction = struct {
     /// edges (static or dynamic) pointing at deleted targets from objects
     /// that themselves survive are dangling too.
     fn validateReferences(self: *Transaction, conn: sqlite.Conn) Error!void {
+        _ = conn; // statements resolve through the db-level cache
         const a = self.arena();
 
         {
             var dit = self.deleted.iterator();
             while (dit.next()) |d| {
                 const target = d.key_ptr.*;
-                var est = try conn.prepare(
+                var est = try self.db.prepareCached(
                     "SELECT from_serial FROM reference_edges WHERE to_serial = ?;",
                 );
-                defer est.finalize();
+                defer est.reset();
                 try est.bindInt(1, @intCast(target));
                 while (try est.step() == .row) {
                     const from: u64 = @intCast(@max(est.columnInt(0), 0));
@@ -2858,8 +2874,8 @@ pub const Transaction = struct {
                     if (self.created.contains(target)) continue;
                     if (checked.contains(target)) continue;
                     try checked.put(a, target, {});
-                    var stmt = try conn.prepare("SELECT 1 FROM objects WHERE serial = ?;");
-                    defer stmt.finalize();
+                    var stmt = try self.db.prepareCached("SELECT 1 FROM objects WHERE serial = ?;");
+                    defer stmt.reset();
                     try stmt.bindInt(1, @intCast(target));
                     if (try stmt.step() != .row) {
                         self.db.event_log.log("invalid_reference", "from={d} target={d}", .{ e.key_ptr.*, target });
@@ -2896,10 +2912,10 @@ pub const Transaction = struct {
                     try all_edges.append(a, edge);
                 }
                 for (all_edges.items) |edge| {
-                    var ins = try conn.prepare(
+                    var ins = try self.db.prepareCached(
                         "INSERT OR REPLACE INTO reference_edges(from_serial, property_id, to_serial, relationship_id) VALUES(?, ?, ?, ?);",
                     );
-                    defer ins.finalize();
+                    defer ins.reset();
                     try ins.bindInt(1, @intCast(serial));
                     try ins.bindInt(2, @intCast(edge.property_id));
                     try ins.bindInt(3, @intCast(edge.to_serial));
@@ -2925,10 +2941,10 @@ pub const Transaction = struct {
         {
             var it = affected.iterator();
             while (it.next()) |e| {
-                var bump = try conn.prepare(
+                var bump = try self.db.prepareCached(
                     "INSERT INTO ref_edge_versions(serial, version) VALUES(?, ?) ON CONFLICT(serial) DO UPDATE SET version = excluded.version;",
                 );
-                defer bump.finalize();
+                defer bump.reset();
                 try bump.bindInt(1, @intCast(e.key_ptr.*));
                 try bump.bindInt(2, @intCast(new_seq));
                 _ = try bump.step();
@@ -2937,24 +2953,93 @@ pub const Transaction = struct {
         return touched_rels.items;
     }
 
+    /// Recompute member-key index rows for every staged object from its
+    /// FINAL payload (key + condition evaluated post-commit), and purge
+    /// rows of deleted members/owners. Runs inside the write transaction.
+    fn applyMemberKeyIndex(self: *Transaction) Error!void {
+        const a = self.arena();
+        var it = self.created.iterator();
+        while (it.next()) |e| {
+            try self.reindexMember(e.key_ptr.*, e.value_ptr.*);
+        }
+        var it2 = self.updated.iterator();
+        while (it2.next()) |e| {
+            try self.reindexMember(e.key_ptr.*, e.value_ptr.*);
+        }
+        var it3 = self.deleted.iterator();
+        while (it3.next()) |e| {
+            const serial = e.key_ptr.*;
+            {
+                var del = try self.db.prepareCached("DELETE FROM member_key_index WHERE member_serial = ?;");
+                defer del.reset();
+                try del.bindInt(1, @intCast(serial));
+                _ = try del.step();
+            }
+            {
+                var del2 = try self.db.prepareCached("DELETE FROM member_key_index WHERE owner_serial = ?;");
+                defer del2.reset();
+                try del2.bindInt(1, @intCast(serial));
+                _ = try del2.step();
+            }
+        }
+        _ = a;
+    }
+
+    fn reindexMember(self: *Transaction, serial: u64, staged: StagedObject) Error!void {
+        const vt = self.db.registry.classFor(staged.class_id) orelse return;
+        const a = self.arena();
+        for (vt.rels) |rel| {
+            if (rel.member_key_property_id == 0) continue;
+            {
+                var del = try self.db.prepareCached("DELETE FROM member_key_index WHERE relationship_id = ? AND member_serial = ?;");
+                defer del.reset();
+                try del.bindInt(1, @intCast(rel.id));
+                try del.bindInt(2, @intCast(serial));
+                _ = try del.step();
+            }
+            // Final state: does this member still reference an owner through
+            // this relationship, and does its condition hold?
+            var owner: ?u64 = null;
+            for (try self.stagedEdgesOf(staged)) |edge| {
+                if (edge.relationship_id == rel.id) owner = edge.to_serial;
+            }
+            if (owner == null) continue;
+            if (rel.condition != null and !try self.stagedConditionHolds(staged, rel.condition.?)) continue;
+            const key = (vt.key_of(staged.payload, rel.member_key_property_id, a) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return error.CorruptionDetected,
+            }) orelse continue;
+            var ins = try self.db.prepareCached(
+                "INSERT OR REPLACE INTO member_key_index(relationship_id, owner_serial, key, member_serial) VALUES(?, ?, ?, ?);",
+            );
+            defer ins.reset();
+            try ins.bindInt(1, @intCast(rel.id));
+            try ins.bindInt(2, @intCast(owner.?));
+            try ins.bindBlob(3, key);
+            try ins.bindInt(4, @intCast(serial));
+            _ = try ins.step();
+        }
+    }
+
     fn dropOutgoingEdges(
         self: *Transaction,
         conn: sqlite.Conn,
         from_serial: u64,
         affected: *std.AutoHashMapUnmanaged(u64, void),
     ) Error!void {
+        _ = conn; // statements resolve through the db-level cache
         const a = self.arena();
         {
-            var old = try conn.prepare("SELECT to_serial FROM reference_edges WHERE from_serial = ?;");
-            defer old.finalize();
+            var old = try self.db.prepareCached("SELECT to_serial FROM reference_edges WHERE from_serial = ?;");
+            defer old.reset();
             try old.bindInt(1, @intCast(from_serial));
             while (try old.step() == .row) {
                 try affected.put(a, @intCast(@max(old.columnInt(0), 0)), {});
             }
         }
         {
-            var del = try conn.prepare("DELETE FROM reference_edges WHERE from_serial = ?;");
-            defer del.finalize();
+            var del = try self.db.prepareCached("DELETE FROM reference_edges WHERE from_serial = ?;");
+            defer del.reset();
             try del.bindInt(1, @intCast(from_serial));
             _ = try del.step();
         }
@@ -2962,75 +3047,63 @@ pub const Transaction = struct {
 
     /// Final-state uniqueness of member-key dictionaries: per owner, two
     /// members may not share a key when the relationship declares a unique
-    /// member key. Runs after object apply, so the objects table already
-    /// holds final payloads.
-    fn checkMemberKeyUniqueness(self: *Transaction, conn: sqlite.Conn, touched_rels: []u32) Error!?Conflict {
-        const a = self.arena();
-        for (touched_rels) |rel_id| {
-            const rel = self.db.registry.relationship(rel_id) orelse continue;
-            if (rel.member_key_property_id == 0 or !rel.member_key_unique) continue;
-            const vt = self.db.registry.classFor(rel.source_class_id) orelse continue;
+    /// member key. Uses the derived member-key index (one indexed GROUP BY
+    /// instead of re-decoding every member payload).
+    fn checkMemberKeyUniqueness(self: *Transaction) Error!?Conflict {
+        var touched: std.ArrayList(u32) = .empty;
 
-            var owners: std.ArrayList(u64) = .empty;
-            {
-                var stmt = try conn.prepare(
-                    "SELECT DISTINCT to_serial FROM reference_edges WHERE relationship_id = ?;",
-                );
-                defer stmt.finalize();
-                try stmt.bindInt(1, @intCast(rel_id));
-                while (try stmt.step() == .row) {
-                    try owners.append(a, @intCast(@max(stmt.columnInt(0), 0)));
-                }
-            }
-            for (owners.items) |owner| {
-                var keys: std.ArrayList([]const u8) = .empty;
-                var stmt = try conn.prepare(
-                    "SELECT from_serial FROM reference_edges WHERE to_serial = ? AND relationship_id = ?;",
-                );
-                defer stmt.finalize();
-                try stmt.bindInt(1, @intCast(owner));
-                try stmt.bindInt(2, @intCast(rel_id));
-                while (try stmt.step() == .row) {
-                    const member: u64 = @intCast(@max(stmt.columnInt(0), 0));
-                    // Final payload: the objects table was already updated
-                    // for this transaction's writes.
-                    var obj = try conn.prepare("SELECT payload FROM objects WHERE serial = ?;");
-                    defer obj.finalize();
-                    try obj.bindInt(1, @intCast(member));
-                    if (try obj.step() != .row) continue;
-                    const payload = try a.dupe(u8, obj.columnBlob(0));
-                    const key_bytes = (vt.key_of(payload, rel.member_key_property_id, a) catch |err| switch (err) {
-                        error.OutOfMemory => return error.OutOfMemory,
-                        else => return error.CorruptionDetected,
-                    }) orelse continue;
-                    for (keys.items) |existing| {
-                        if (std.mem.eql(u8, existing, key_bytes)) {
-                            self.db.event_log.log("member_key_violation", "rel={d} owner={d} member={d}", .{ rel_id, owner, member });
-                            return Conflict{
-                                .kind = .duplicate_key,
-                                .serial = owner,
-                                .expected_edition = rel_id,
-                                .found_edition = member,
-                            };
-                        }
-                    }
-                    try keys.append(a, key_bytes);
-                }
+        // Relationships whose index rows changed this commit: from staged
+        // objects of classes with keyed rels.
+        var itc = self.created.iterator();
+        while (itc.next()) |e| try self.collectKeyedRels(e.value_ptr.*.class_id, &touched);
+        var itu = self.updated.iterator();
+        while (itu.next()) |e| try self.collectKeyedRels(e.value_ptr.*.class_id, &touched);
+
+        for (touched.items) |rel_id| {
+            const rel = self.db.registry.relationship(rel_id) orelse continue;
+            if (!rel.member_key_unique) continue;
+            var dup = try self.db.prepareCached(
+                "SELECT owner_serial FROM member_key_index WHERE relationship_id = ? GROUP BY owner_serial, key HAVING count(*) > 1 LIMIT 1;",
+            );
+            defer dup.reset();
+            try dup.bindInt(1, @intCast(rel_id));
+            if (try dup.step() == .row) {
+                const owner: u64 = @intCast(@max(dup.columnInt(0), 0));
+                self.db.event_log.log("member_key_violation", "rel={d} owner={d}", .{ rel_id, owner });
+                return Conflict{
+                    .kind = .duplicate_key,
+                    .serial = owner,
+                    .expected_edition = rel_id,
+                    .found_edition = 0,
+                };
             }
         }
         return null;
     }
 
+    fn collectKeyedRels(self: *Transaction, class_id: u64, out: *std.ArrayList(u32)) Error!void {
+        const vt = self.db.registry.classFor(class_id) orelse return;
+        for (vt.rels) |rel| {
+            if (rel.member_key_property_id == 0) continue;
+            var known = false;
+            for (out.items) |rid| {
+                if (rid == rel.id) known = true;
+            }
+            if (!known) try out.append(self.arena(), rel.id);
+        }
+    }
+
     /// One-to-one relationships must hold at most one referencing object per
     /// target in the final committed edge set.
     fn checkOneToOneUniqueness(self: *Transaction, conn: sqlite.Conn, touched_rels: []u32) Error!?Conflict {
+        _ = conn; // statements resolve through the db-level cache
         for (touched_rels) |rel_id| {
             const rel = self.db.registry.relationship(rel_id) orelse continue;
             if (rel.cardinality != .one_to_one) continue;
-            var stmt = try conn.prepare(
+            var stmt = try self.db.prepareCached(
                 "SELECT to_serial FROM reference_edges WHERE relationship_id = ? GROUP BY to_serial HAVING count(*) > 1 LIMIT 1;",
             );
-            defer stmt.finalize();
+            defer stmt.reset();
             try stmt.bindInt(1, @intCast(rel_id));
             if (try stmt.step() == .row) {
                 const to_serial: u64 = @intCast(@max(stmt.columnInt(0), 0));
@@ -3047,21 +3120,22 @@ pub const Transaction = struct {
     }
 
     fn applyCollectionDeletes(self: *Transaction, conn: sqlite.Conn) Error!void {
+        _ = conn; // statements resolve through the db-level cache
         var it = self.deleted_collections.iterator();
         while (it.next()) |entry| {
             const serial = entry.key_ptr.*;
-            var e_stmt = try conn.prepare("DELETE FROM collection_entries WHERE collection_serial = ?;");
-            defer e_stmt.finalize();
+            var e_stmt = try self.db.prepareCached("DELETE FROM collection_entries WHERE collection_serial = ?;");
+            defer e_stmt.reset();
             try e_stmt.bindInt(1, @intCast(serial));
             _ = try e_stmt.step();
 
-            var m_stmt = try conn.prepare("DELETE FROM collection_membership WHERE collection_serial = ?;");
-            defer m_stmt.finalize();
+            var m_stmt = try self.db.prepareCached("DELETE FROM collection_membership WHERE collection_serial = ?;");
+            defer m_stmt.reset();
             try m_stmt.bindInt(1, @intCast(serial));
             _ = try m_stmt.step();
 
-            var c_stmt = try conn.prepare("DELETE FROM collections WHERE serial = ?;");
-            defer c_stmt.finalize();
+            var c_stmt = try self.db.prepareCached("DELETE FROM collections WHERE serial = ?;");
+            defer c_stmt.reset();
             try c_stmt.bindInt(1, @intCast(serial));
             _ = try c_stmt.step();
         }
@@ -3070,22 +3144,23 @@ pub const Transaction = struct {
     /// Final-state uniqueness validation for touched unique dictionaries
     /// (a same-transaction key swap stays valid; T-15).
     fn checkUniqueConstraints(self: *Transaction, conn: sqlite.Conn) Error!?Conflict {
+        _ = conn; // statements resolve through the db-level cache
         var it = self.collection_deltas.iterator();
         while (it.next()) |entry| {
             const serial = entry.key_ptr.*;
             const d = entry.value_ptr.*;
             if (d.isEmpty()) continue;
-            var meta_stmt = try conn.prepare("SELECT unique_keys, key_kind FROM collections WHERE serial = ?;");
-            defer meta_stmt.finalize();
+            var meta_stmt = try self.db.prepareCached("SELECT unique_keys, key_kind FROM collections WHERE serial = ?;");
+            defer meta_stmt.reset();
             try meta_stmt.bindInt(1, @intCast(serial));
             if (try meta_stmt.step() != .row) continue;
             if (meta_stmt.columnInt(0) == 0) continue;
             if (meta_stmt.columnInt(1) == @intFromEnum(coll.KeyKind.set)) continue;
 
-            var dup = try conn.prepare(
+            var dup = try self.db.prepareCached(
                 "SELECT key FROM collection_entries WHERE collection_serial = ? GROUP BY key HAVING count(*) > 1 LIMIT 1;",
             );
-            defer dup.finalize();
+            defer dup.reset();
             try dup.bindInt(1, @intCast(serial));
             if (try dup.step() == .row) {
                 return Conflict{
@@ -3100,6 +3175,7 @@ pub const Transaction = struct {
     }
 
     fn writeChangeBatch(self: *Transaction, conn: sqlite.Conn, new_seq: u64) Error!void {
+        _ = conn; // statements resolve through the db-level cache
         const a = self.arena();
         var changed: std.ArrayList(u8) = .empty;
         var deleted: std.ArrayList(u8) = .empty;
@@ -3138,10 +3214,10 @@ pub const Transaction = struct {
             try collections.appendSlice(a, &b8);
         }
 
-        var stmt = try conn.prepare(
+        var stmt = try self.db.prepareCached(
             "INSERT INTO change_batches(sequence, incarnation, schema_epoch, changed_serials, deleted_serials, changed_collections, roots_changed) VALUES(?, ?, ?, ?, ?, ?, ?);",
         );
-        defer stmt.finalize();
+        defer stmt.reset();
         try stmt.bindInt(1, @intCast(new_seq));
         try stmt.bindInt(2, @intCast(self.db.incarnation));
         try stmt.bindInt(3, @intCast(self.schema_epoch));
@@ -3178,26 +3254,27 @@ pub const Transaction = struct {
     }
 
     fn applyRoots(self: *Transaction, conn: sqlite.Conn, new_seq: u64) Error!void {
+        _ = conn; // statements resolve through the db-level cache
         if (self.root_writes.items.len == 0) return;
         for (self.root_writes.items) |w| {
             if (w.member) |m| {
-                var stmt = try conn.prepare(
+                var stmt = try self.db.prepareCached(
                     "INSERT OR REPLACE INTO roots(name, member_serial, class_id) VALUES(?, ?, ?);",
                 );
-                defer stmt.finalize();
+                defer stmt.reset();
                 try stmt.bindText(1, w.name);
                 try stmt.bindInt(2, @intCast(m));
                 try stmt.bindInt(3, @intCast(w.class_id));
                 _ = try stmt.step();
             } else {
-                var stmt = try conn.prepare("DELETE FROM roots WHERE name = ?;");
-                defer stmt.finalize();
+                var stmt = try self.db.prepareCached("DELETE FROM roots WHERE name = ?;");
+                defer stmt.reset();
                 try stmt.bindText(1, w.name);
                 _ = try stmt.step();
             }
         }
-        var rev = try conn.prepare("UPDATE meta SET value = ? WHERE key = 'root_revision';");
-        defer rev.finalize();
+        var rev = try self.db.prepareCached("UPDATE meta SET value = ? WHERE key = 'root_revision';");
+        defer rev.reset();
         const rev_bytes = le64(new_seq);
         try rev.bindBlob(1, &rev_bytes);
         _ = try rev.step();

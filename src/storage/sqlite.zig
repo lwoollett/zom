@@ -30,6 +30,7 @@ extern fn sqlite3_exec(db: ?*sqlite3, sql: [*:0]const u8, callback: ?*const anyo
 extern fn sqlite3_prepare_v2(db: ?*sqlite3, zSql: [*]const u8, nByte: c_int, ppStmt: *?*sqlite3_stmt, pzTail: ?*?[*]const u8) c_int;
 extern fn sqlite3_step(stmt: ?*sqlite3_stmt) c_int;
 extern fn sqlite3_reset(stmt: ?*sqlite3_stmt) c_int;
+extern fn sqlite3_clear_bindings(stmt: ?*sqlite3_stmt) c_int;
 extern fn sqlite3_finalize(stmt: ?*sqlite3_stmt) c_int;
 extern fn sqlite3_bind_int64(stmt: ?*sqlite3_stmt, idx: c_int, value: i64) c_int;
 extern fn sqlite3_bind_blob(stmt: ?*sqlite3_stmt, idx: c_int, value: ?*const anyopaque, n: c_int, destructor: Destructor) c_int;
@@ -102,6 +103,12 @@ pub const Stmt = struct {
 
     pub fn reset(self: Stmt) void {
         _ = sqlite3_reset(self.handle);
+    }
+
+    /// Reset and clear parameter bindings: ready the statement for reuse.
+    pub fn resetForReuse(self: Stmt) void {
+        _ = sqlite3_reset(self.handle);
+        _ = sqlite3_clear_bindings(self.handle);
     }
 
     pub fn bindInt(self: Stmt, idx: c_int, value: i64) Error!void {
