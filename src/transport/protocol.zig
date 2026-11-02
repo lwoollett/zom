@@ -1,0 +1,325 @@
+//! Wire protocol for remote object access (spec.md "Remote access and
+//! execution — Protocol envelope").
+//!
+//! Binary, little-endian, length-prefixed frames; no native Zig memory
+//! layout crosses the wire. Errors are stable numeric categories, separate
+//! from diagnostic text; commit conflicts are VALUES (structured), never
+//! masquerading as transport errors.
+
+const std = @import("std");
+
+pub const protocol_version: u32 = 1;
+pub const max_frame_len: u32 = 1 << 20;
+
+pub const Op = enum(u16) {
+    open_session = 1,
+    close_session = 2,
+    begin_transaction = 3,
+    create_object = 4,
+    update_object = 5,
+    delete_object = 6,
+    read_objects = 7,
+    get_root = 8,
+    set_root = 9,
+    commit_transaction = 10,
+    abort_transaction = 11,
+    get_commit_outcome = 12,
+    get_changes = 13,
+    get_metadata = 14,
+    execute_method = 15,
+    create_collection = 16,
+    delete_collection = 17,
+    set_add = 18,
+    set_remove = 19,
+    set_contains = 20,
+    set_members = 21,
+    dict_put = 22,
+    dict_remove = 23,
+    dict_get = 24,
+    dict_entries = 25,
+    inverse_of = 26,
+    mk_entries = 27,
+    subscribe_changes = 28,
+    poll_changes = 29,
+};
+
+/// Stable error categories (spec.md "Error model"). Values never change.
+pub const ErrorCode = enum(u16) {
+    ok = 0,
+    not_found = 1,
+    class_mismatch = 2,
+    schema_mismatch = 3,
+    transaction_closed = 4,
+    write_to_read_only = 5,
+    wrong_database = 6,
+    duplicate_request_key = 7,
+    request_expired = 8,
+    injected_fault = 9,
+    outcome_unknown = 10,
+    resource_limit_exceeded = 11,
+    transaction_expired = 12,
+    invalid_reference = 13,
+    delete_restricted = 14,
+    cascade_limit_exceeded = 15,
+    ownership_cycle = 16,
+    lifetime_violation = 17,
+    duplicate_key = 18,
+    permission_denied = 19,
+    protocol_mismatch = 20,
+    corruption_detected = 21,
+    storage_error = 22,
+    out_of_memory = 23,
+    not_connected = 24,
+};
+
+/// Map an embedded-runtime error to its wire category.
+pub fn codeFor(err: anyerror) ErrorCode {
+    return switch (err) {
+        error.NotFound => .not_found,
+        error.ClassMismatch => .class_mismatch,
+        error.SchemaMismatch => .schema_mismatch,
+        error.TransactionClosed => .transaction_closed,
+        error.WriteToReadOnly => .write_to_read_only,
+        error.WrongDatabase => .wrong_database,
+        error.DuplicateRequestKey => .duplicate_request_key,
+        error.RequestExpired => .request_expired,
+        error.InjectedFault => .injected_fault,
+        error.OutcomeUnknown => .outcome_unknown,
+        error.ResourceLimitExceeded => .resource_limit_exceeded,
+        error.TransactionExpired => .transaction_expired,
+        error.InvalidReference => .invalid_reference,
+        error.DeleteRestricted => .delete_restricted,
+        error.CascadeLimitExceeded => .cascade_limit_exceeded,
+        error.OwnershipCycle => .ownership_cycle,
+        error.LifetimeViolation => .lifetime_violation,
+        error.DuplicateKey => .duplicate_key,
+        error.CorruptionDetected => .corruption_detected,
+        error.StorageError => .storage_error,
+        error.OutOfMemory => .out_of_memory,
+        error.PermissionDenied => .permission_denied,
+        error.ProtocolMismatch => .protocol_mismatch,
+        error.Closed, error.ConnectFailed, error.AcceptFailed => .not_connected,
+        else => .storage_error,
+    };
+}
+
+/// Raise the embedded-runtime error corresponding to a wire category.
+pub fn errorFor(code: ErrorCode) anyerror {
+    return switch (code) {
+        .ok => error.Unexpected,
+        .not_found => error.NotFound,
+        .class_mismatch => error.ClassMismatch,
+        .schema_mismatch => error.SchemaMismatch,
+        .transaction_closed => error.TransactionClosed,
+        .write_to_read_only => error.WriteToReadOnly,
+        .wrong_database => error.WrongDatabase,
+        .duplicate_request_key => error.DuplicateRequestKey,
+        .request_expired => error.RequestExpired,
+        .injected_fault => error.InjectedFault,
+        .outcome_unknown => error.OutcomeUnknown,
+        .resource_limit_exceeded => error.ResourceLimitExceeded,
+        .transaction_expired => error.TransactionExpired,
+        .invalid_reference => error.InvalidReference,
+        .delete_restricted => error.DeleteRestricted,
+        .cascade_limit_exceeded => error.CascadeLimitExceeded,
+        .ownership_cycle => error.OwnershipCycle,
+        .lifetime_violation => error.LifetimeViolation,
+        .duplicate_key => error.DuplicateKey,
+        .permission_denied => error.PermissionDenied,
+        .protocol_mismatch => error.ProtocolMismatch,
+        .corruption_detected => error.CorruptionDetected,
+        .storage_error => error.StorageError,
+        .out_of_memory => error.OutOfMemory,
+        .not_connected => error.Closed,
+    };
+}
+
+pub const ConflictKindCode = enum(u16) {
+    edition_mismatch = 1,
+    absence_violated = 2,
+    concurrent_delete = 3,
+    collection_conflict = 4,
+    root_conflict = 5,
+    duplicate_key = 6,
+    reference_conflict = 7,
+};
+
+pub fn conflictCode(kind: anytype) ConflictKindCode {
+    const name = @tagName(kind);
+    const info = @typeInfo(ConflictKindCode).@"enum";
+    inline for (info.field_names, info.field_values) |fname, fvalue| {
+        if (std.mem.eql(u8, fname, name)) return @fromBackingInt(@intCast(fvalue));
+    }
+    return .edition_mismatch;
+}
+
+pub fn conflictKindFromCode(code: ConflictKindCode) @import("../transaction/transaction.zig").ConflictKind {
+    return switch (code) {
+        .edition_mismatch => .edition_mismatch,
+        .absence_violated => .absence_violated,
+        .concurrent_delete => .concurrent_delete,
+        .collection_conflict => .collection_conflict,
+        .root_conflict => .root_conflict,
+        .duplicate_key => .duplicate_key,
+        .reference_conflict => .reference_conflict,
+    };
+}
+
+/// Growing encode buffer (arena- or caller-owned).
+pub const Encoder = struct {
+    buf: std.ArrayList(u8) = .empty,
+
+    pub fn init() Encoder {
+        return .{};
+    }
+
+    pub fn u8v(self: *Encoder, alloc: std.mem.Allocator, v: u8) !void {
+        try self.buf.append(alloc, v);
+    }
+
+    pub fn u16v(self: *Encoder, alloc: std.mem.Allocator, v: u16) !void {
+        var b: [2]u8 = undefined;
+        std.mem.writeInt(u16, &b, v, .little);
+        try self.buf.appendSlice(alloc, &b);
+    }
+
+    pub fn u32v(self: *Encoder, alloc: std.mem.Allocator, v: u32) !void {
+        var b: [4]u8 = undefined;
+        std.mem.writeInt(u32, &b, v, .little);
+        try self.buf.appendSlice(alloc, &b);
+    }
+
+    pub fn u64v(self: *Encoder, alloc: std.mem.Allocator, v: u64) !void {
+        var b: [8]u8 = undefined;
+        std.mem.writeInt(u64, &b, v, .little);
+        try self.buf.appendSlice(alloc, &b);
+    }
+
+    pub fn id16(self: *Encoder, alloc: std.mem.Allocator, v: [16]u8) !void {
+        try self.buf.appendSlice(alloc, &v);
+    }
+
+    pub fn bytes(self: *Encoder, alloc: std.mem.Allocator, v: []const u8) !void {
+        try self.u32v(alloc, @intCast(v.len));
+        try self.buf.appendSlice(alloc, v);
+    }
+};
+
+/// Bounded decode cursor over one frame body.
+pub const Decoder = struct {
+    buf: []const u8,
+    pos: usize = 0,
+
+    pub fn init(buf: []const u8) Decoder {
+        return .{ .buf = buf };
+    }
+
+    pub fn atEnd(self: *const Decoder) bool {
+        return self.pos >= self.buf.len;
+    }
+
+    fn take(self: *Decoder, n: usize) error{ProtocolMismatch}![]const u8 {
+        if (self.pos + n > self.buf.len) return error.ProtocolMismatch;
+        const s = self.buf[self.pos .. self.pos + n];
+        self.pos += n;
+        return s;
+    }
+
+    pub fn u8v(self: *Decoder) error{ProtocolMismatch}!u8 {
+        const s = try self.take(1);
+        return s[0];
+    }
+
+    pub fn u16v(self: *Decoder) error{ProtocolMismatch}!u16 {
+        const s = try self.take(2);
+        return std.mem.readInt(u16, s[0..2], .little);
+    }
+
+    pub fn u32v(self: *Decoder) error{ProtocolMismatch}!u32 {
+        const s = try self.take(4);
+        return std.mem.readInt(u32, s[0..4], .little);
+    }
+
+    pub fn u64v(self: *Decoder) error{ProtocolMismatch}!u64 {
+        const s = try self.take(8);
+        return std.mem.readInt(u64, s[0..8], .little);
+    }
+
+    pub fn id16(self: *Decoder) error{ProtocolMismatch}![16]u8 {
+        var out: [16]u8 = undefined;
+        @memcpy(&out, try self.take(16));
+        return out;
+    }
+
+    /// Length-prefixed bytes; borrowed from the frame buffer.
+    pub fn bytes(self: *Decoder) error{ProtocolMismatch}![]const u8 {
+        const len = try self.u32v();
+        if (len > max_frame_len) return error.ProtocolMismatch;
+        return self.take(len);
+    }
+};
+
+fn enumFromIntChecked(comptime E: type, value: u16) error{ProtocolMismatch}!E {
+    const info = @typeInfo(E).@"enum";
+    inline for (info.field_values) |v| {
+        if (v == value) return @fromBackingInt(@intCast(value));
+    }
+    return error.ProtocolMismatch;
+}
+
+pub const RequestHeader = struct {
+    database_id: [16]u8,
+    incarnation: u64, // 0 = any
+    session_id: [16]u8,
+    request_id: u64,
+    op: Op,
+};
+
+pub const ResponseHeader = struct {
+    status: ErrorCode,
+    request_id: u64,
+};
+
+pub fn encodeRequestHeader(
+    enc: *Encoder,
+    alloc: std.mem.Allocator,
+    h: RequestHeader,
+) !void {
+    try enc.u32v(alloc, protocol_version);
+    try enc.id16(alloc, h.database_id);
+    try enc.u64v(alloc, h.incarnation);
+    try enc.id16(alloc, h.session_id);
+    try enc.u64v(alloc, h.request_id);
+    try enc.u16v(alloc, @backingInt(h.op));
+}
+
+pub fn decodeRequestHeader(dec: *Decoder) error{ProtocolMismatch}!struct { header: RequestHeader, version: u32 } {
+    const version = try dec.u32v();
+    if (version != protocol_version) return error.ProtocolMismatch;
+    return .{ .header = .{
+        .database_id = try dec.id16(),
+        .incarnation = try dec.u64v(),
+        .session_id = try dec.id16(),
+        .request_id = try dec.u64v(),
+        .op = try enumFromIntChecked(Op, try dec.u16v()),
+    }, .version = version };
+}
+
+pub fn encodeResponseHeader(
+    enc: *Encoder,
+    alloc: std.mem.Allocator,
+    h: ResponseHeader,
+) !void {
+    try enc.u32v(alloc, protocol_version);
+    try enc.u16v(alloc, @backingInt(h.status));
+    try enc.u64v(alloc, h.request_id);
+}
+
+pub fn decodeResponseHeader(dec: *Decoder) error{ProtocolMismatch}!struct { header: ResponseHeader, version: u32 } {
+    const version = try dec.u32v();
+    if (version != protocol_version) return error.ProtocolMismatch;
+    return .{ .header = .{
+        .status = try enumFromIntChecked(ErrorCode, try dec.u16v()),
+        .request_id = try dec.u64v(),
+    }, .version = version };
+}

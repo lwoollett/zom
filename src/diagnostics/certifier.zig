@@ -1,0 +1,311 @@
+//! Logical certifier (spec.md "Diagnostics and certification").
+//!
+//! Read-only consistency checks over the whole database: object decoding
+//! and layout validity, reference-edge/payload agreement, reference target
+//! existence and class compatibility, collection key well-formedness and
+//! unique-dictionary constraints, membership-inventory invariants, and
+//! ownership acyclicity. Problems are reported, never repaired (repair
+//! mode is a separate, explicitly authorized operation).
+
+const std = @import("std");
+const sqlite = @import("../storage/sqlite.zig");
+const registry_mod = @import("../model/registry.zig");
+const coll = @import("../collection/collections.zig");
+
+pub const ProblemKind = enum {
+    decode_failed,
+    layout_mismatch,
+    unregistered_class,
+    dangling_reference,
+    reference_class_mismatch,
+    edge_payload_mismatch,
+    membership_inventory_mismatch,
+    malformed_collection_key,
+    duplicate_unique_key,
+    ownership_cycle,
+};
+
+pub const Problem = struct {
+    kind: ProblemKind,
+    serial: u64 = 0,
+    detail: []const u8 = "",
+};
+
+pub const Report = struct {
+    alloc: std.mem.Allocator,
+    checked_objects: u64 = 0,
+    checked_edges: u64 = 0,
+    checked_collections: u64 = 0,
+    problems: []Problem,
+
+    pub fn ok(self: *const Report) bool {
+        return self.problems.len == 0;
+    }
+
+    pub fn deinit(self: *Report) void {
+        for (self.problems) |p| {
+            if (p.detail.len > 0) self.alloc.free(p.detail);
+        }
+        self.alloc.free(self.problems);
+    }
+};
+
+/// Edges implied by descriptor-backed dynamic reference properties
+/// (registry descriptors; independent of class registration).
+fn dynamicExpectedEdges(db: anytype, class_id: u64, payload: []const u8, alloc: std.mem.Allocator) ![]const registry_mod.Edge {
+    var out: std.ArrayList(registry_mod.Edge) = .empty;
+    for (db.registry.dynamicPropertiesOf(class_id)) |desc| {
+        if (desc.kind != .reference) continue;
+        const view = (try @import("../model/codec.zig").readProperty(payload, desc.property_id)) orelse continue;
+        if (view.value.len != 24) continue;
+        try out.append(alloc, .{
+            .property_id = desc.property_id,
+            .relationship_id = 0,
+            .to_serial = std.mem.readInt(u64, view.value[16..24], .little),
+        });
+    }
+    return out.items;
+}
+
+pub fn certify(db: anytype, alloc: std.mem.Allocator) !Report {
+    var problems: std.ArrayList(Problem) = .empty;
+    errdefer problems.deinit(alloc);
+
+    db.mutex.lock();
+    defer db.mutex.unlock();
+    const conn = db.writer;
+
+    // 1-2. Objects: decode + layout validity (registered classes).
+    {
+        var stmt = try conn.prepare("SELECT serial, class_id, layout_version, payload FROM objects;");
+        defer stmt.finalize();
+        while (try stmt.step() == .row) {
+            const serial: u64 = @intCast(@max(stmt.columnInt(0), 0));
+            const class_id: u64 = @intCast(@max(stmt.columnInt(1), 0));
+            const layout: u32 = @intCast(std.math.clamp(stmt.columnInt(2), 0, std.math.maxInt(i32)));
+            const payload = stmt.columnBlob(3);
+            db.certifier_counts.objects += 1;
+
+            const vt = db.registry.classFor(class_id) orelse {
+                try problems.append(alloc, .{ .kind = .unregistered_class, .serial = serial });
+                continue;
+            };
+            if (vt.layout_version != layout) {
+                try problems.append(alloc, .{ .kind = .layout_mismatch, .serial = serial });
+                continue;
+            }
+            var expected: std.ArrayList(registry_mod.Edge) = .empty;
+            for (vt.edges_of(payload, db.certifier_scratch.allocator()) catch {
+                try problems.append(alloc, .{ .kind = .decode_failed, .serial = serial });
+                continue;
+            }) |e| {
+                try expected.append(db.certifier_scratch.allocator(), e);
+            }
+            for (try dynamicExpectedEdges(db, class_id, payload, db.certifier_scratch.allocator())) |e| {
+                try expected.append(db.certifier_scratch.allocator(), e);
+            }
+
+            // Edge/payload agreement, missing direction: every edge the
+            // payload implies must exist in the inventory (the extra-edge
+            // direction is covered by the edge scan below).
+            for (expected.items) |e| {
+                var found_stmt = try conn.prepare(
+                    "SELECT 1 FROM reference_edges WHERE from_serial = ? AND property_id = ? AND to_serial = ? AND relationship_id = ?;",
+                );
+                defer found_stmt.finalize();
+                try found_stmt.bindInt(1, @intCast(serial));
+                try found_stmt.bindInt(2, @intCast(e.property_id));
+                try found_stmt.bindInt(3, @intCast(e.to_serial));
+                try found_stmt.bindInt(4, @intCast(e.relationship_id));
+                if (try found_stmt.step() != .row) {
+                    try problems.append(alloc, .{ .kind = .edge_payload_mismatch, .serial = serial });
+                }
+            }
+        }
+    }
+
+    // 3-5. Reference edges: payload agreement, target existence + class.
+    {
+        var stmt = try conn.prepare(
+            "SELECT from_serial, property_id, to_serial, relationship_id FROM reference_edges;",
+        );
+        defer stmt.finalize();
+        while (try stmt.step() == .row) {
+            const from: u64 = @intCast(@max(stmt.columnInt(0), 0));
+            const to: u64 = @intCast(@max(stmt.columnInt(2), 0));
+            const rel_id: u32 = @intCast(std.math.clamp(stmt.columnInt(3), 0, std.math.maxInt(i32)));
+            db.certifier_counts.edges += 1;
+
+            const rel = db.registry.relationship(rel_id);
+            // relationship_id 0 marks descriptor-backed dynamic references
+            // (and undeclared static refs): no relationship descriptor, but
+            // target existence and payload agreement still apply.
+            const want_class: ?u64 = if (rel) |r| r.target_class_id else null;
+            // Target existence and class compatibility.
+            var tobj = try conn.prepare("SELECT class_id FROM objects WHERE serial = ?;");
+            defer tobj.finalize();
+            try tobj.bindInt(1, @intCast(to));
+            if (try tobj.step() != .row) {
+                try problems.append(alloc, .{ .kind = .dangling_reference, .serial = from });
+                continue;
+            }
+            if (want_class) |wc| {
+                if (@as(u64, @intCast(@max(tobj.columnInt(0), 0))) != wc) {
+                    try problems.append(alloc, .{ .kind = .reference_class_mismatch, .serial = from });
+                }
+            }
+            // Payload agreement: the edge must be reproducible from payload.
+            var fobj = try conn.prepare("SELECT class_id, payload FROM objects WHERE serial = ?;");
+            defer fobj.finalize();
+            try fobj.bindInt(1, @intCast(from));
+            if (try fobj.step() != .row) {
+                try problems.append(alloc, .{ .kind = .dangling_reference, .serial = from });
+                continue;
+            }
+            const from_class_id: u64 = @intCast(@max(fobj.columnInt(0), 0));
+            const vt = db.registry.classFor(from_class_id);
+            var merged: std.ArrayList(registry_mod.Edge) = .empty;
+            if (vt) |v| {
+                for (v.edges_of(fobj.columnBlob(1), db.certifier_scratch.allocator()) catch {
+                    try problems.append(alloc, .{ .kind = .decode_failed, .serial = from });
+                    continue;
+                }) |e| {
+                    try merged.append(db.certifier_scratch.allocator(), e);
+                }
+            }
+            for (try dynamicExpectedEdges(db, from_class_id, fobj.columnBlob(1), db.certifier_scratch.allocator())) |e| {
+                try merged.append(db.certifier_scratch.allocator(), e);
+            }
+            var found = false;
+            for (merged.items) |e| {
+                if (e.to_serial == to and e.relationship_id == rel_id) found = true;
+            }
+            if (!found) {
+                try problems.append(alloc, .{ .kind = .edge_payload_mismatch, .serial = from });
+            }
+        }
+    }
+
+    // 6-8. Collections: key well-formedness, unique dictionaries, and the
+    // membership-inventory invariant.
+    {
+        var cstmt = try conn.prepare("SELECT serial, key_kind, unique_keys FROM collections;");
+        defer cstmt.finalize();
+        while (try cstmt.step() == .row) {
+            const cserial: u64 = @intCast(@max(cstmt.columnInt(0), 0));
+            const kind_raw = cstmt.columnInt(1);
+            const unique = cstmt.columnInt(2) != 0;
+            db.certifier_counts.collections += 1;
+            const key_size: ?usize = switch (kind_raw) {
+                0, 3 => null, // set / text
+                1, 2 => 8,
+                else => {
+                    try problems.append(alloc, .{ .kind = .malformed_collection_key, .serial = cserial });
+                    continue;
+                },
+            };
+
+            var este = try conn.prepare(
+                "SELECT key, member_serial FROM collection_entries WHERE collection_serial = ?;",
+            );
+            defer este.finalize();
+            try este.bindInt(1, @intCast(cserial));
+            var last_key: ?[]const u8 = null;
+            while (try este.step() == .row) {
+                const key = este.columnBlob(0);
+                if (key_size) |ks| {
+                    if (key.len != ks) {
+                        try problems.append(alloc, .{ .kind = .malformed_collection_key, .serial = cserial });
+                    }
+                }
+                if (unique and kind_raw != 0) {
+                    if (last_key != null and std.mem.eql(u8, last_key.?, key)) {
+                        try problems.append(alloc, .{ .kind = .duplicate_unique_key, .serial = cserial });
+                    }
+                    last_key = key;
+                }
+            }
+
+            // Membership inventory: a row exists iff the member holds >=1
+            // entry in that collection.
+            var bad = try conn.prepare(
+                \\SELECT count(*) FROM collection_membership m WHERE m.collection_serial = ? AND NOT EXISTS (
+                \\  SELECT 1 FROM collection_entries e
+                \\  WHERE e.collection_serial = m.collection_serial AND e.member_serial = m.member_serial
+                \\);
+            );
+            defer bad.finalize();
+            try bad.bindInt(1, @intCast(cserial));
+            _ = try bad.step();
+            if (bad.columnInt(0) != 0) {
+                try problems.append(alloc, .{ .kind = .membership_inventory_mismatch, .serial = cserial });
+            }
+            var bad2 = try conn.prepare(
+                \\SELECT count(*) FROM collection_entries e WHERE e.collection_serial = ? AND NOT EXISTS (
+                \\  SELECT 1 FROM collection_membership m
+                \\  WHERE m.collection_serial = e.collection_serial AND m.member_serial = e.member_serial
+                \\);
+            );
+            defer bad2.finalize();
+            try bad2.bindInt(1, @intCast(cserial));
+            _ = try bad2.step();
+            if (bad2.columnInt(0) != 0) {
+                try problems.append(alloc, .{ .kind = .membership_inventory_mismatch, .serial = cserial });
+            }
+        }
+    }
+
+    // 9. Ownership acyclicity: follow cascade edges from every child.
+    {
+        var rels = try conn.prepare(
+            "SELECT DISTINCT relationship_id FROM reference_edges;",
+        );
+        defer rels.finalize();
+        var cascade_rels: std.ArrayList(u32) = .empty;
+        defer cascade_rels.deinit(db.certifier_scratch.allocator());
+        while (try rels.step() == .row) {
+            const rel_id: u32 = @intCast(std.math.clamp(rels.columnInt(0), 0, std.math.maxInt(i32)));
+            if (db.registry.relationship(rel_id)) |rel| {
+                if (rel.policy == .cascade) try cascade_rels.append(db.certifier_scratch.allocator(), rel_id);
+            }
+        }
+        for (cascade_rels.items) |rel_id| {
+            var kids = try conn.prepare(
+                "SELECT from_serial, to_serial FROM reference_edges WHERE relationship_id = ?;",
+            );
+            defer kids.finalize();
+            try kids.bindInt(1, @intCast(rel_id));
+            var owner_of: std.AutoHashMapUnmanaged(u64, u64) = .empty;
+            defer owner_of.deinit(db.certifier_scratch.allocator());
+            while (try kids.step() == .row) {
+                try owner_of.put(
+                    db.certifier_scratch.allocator(),
+                    @intCast(@max(kids.columnInt(0), 0)),
+                    @intCast(@max(kids.columnInt(1), 0)),
+                );
+            }
+            var it = owner_of.iterator();
+            while (it.next()) |e| {
+                var current = e.key_ptr.*;
+                var hops: u32 = 0;
+                while (owner_of.get(current)) |owner| {
+                    if (owner == e.key_ptr.*) {
+                        try problems.append(alloc, .{ .kind = .ownership_cycle, .serial = e.key_ptr.* });
+                        break;
+                    }
+                    current = owner;
+                    hops += 1;
+                    if (hops > 100_000) break;
+                }
+            }
+        }
+    }
+
+    return .{
+        .alloc = alloc,
+        .checked_objects = db.certifier_counts.objects,
+        .checked_edges = db.certifier_counts.edges,
+        .checked_collections = db.certifier_counts.collections,
+        .problems = try problems.toOwnedSlice(alloc),
+    };
+}

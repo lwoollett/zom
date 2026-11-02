@@ -1,0 +1,105 @@
+//! jom — JADE-inspired Managed Object Runtime for Zig (see spec.md).
+//!
+//! Vertical slice implemented here:
+//!   - stable database-qualified OIDs with never-reused serials,
+//!   - typed references with commit-time class checking,
+//!   - canonical property-id-keyed payload codec,
+//!   - SQLite (WAL, synchronous=FULL) reference backend, vendored and pinned,
+//!   - snapshot transactions with serializable optimistic validation,
+//!     read-your-writes overlay, and durable idempotent commit outcomes,
+//!   - restart recovery with authority incarnations.
+//!
+//! Not yet implemented (later P0/P1 passes): persistent collections,
+//! inverses and relationship planning, process-local transients, schema
+//! migration, caches, notifications, remote access.
+
+const std = @import("std");
+
+pub const ids = @import("model/ids.zig");
+pub const Oid = ids.Oid;
+pub const DatabaseId = ids.DatabaseId;
+pub const Ref = ids.Ref;
+
+pub const schema = @import("model/schema.zig");
+pub const codec = @import("model/codec.zig");
+
+pub const sqlite = @import("storage/sqlite.zig");
+
+const database_mod = @import("runtime/database.zig");
+pub const Database = database_mod.Database;
+pub const Session = database_mod.Session;
+
+const transaction_mod = @import("transaction/transaction.zig");
+pub const Transaction = transaction_mod.Transaction;
+pub const Mode = transaction_mod.Mode;
+pub const CommitResult = transaction_mod.CommitResult;
+pub const Committed = transaction_mod.Committed;
+pub const Conflict = transaction_mod.Conflict;
+pub const ConflictKind = transaction_mod.ConflictKind;
+pub const RequestKey = transaction_mod.RequestKey;
+pub const SetIterator = transaction_mod.SetIterator;
+pub const DynamicValue = transaction_mod.Transaction.DynamicValue;
+pub const flag_immutable = transaction_mod.flag_immutable;
+pub const DictIterator = transaction_mod.DictIterator;
+pub const DictEntry = transaction_mod.DictEntry;
+
+const coll_mod = @import("collection/collections.zig");
+pub const encodeKey = coll_mod.encodeKey;
+pub const decodeKey = coll_mod.decodeKey;
+pub const KeyKind = coll_mod.KeyKind;
+pub const SetRef = coll_mod.SetRef;
+pub const DictRef = coll_mod.DictRef;
+pub const TransientRef = ids.TransientRef;
+pub const transient_serial_base = ids.transient_serial_base;
+
+const registry_mod = @import("model/registry.zig");
+pub const RelationshipDesc = registry_mod.RelationshipDesc;
+pub const RelationshipCondition = registry_mod.Condition;
+pub const DynamicValueKind = registry_mod.DynamicValueKind;
+pub const DynamicPropertyDesc = registry_mod.DynamicPropertyDesc;
+pub const Cardinality = registry_mod.Cardinality;
+pub const DeletePolicy = registry_mod.Policy;
+
+const certifier_mod = @import("diagnostics/certifier.zig");
+pub const certify = certifier_mod.certify;
+pub const CertifierReport = certifier_mod.Report;
+pub const CertProblem = certifier_mod.Problem;
+pub const CertProblemKind = certifier_mod.ProblemKind;
+pub const Inspection = database_mod.Database.Inspection;
+pub const MigrationStep = database_mod.Database.MigrationStep;
+pub const MigrationPlan = database_mod.Database.MigrationPlan;
+pub const shared_serial_base = ids.shared_serial_base;
+
+const notifications_mod = @import("events/notifications.zig");
+pub const Notification = notifications_mod.Notification;
+pub const NotificationKind = notifications_mod.Kind;
+pub const notification_capacity = notifications_mod.default_capacity;
+pub const monotonicNanos = events_mod.monotonicNanos;
+
+pub const net = @import("transport/net.zig");
+pub const Method = @import("transport/server.zig").Method;
+pub const protocol = @import("transport/protocol.zig");
+pub const Server = @import("transport/server.zig").Server;
+pub const Client = @import("transport/client.zig").Client;
+
+const events_mod = @import("diagnostics/events.zig");
+pub const EventLog = events_mod.EventLog;
+pub const EventLogChoice = database_mod.EventLogChoice;
+pub const OpenOptions = database_mod.OpenOptions;
+pub const Limits = database_mod.Limits;
+pub const FaultPoint = database_mod.FaultPoint;
+
+test {
+    std.testing.refAllDecls(@This());
+    _ = @import("model/codec.zig");
+    _ = @import("integration_test.zig");
+    _ = @import("collections_test.zig");
+    _ = @import("p0_completion_test.zig");
+    _ = @import("generative_test.zig");
+    _ = @import("relationships_test.zig");
+    _ = @import("p1_completion_test.zig");
+    _ = @import("remote_test.zig");
+    _ = @import("p2_notifications_test.zig");
+    _ = @import("remote_collections_test.zig");
+    _ = @import("p3_test.zig");
+}
