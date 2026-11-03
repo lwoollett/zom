@@ -51,6 +51,20 @@ The demo binary (`src/main.zig`) exercises the typed API end to end;
 every database also appends a structured event log to
 `<path>.events.log` (disable via `Database.open(..., .{ .event_log = .off })`).
 
+Full example applications live in [`examples/`](examples/) — including
+[`examples/auction-house/`](examples/auction-house/), a live auction house
+that combines all three deployment faces in one system: an authority
+(embedded database + wire protocol + HTTP live board), auctioneer and
+bidder consoles as remote clients with optimistic bidding, conflict
+retry, immutable audit records, a change-stream watch mode, and restart
+durability.
+
+```sh
+zig build run-auction-house -- serve --seed    # the authority
+zig build run-auction-house -- bid --as alice   # a bidder console
+zig build run-auction-house -- house            # the auctioneer console
+```
+
 ## The API in one look
 
 ```zig

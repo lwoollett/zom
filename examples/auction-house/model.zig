@@ -1,0 +1,507 @@
+//! model.zig — the auction-house domain model and the shared remote
+//! operations every console (and the test suite) is built on.
+//!
+//! Class graph:
+//!
+//!   House (singleton, root "house")
+//!     └── Lot    [rel 300, member key = lot_no (unique)]
+//!           ├── Bid   [rel 301, member key = rank (non-unique)]
+//!           └── winner: Bid [rel 302, plain inverse, nullify]
+//!
+//! `rank` is the negated bid amount: member-key dictionaries iterate in
+//! ascending key order, so ascending rank is descending amount — the top
+//! bid is always the first entry, and the keys alone (no payloads) are
+//! enough to price a lot.
+
+const std = @import("std");
+const zom = @import("zom");
+// Class metadata (`pub const zom`) shadows the module name inside types.
+const Ref = zom.Ref;
+
+// ---------------------------------------------------------------------------
+// Identifiers
+// ---------------------------------------------------------------------------
+
+pub const house_class_id: u64 = 23000;
+pub const lot_class_id: u64 = 23001;
+pub const bid_class_id: u64 = 23002;
+
+pub const rel_house_lots: u32 = 300;
+pub const rel_lot_bids: u32 = 301;
+pub const rel_lot_winner: u32 = 302;
+
+pub const method_settle: u32 = 400;
+
+pub const default_wire_port: u16 = 7900;
+pub const default_http_port: u16 = 7910;
+pub const default_token = [16]u8{ 0xA7, 0xA7, 0xA7, 0xA7, 0xA7, 0xA7, 0xA7, 0xA7, 0xA7, 0xA7, 0xA7, 0xA7, 0xA7, 0xA7, 0xA7, 0xA7 };
+
+/// Minimum step a new bid must clear over the current top bid.
+pub const min_increment_cents: i64 = 100;
+
+pub const status_open: i64 = 0;
+pub const status_sold: i64 = 1;
+pub const status_passed: i64 = 2;
+
+pub fn statusName(status: i64) []const u8 {
+    return switch (status) {
+        status_open => "OPEN",
+        status_sold => "SOLD",
+        status_passed => "PASSED",
+        else => "??",
+    };
+}
+
+// ---------------------------------------------------------------------------
+// Classes
+// ---------------------------------------------------------------------------
+
+pub const House = struct {
+    pub const zom = .{
+        .class_id = house_class_id,
+        .layout_version = 1,
+        .property_ids = .{ .name = 1, .next_lot_no = 2 },
+    };
+    name: []const u8 = "phillips",
+    next_lot_no: i64 = 1,
+};
+
+pub const Lot = struct {
+    pub const zom = .{
+        .class_id = lot_class_id,
+        .layout_version = 1,
+        .property_ids = .{
+            .title = 1,
+            .description = 2,
+            .reserve_cents = 3,
+            .status = 4,
+            .lot_no = 5,
+            .created_ms = 6,
+            .winner_bid = 7,
+            .hammer_cents = 8,
+            .house = 9,
+        },
+        .relationships = .{
+            .house = .{
+                .id = rel_house_lots,
+                .cardinality = .one_to_many,
+                .on_delete = .restrict,
+                .member_key = .{ .field = .lot_no, .unique = true },
+            },
+            .winner_bid = .{
+                .id = rel_lot_winner,
+                .cardinality = .one_to_one,
+                .on_delete = .nullify,
+            },
+        },
+    };
+    title: []const u8,
+    description: []const u8 = "",
+    reserve_cents: i64,
+    status: i64 = status_open,
+    lot_no: i64,
+    created_ms: i64 = 0,
+    winner_bid: ?Ref(Bid) = null,
+    hammer_cents: i64 = 0,
+    house: Ref(House),
+};
+
+pub const Bid = struct {
+    pub const zom = .{
+        .class_id = bid_class_id,
+        .layout_version = 1,
+        .property_ids = .{
+            .bidder = 1,
+            .amount_cents = 2,
+            .rank = 3,
+            .created_ms = 4,
+            .lot = 5,
+        },
+        .relationships = .{
+            .lot = .{
+                .id = rel_lot_bids,
+                .cardinality = .one_to_many,
+                .on_delete = .cascade,
+                .member_key = .{ .field = .rank, .unique = false },
+            },
+        },
+    };
+    bidder: []const u8,
+    amount_cents: i64,
+    /// Negated amount: ascending member-key order == descending bid.
+    rank: i64,
+    created_ms: i64 = 0,
+    lot: Ref(Lot),
+};
+
+pub fn registerClasses(db: *zom.Database) !void {
+    try db.registerClass(House);
+    try db.registerClass(Lot);
+    try db.registerClass(Bid);
+}
+
+/// Create the House singleton on first boot (idempotent).
+pub fn ensureHouse(db: *zom.Database) !void {
+    var session = db.session();
+    defer session.deinit();
+    var tx = try session.begin(.read_write);
+    defer tx.deinit();
+    if (try tx.getRoot(House, "house")) |_| return; // already there
+    const house = try tx.create(House, .{});
+    try tx.setRoot("house", house);
+    switch (try tx.commit()) {
+        .committed => {},
+        .conflict => return error.Conflict,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Money
+// ---------------------------------------------------------------------------
+
+/// "$1,234.56" (fits in 24 bytes for any i64 cents value).
+pub fn fmtMoney(buf: []u8, cents: i64) []const u8 {
+    const neg = cents < 0;
+    const abs: u64 = @intCast(if (neg) -cents else cents);
+    const dollars = abs / 100;
+    const rem = abs % 100;
+    var digits: [20]u8 = undefined;
+    const n = std.fmt.bufPrint(&digits, "{d}", .{dollars}) catch return "?";
+    var i: usize = 0;
+    if (i < buf.len) {
+        buf[i] = '$';
+        i += 1;
+    }
+    if (neg and dollars > 0) {
+        if (i < buf.len) {
+            buf[i] = '-';
+            i += 1;
+        }
+    }
+    var d: usize = 0;
+    while (d < n.len) : (d += 1) {
+        if (d > 0 and (n.len - d) % 3 == 0) {
+            if (i < buf.len) {
+                buf[i] = ',';
+                i += 1;
+            }
+        }
+        if (i < buf.len) {
+            buf[i] = digits[d];
+            i += 1;
+        }
+    }
+    const tail = std.fmt.bufPrint(buf[i..], ".{d:0>2}", .{rem}) catch return "?";
+    return buf[0 .. i + tail.len];
+}
+
+/// Parse "120", "120.5" or "120.50" into cents.
+pub fn parseMoney(s: []const u8) ?i64 {
+    var dollars: []const u8 = s;
+    var cents: []const u8 = "0";
+    if (std.mem.indexOfScalar(u8, s, '.')) |dot| {
+        dollars = s[0..dot];
+        cents = s[dot + 1 ..];
+        if (cents.len > 2) return null;
+    }
+    const d = std.fmt.parseInt(i64, dollars, 10) catch return null;
+    var frac: i64 = 0;
+    if (cents.len == 1) {
+        frac = std.fmt.parseInt(i64, cents, 10) catch return null;
+        frac *= 10;
+    } else if (cents.len == 2) {
+        frac = std.fmt.parseInt(i64, cents, 10) catch return null;
+    }
+    if (d < 0 or frac < 0) return null;
+    return d * 100 + frac;
+}
+
+// ---------------------------------------------------------------------------
+// Shared views + payload helpers
+// ---------------------------------------------------------------------------
+
+pub const LotView = struct {
+    serial: u64,
+    lot: Lot,
+};
+
+pub const BidView = struct {
+    serial: u64,
+    bid: Bid,
+};
+
+/// Encode a typed value into a canonical payload for the raw remote ops.
+pub fn encodePayload(comptime T: type, arena: std.mem.Allocator, value: *const T) ![]const u8 {
+    var buf: std.ArrayList(u8) = .empty;
+    try zom.codec.encode(T, arena, value, &buf);
+    return buf.items;
+}
+
+pub fn refFor(comptime T: type, database_id: [16]u8, serial: u64) Ref(T) {
+    return Ref(T).fromOid(.{ .database_id = database_id, .serial = serial });
+}
+
+/// The house serial (from the root directory) or null when the authority
+/// has not been initialized.
+pub fn houseSerial(tx: anytype) !?u64 {
+    const root = try tx.getRoot("house");
+    return if (root) |r| r.serial else null;
+}
+
+/// Sort raw member-key entries by ascending decoded i64 key (rank):
+/// the first entries are the highest bids.
+fn rankLess(_: void, a: zom.Client.RemoteTxn.RawEntry, b: zom.Client.RemoteTxn.RawEntry) bool {
+    const ka = zom.decodeKey(i64, a.key) catch return false;
+    const kb = zom.decodeKey(i64, b.key) catch return false;
+    return ka < kb;
+}
+
+/// All lots ordered by lot_no (ascending). One readBatch for payloads —
+/// unchanged lots are served from the client's edition cache.
+pub fn listLots(tx: anytype, arena: std.mem.Allocator) ![]LotView {
+    const house = (try houseSerial(tx)) orelse return error.NoHouse;
+    const raw = try tx.mkEntries(rel_house_lots, house);
+    var serials = try arena.alloc(u64, raw.len);
+    for (raw, 0..) |e, i| serials[i] = e.member;
+    const entries = try tx.readBatch(serials);
+    var out = try arena.alloc(LotView, raw.len);
+    var n: usize = 0;
+    for (raw, 0..) |e, i| {
+        if (!entries[i].present) continue;
+        const lot = zom.codec.decode(Lot, entries[i].payload, arena) catch continue;
+        out[n] = .{ .serial = e.member, .lot = lot };
+        n += 1;
+    }
+    // mkEntries is ordered by key (lot_no); keep a guaranteed order even
+    // when entries were missing.
+    const items = out[0..n];
+    std.mem.sort(LotView, items, {}, struct {
+        fn less(_: void, a: LotView, b: LotView) bool {
+            return a.lot.lot_no < b.lot.lot_no;
+        }
+    }.less);
+    return items;
+}
+
+/// The top `max` bids on a lot, highest amount first.
+pub fn topBids(tx: anytype, arena: std.mem.Allocator, lot_serial: u64, max: usize) ![]BidView {
+    const raw = try tx.mkEntries(rel_lot_bids, lot_serial);
+    const sorted = try arena.dupe(zom.Client.RemoteTxn.RawEntry, raw);
+    std.mem.sort(zom.Client.RemoteTxn.RawEntry, sorted, {}, rankLess);
+    const count = @min(max, sorted.len);
+    var serials = try arena.alloc(u64, count);
+    for (sorted[0..count], 0..) |e, i| serials[i] = e.member;
+    const entries = try tx.readBatch(serials);
+    var out = try arena.alloc(BidView, count);
+    var n: usize = 0;
+    for (serials, 0..) |s, i| {
+        if (!entries[i].present) continue;
+        const bid = zom.codec.decode(Bid, entries[i].payload, arena) catch continue;
+        out[n] = .{ .serial = s, .bid = bid };
+        n += 1;
+    }
+    return out[0..n];
+}
+
+/// Current top bid amount on a lot (0 when no bids), from keys alone.
+pub fn topBidCents(tx: anytype, lot_serial: u64) !i64 {
+    const raw = try tx.mkEntries(rel_lot_bids, lot_serial);
+    var best: i64 = 0;
+    for (raw) |e| {
+        const rank = zom.decodeKey(i64, e.key) catch continue;
+        const amount = -rank;
+        if (amount > best) best = amount;
+    }
+    return best;
+}
+
+// ---------------------------------------------------------------------------
+// Console operations (shared by the REPLs and the tests)
+// ---------------------------------------------------------------------------
+
+pub const BidOutcome = union(enum) {
+    accepted: struct { serial: u64, commit: u64, attempts: u8 },
+    rejected: []const u8, // domain reason (lot closed, under minimum…)
+    conflict_exhausted,
+};
+
+/// Place a bid as an optimistic remote transaction. Losing an outbid race
+/// surfaces as a collection conflict on the lot's bid dictionary; the
+/// operation retries against fresh state.
+pub fn placeBid(
+    client: *zom.Client,
+    arena: std.mem.Allocator,
+    bidder: []const u8,
+    lot_no: i64,
+    amount_cents: i64,
+) !BidOutcome {
+    var attempt: u8 = 0;
+    while (attempt < 6) : (attempt += 1) {
+        if (attempt > 0) sleepMs(10 * attempt);
+
+        const tx = try client.begin(.read_write);
+        defer tx.abort() catch {};
+
+        // Read set: house root, the lot dictionary, the lot itself, and
+        // the bid dictionary — all validated at commit.
+        const lot = (try findLotByNo(tx, arena, lot_no)) orelse
+            return .{ .rejected = "no such lot" };
+        if (lot.lot.status != status_open)
+            return .{ .rejected = "lot is closed" };
+
+        const top = try topBidCents(tx, lot.serial);
+        const floor = if (top > 0) top + min_increment_cents else lot.lot.reserve_cents;
+        if (amount_cents < floor) {
+            var buf: [128]u8 = undefined;
+            const msg = std.fmt.bufPrint(&buf, "bid must be at least {s} (top {s}, min step {s})", .{
+                fmtMoney(&money_buf_1, floor),
+                fmtMoney(&money_buf_2, top),
+                fmtMoney(&money_buf_3, min_increment_cents),
+            }) catch "bid too low";
+            return .{ .rejected = try arena.dupe(u8, msg) };
+        }
+
+        const now: i64 = @intCast(@divTrunc(zom.monotonicNanos(), std.time.ns_per_ms));
+        const value = Bid{
+            .bidder = bidder,
+            .amount_cents = amount_cents,
+            .rank = -amount_cents,
+            .created_ms = now,
+            .lot = refFor(Lot, client.database_id, lot.serial),
+        };
+        const payload = try encodePayload(Bid, arena, &value);
+        const bid_serial = try tx.create(bid_class_id, 1, payload);
+        // Bids are immutable from birth: freeze within the same
+        // transaction that creates them.
+        try tx.freeze(bid_serial);
+
+        switch (try tx.commit(null)) {
+            .committed => |cm| return .{ .accepted = .{ .serial = bid_serial, .commit = cm.commit_sequence, .attempts = attempt + 1 } },
+            .conflict => |cf| {
+                if (attempt == 5) std.log.debug("bid conflict: {s}(serial={d}, expected={d}, found={d})", .{ @tagName(cf.kind), cf.serial, cf.expected_edition, cf.found_edition });
+                continue; // lost the race — re-read and retry
+            },
+        }
+    }
+    return .conflict_exhausted;
+}
+
+var money_buf_1: [24]u8 = undefined;
+var money_buf_2: [24]u8 = undefined;
+var money_buf_3: [24]u8 = undefined;
+
+pub fn findLotByNo(tx: anytype, arena: std.mem.Allocator, lot_no: i64) !?LotView {
+    const lots = try listLots(tx, arena);
+    for (lots) |l| {
+        if (l.lot.lot_no == lot_no) return l;
+    }
+    return null;
+}
+
+/// Create a lot (auctioneer). Allocation of the lot number races with
+/// other auctioneers on the House object's edition; retried.
+pub fn createLot(
+    client: *zom.Client,
+    arena: std.mem.Allocator,
+    title: []const u8,
+    description: []const u8,
+    reserve_cents: i64,
+) !union(enum) { created: LotView, conflict_exhausted } {
+    const house_serial = blk: {
+        const tx0 = try client.begin(.read_only);
+        defer _ = tx0.commit(null) catch {};
+        break :blk (try houseSerial(tx0)) orelse return error.NoHouse;
+    };
+
+    var attempt: u8 = 0;
+    while (attempt < 6) : (attempt += 1) {
+        if (attempt > 0) sleepMs(10 * attempt);
+        const tx = try client.begin(.read_write);
+        defer tx.abort() catch {};
+
+        const house_entry = try tx.read(house_serial);
+        var house = try zom.codec.decode(House, house_entry.payload, arena);
+        const lot_no = house.next_lot_no;
+        house.next_lot_no += 1;
+        try tx.update(house_serial, house_class_id, 1, try encodePayload(House, arena, &house));
+
+        const now: i64 = @intCast(@divTrunc(zom.monotonicNanos(), std.time.ns_per_ms));
+        const value = Lot{
+            .title = title,
+            .description = description,
+            .reserve_cents = reserve_cents,
+            .lot_no = lot_no,
+            .created_ms = now,
+            .house = refFor(House, client.database_id, house_serial),
+        };
+        const lot_serial = try tx.create(lot_class_id, 1, try encodePayload(Lot, arena, &value));
+        switch (try tx.commit(null)) {
+            .committed => return .{ .created = .{ .serial = lot_serial, .lot = value } },
+            .conflict => {},
+        }
+    }
+    return .conflict_exhausted;
+}
+
+pub const SettleResult = struct {
+    status: u8, // 1 sold, 2 passed in
+    winner_serial: u64, // 0 when passed in
+    hammer_cents: i64,
+    bid_count: u32,
+};
+
+/// Close a lot by running the authority-registered settle method inside
+/// the caller's write transaction (atomic: status + winner + freeze).
+pub fn settleLot(client: *zom.Client, lot_serial: u64) !SettleResult {
+    var attempt: u8 = 0;
+    while (attempt < 6) : (attempt += 1) {
+        if (attempt > 0) sleepMs(10 * attempt);
+        const tx = try client.begin(.read_write);
+        defer tx.abort() catch {};
+        var input: [8]u8 = undefined;
+        std.mem.writeInt(u64, &input, lot_serial, .little);
+        const out = try tx.executeMethod(method_settle, &input);
+        if (out.len < 21) return error.BadMethodOutput;
+        switch (try tx.commit(null)) {
+            .committed => {},
+            .conflict => continue,
+        }
+        const st = out[0];
+        if (st == 3) return error.LotNotOpen; // encoded outcome (see settleRun)
+        return .{
+            .status = st,
+            .winner_serial = std.mem.readInt(u64, out[1..9], .little),
+            .hammer_cents = @bitCast(std.mem.readInt(u64, out[9..17], .little)),
+            .bid_count = std.mem.readInt(u32, out[17..21], .little),
+        };
+    }
+    return error.ConflictExhausted;
+}
+
+/// Delete a lot and (via the cascade policy) all of its bids.
+pub fn removeLot(client: *zom.Client, lot_serial: u64) !void {
+    var attempt: u8 = 0;
+    while (attempt < 6) : (attempt += 1) {
+        if (attempt > 0) sleepMs(10 * attempt);
+        const tx = try client.begin(.read_write);
+        defer tx.abort() catch {};
+        try tx.delete(lot_serial);
+        switch (try tx.commit(null)) {
+            .committed => return,
+            .conflict => {},
+        }
+    }
+    return error.ConflictExhausted;
+}
+
+// ---------------------------------------------------------------------------
+// libc helpers
+// ---------------------------------------------------------------------------
+
+const c = struct {
+    pub const usleep = @extern(*const fn (c_uint) callconv(.c) void, .{ .name = "usleep" });
+};
+
+pub fn sleepMs(ms: u32) void {
+    c.usleep(ms * 1000);
+}

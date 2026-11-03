@@ -1,0 +1,123 @@
+# zom-auction-house
+
+A live auction house that exercises **all three faces of zom** in one
+system: the embedded managed-object database, an HTTP-served live board,
+and authenticated remote clients trading over the wire protocol with a
+live change stream.
+
+```sh
+zig build run-auction-house -- serve --seed    # terminal 1 (authority)
+zig build run-auction-house -- bid --as alice  # terminal 2 (bidder)
+zig build run-auction-house -- house           # terminal 3 (auctioneer)
+open http://127.0.0.1:7910                     # browser (live board)
+```
+
+## Architecture
+
+```text
+                    ┌─────────────────── serve ────────────────────┐
+                    │                                              │
+  embedded zom db ──┤── wire authority :7900  (auth, settle method)├── house / bid consoles
+  (WAL, durable,    │                                              │    (remote clients)
+   event-logged)    │── HTTP board :7910   (reads embedded db)     ├── browser (2s poll)
+                    └──────────────────────────────────────────────┘
+```
+
+One process owns the database. Auctioneer and bidder consoles are
+**remote clients** — separate processes, wire protocol, session auth.
+The HTTP board is the kanban-web pattern inside the authority: a
+read-only view served straight from the embedded database.
+
+## The domain model
+
+```text
+House (singleton, root "house")
+  └── Lot    [member key = lot_no, unique]        rel 300
+        ├── Bid   [member key = rank = -amount]   rel 301
+        └── winner: Bid [plain inverse, nullify]  rel 302
+```
+
+Three deliberate modeling choices:
+
+- **`rank` is the negated bid amount.** Member-key dictionaries iterate
+  in ascending key order, so ascending rank is descending amount — the
+  top bid is always the first entry, and pricing a lot needs only the
+  keys, never the payloads.
+- **Bids are frozen at creation**, inside the same transaction that
+  creates them. A bid can never be edited — not by the bidder, not by
+  the auctioneer, not after restart.
+- **`settle` freezes the lot** (status + hammer price + winner) into an
+  immutable audit record. `tamper` in the auctioneer console proves it:
+  `ImmutableViolation`, every time.
+
+## What each zom mechanism does here
+
+| mechanism | in the auction house |
+|---|---|
+| typed classes | `House` / `Lot` / `Bid` structs with `pub const zom` metadata |
+| member-key dictionaries | lots ordered by number; bids ordered highest-first |
+| references + cascade | withdrawing a lot deletes its bids atomically |
+| freeze / thaw | bids immutable at birth; lots immutable after the hammer |
+| optimistic transactions | bids validate their whole read set at commit |
+| conflict kinds | losing an outbid race = `collection_conflict` |
+| authority methods | `settle` runs server-side, atomic, via `executeMethod` |
+| change stream | `watch` redraws the floor on every commit |
+| edition caching | `lots` re-reads unchanged objects for ~zero bytes |
+| durability | kill the server mid-auction; restart; the frozen audit trail is intact |
+
+## The outbid race
+
+Two bidders, same lot, same moment:
+
+```text
+alice: begin → read lot → read bid dictionary → create bid → commit ✓
+bob:   begin → read lot → read bid dictionary → create bid → commit ✗
+        → collection_conflict (the dictionary changed underneath)
+        → re-read fresh state → bid again ✓
+```
+
+The losing transaction is *detected* by serializable validation — the
+bid dictionary read is a dependency, and it changed. The console
+retries transparently and tells you when it happened:
+
+```
+outbid race lost ×1 — retried against fresh state
+bid accepted: $1,350.00 on lot #1 (serial 7, commit 5) — frozen on arrival
+```
+
+## Console reference
+
+**house** (auctioneer): `new <title> | <reserve> [desc]` · `lots` ·
+`close <lot#>` (settle + freeze) · `tamper <lot#>` (watch it bounce) ·
+`thaw <lot#>` (admin) · `rm <lot#>` (cascade) · `stats` · `quit`
+
+**bid** (bidder): `lots` · `bid <lot#> <amount>` · `rebid <lot#>`
+(auto-bid the floor) · `watch` (live floor, redraws on every commit) ·
+`ticker` (drain the change stream once) · `stats` (watch `bytes_recv`
+stay flat on unchanged data) · `quit`
+
+Both consoles take `--exec "cmd; cmd"` for scripted runs (used by the
+smoke tests).
+
+## HTTP board
+
+- `GET /` — the live floor (dark theme, auto-refresh 2s, pulses on change)
+- `GET /api/state` — JSON snapshot: lots, reserves, statuses, top-3 bids
+
+## Testing
+
+`zig build test` includes the auction integration suite
+(`auction_test.zig`): consign → bid race → conflict retry → immutable
+bid tamper rejection → settle (sold / passed-in) → lot tamper rejection
+→ **restart persistence** (frozen audit trail survives) → thaw →
+cascade withdrawal. All against a real authority over real sockets.
+
+## Flags
+
+```sh
+serve [--db PATH] [--wire 7900] [--http 7910] [--seed] [--token HEX32]
+house|bid [--host 127.0.0.1] [--port 7900] [--token HEX32] [--as NAME] [--exec "..."]
+```
+
+The default token is `A7A7…A7` (32 hex chars). Pass the same `--token`
+to every process in a custom deployment.

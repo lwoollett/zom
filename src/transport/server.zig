@@ -70,9 +70,14 @@ pub const Server = struct {
     /// Start the authority on an OS-chosen loopback port; returns once the
     /// listener is bound (`.port` is then valid).
     pub fn start(alloc: std.mem.Allocator, db: *Database, token: [16]u8) Error!*Server {
+        return startOn(alloc, db, token, 0);
+    }
+
+    /// Start the authority on a specific port (0 = OS-chosen).
+    pub fn startOn(alloc: std.mem.Allocator, db: *Database, token: [16]u8, listen_port: u16) Error!*Server {
         const self = try alloc.create(Server);
         errdefer alloc.destroy(self);
-        const listener = net.Listener.open(0) catch return error.ListenFailed;
+        const listener = net.Listener.open(listen_port) catch return error.ListenFailed;
         self.* = .{
             .alloc = alloc,
             .db = db,
