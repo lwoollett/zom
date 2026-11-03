@@ -152,6 +152,7 @@ pub const ConflictKindCode = enum(u16) {
     root_conflict = 5,
     duplicate_key = 6,
     reference_conflict = 7,
+    entry_conflict = 8,
 };
 
 pub fn conflictCode(kind: anytype) ConflictKindCode {
@@ -172,6 +173,7 @@ pub fn conflictKindFromCode(code: ConflictKindCode) @import("../transaction/tran
         .root_conflict => .root_conflict,
         .duplicate_key => .duplicate_key,
         .reference_conflict => .reference_conflict,
+        .entry_conflict => .entry_conflict,
     };
 }
 

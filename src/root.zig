@@ -107,4 +107,5 @@ test {
     _ = @import("p3_test.zig");
     _ = @import("sequence_test.zig");
     _ = @import("remote_parity_test.zig");
+    _ = @import("protocol_fuzz_test.zig");
 }
