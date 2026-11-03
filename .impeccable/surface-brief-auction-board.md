@@ -3,7 +3,9 @@
 Scope: the live floor at `/` served by `zom-auction-house serve` (embedded
 HTML in `examples/auction-house/serve.zig`) and the console renderers in
 `examples/auction-house/ui.zig`. Visitor mode: **Operate** — the room is
-monitored at a glance while bidding happens in terminals.
+monitored at a glance; signed-in paddle holders bid from the same page
+(the registrar desk + per-lot ledger bid rows, added 2026-11 without
+changing the committed world).
 
 ## Direction contract
 

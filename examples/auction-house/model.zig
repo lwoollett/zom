@@ -25,10 +25,12 @@ const Ref = zom.Ref;
 pub const house_class_id: u64 = 23000;
 pub const lot_class_id: u64 = 23001;
 pub const bid_class_id: u64 = 23002;
+pub const user_class_id: u64 = 23003;
 
 pub const rel_house_lots: u32 = 300;
 pub const rel_lot_bids: u32 = 301;
 pub const rel_lot_winner: u32 = 302;
+pub const rel_house_users: u32 = 303;
 
 pub const method_settle: u32 = 400;
 
@@ -134,10 +136,41 @@ pub const Bid = struct {
     lot: Ref(Lot),
 };
 
+/// A paddle holder — the web bidder's account. The passphrase is a
+/// bcrypt string hash; the paddle number is the unique member key,
+/// allocated sequentially by the registrar.
+pub const User = struct {
+    pub const zom = .{
+        .class_id = user_class_id,
+        .layout_version = 1,
+        .property_ids = .{
+            .name = 1,
+            .passphrase_hash = 2,
+            .paddle_no = 3,
+            .created_ms = 4,
+            .house = 5,
+        },
+        .relationships = .{
+            .house = .{
+                .id = rel_house_users,
+                .cardinality = .one_to_many,
+                .on_delete = .restrict,
+                .member_key = .{ .field = .paddle_no, .unique = true },
+            },
+        },
+    };
+    name: []const u8,
+    passphrase_hash: []const u8,
+    paddle_no: i64,
+    created_ms: i64 = 0,
+    house: Ref(House),
+};
+
 pub fn registerClasses(db: *zom.Database) !void {
     try db.registerClass(House);
     try db.registerClass(Lot);
     try db.registerClass(Bid);
+    try db.registerClass(User);
 }
 
 /// Create the House singleton on first boot (idempotent).
@@ -241,11 +274,15 @@ pub fn refFor(comptime T: type, database_id: [16]u8, serial: u64) Ref(T) {
     return Ref(T).fromOid(.{ .database_id = database_id, .serial = serial });
 }
 
-/// The house serial (from the root directory) or null when the authority
-/// has not been initialized.
+/// The house serial (raw face — remote transactions): getRoot(name).
 pub fn houseSerial(tx: anytype) !?u64 {
     const root = try tx.getRoot("house");
     return if (root) |r| r.serial else null;
+}
+
+/// The house ref (typed face — embedded transactions): getRoot(T, name).
+pub fn houseRef(tx: anytype) !?Ref(House) {
+    return try tx.getRoot(House, "house");
 }
 
 /// Sort raw member-key entries by ascending decoded i64 key (rank):
@@ -479,6 +516,113 @@ pub fn settleLot(client: *zom.Client, lot_serial: u64) !SettleResult {
 }
 
 /// Delete a lot and (via the cascade policy) all of its bids.
+// ---------------------------------------------------------------------------
+// Paddles (web bidders)
+// ---------------------------------------------------------------------------
+
+pub const UserView = struct { serial: u64, user: User };
+
+pub const RegisterOutcome = union(enum) {
+    created: UserView,
+    name_taken,
+};
+
+fn paddleLess(_: void, a: UserView, b: UserView) bool {
+    return a.user.paddle_no < b.user.paddle_no;
+}
+
+/// All paddle holders, ascending paddle number (raw face — remote
+/// transactions: the auctioneer's `paddles` console command).
+pub fn listUsers(tx: anytype, arena: std.mem.Allocator) ![]UserView {
+    const house = (try houseSerial(tx)) orelse return error.NoHouse;
+    const raw = try tx.mkEntries(rel_house_users, house);
+    var serials = try arena.alloc(u64, raw.len);
+    for (raw, 0..) |e, i| serials[i] = e.member;
+    const entries = try tx.readBatch(serials);
+    var out = try arena.alloc(UserView, raw.len);
+    var n: usize = 0;
+    for (raw, 0..) |e, i| {
+        if (!entries[i].present) continue;
+        const user = zom.codec.decode(User, entries[i].payload, arena) catch continue;
+        out[n] = .{ .serial = e.member, .user = user };
+        n += 1;
+    }
+    const items = out[0..n];
+    std.mem.sort(UserView, items, {}, paddleLess);
+    return items;
+}
+
+/// Register a paddle holder through the embedded session (the HTTP
+/// registrar). Typed face. Paddle numbers are allocated max+1; the name
+/// uniqueness check runs against the live dictionary, the HTTP layer
+/// serialises registrations behind one mutex, and the unique member key
+/// on paddle_no backstops races at commit.
+pub fn registerUser(
+    db: *zom.Database,
+    arena: std.mem.Allocator,
+    name: []const u8,
+    passphrase_hash: []const u8,
+) !RegisterOutcome {
+    _ = arena;
+    var session = db.session();
+    defer session.deinit();
+    var attempt: u8 = 0;
+    while (attempt < 4) : (attempt += 1) {
+        if (attempt > 0) sleepMs(5);
+        var tx = try session.begin(.read_write);
+        defer tx.deinit();
+        const house = (try houseRef(&tx)) orelse return error.NoHouse;
+
+        var max_paddle: i64 = 0;
+        var it = try tx.mkIter(house, User, .house);
+        while (it.next()) |entry| {
+            const existing = try tx.get(entry.member, .name);
+            if (std.mem.eql(u8, existing, name)) return .{ .name_taken = {} };
+            const p = try tx.get(entry.member, .paddle_no);
+            if (p > max_paddle) max_paddle = p;
+        }
+
+        const value = User{
+            .name = name,
+            .passphrase_hash = passphrase_hash,
+            .paddle_no = max_paddle + 1,
+            .created_ms = @intCast(@divTrunc(zom.monotonicNanos(), std.time.ns_per_ms)),
+            .house = house,
+        };
+        const ref = try tx.create(User, value);
+        switch (try tx.commit()) {
+            .committed => return .{ .created = .{ .serial = ref.oid.serial, .user = value } },
+            .conflict => continue,
+        }
+    }
+    return error.Raced;
+}
+
+/// Look up a paddle holder by name (embedded, read-only, typed face).
+/// Returned strings are duped into `arena` — transaction memory dies
+/// with the tx.
+pub fn findUser(db: *zom.Database, arena: std.mem.Allocator, name: []const u8) !?UserView {
+    var session = db.session();
+    defer session.deinit();
+    var tx = try session.begin(.read_only);
+    defer tx.deinit();
+    const house = (try houseRef(&tx)) orelse return null;
+    var it = try tx.mkIter(house, User, .house);
+    while (it.next()) |entry| {
+        const existing = try tx.get(entry.member, .name);
+        if (std.mem.eql(u8, existing, name)) {
+            return .{ .serial = entry.member.oid.serial, .user = .{
+                .name = try arena.dupe(u8, existing),
+                .passphrase_hash = try arena.dupe(u8, try tx.get(entry.member, .passphrase_hash)),
+                .paddle_no = try tx.get(entry.member, .paddle_no),
+                .created_ms = try tx.get(entry.member, .created_ms),
+                .house = house,
+            } };
+        }
+    }
+    return null;
+}
+
 pub fn removeLot(client: *zom.Client, lot_serial: u64) !void {
     var attempt: u8 = 0;
     while (attempt < 6) : (attempt += 1) {

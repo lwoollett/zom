@@ -288,6 +288,49 @@ test "consign, bid, settle, tamper, cascade, restart — the full story" {
     std.testing.allocator.free(db_path);
 }
 
+test "paddles: register, uniqueness, numbering, lookup" {
+    var env = try Env.init(.default);
+    defer env.deinit();
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // First two paddles: I and II.
+    const a = try model.registerUser(env.db, arena, "alice", "hash-a");
+    try std.testing.expect(a == .created);
+    try std.testing.expectEqual(@as(i64, 1), a.created.user.paddle_no);
+    const b = try model.registerUser(env.db, arena, "bob", "hash-b");
+    try std.testing.expect(b == .created);
+    try std.testing.expectEqual(@as(i64, 2), b.created.user.paddle_no);
+
+    // Duplicate names are refused.
+    const dup = try model.registerUser(env.db, arena, "alice", "hash-c");
+    try std.testing.expect(dup == .name_taken);
+
+    // Paddle numbers keep climbing after a refused name.
+    const c = try model.registerUser(env.db, arena, "carol", "hash-c");
+    try std.testing.expect(c == .created);
+    try std.testing.expectEqual(@as(i64, 3), c.created.user.paddle_no);
+
+    // Lookup finds by exact name, with stable string ownership.
+    const found = (try model.findUser(env.db, arena, "bob")).?;
+    try std.testing.expectEqualStrings("bob", found.user.name);
+    try std.testing.expectEqualStrings("hash-b", found.user.passphrase_hash);
+    try std.testing.expectEqual(@as(i64, 2), found.user.paddle_no);
+    try std.testing.expect((try model.findUser(env.db, arena, "nobody")) == null);
+
+    // The auctioneer's raw-face listing agrees, ascending by paddle.
+    const cl = try env.client();
+    defer cl.close();
+    const tx = try cl.begin(.read_only);
+    defer _ = tx.commit(null) catch {};
+    const users = try model.listUsers(tx, arena);
+    try std.testing.expectEqual(@as(usize, 3), users.len);
+    try std.testing.expectEqualStrings("alice", users[0].user.name);
+    try std.testing.expectEqualStrings("bob", users[1].user.name);
+    try std.testing.expectEqualStrings("carol", users[2].user.name);
+}
+
 test "money formatting round trip" {
     var buf: [24]u8 = undefined;
     try std.testing.expectEqualStrings("$1,234.56", model.fmtMoney(&buf, 123_456));

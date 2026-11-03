@@ -101,6 +101,19 @@ fn dispatch(out: anytype, arena: std.mem.Allocator, line: []const u8) !void {
         try cmdRemove(out, arena, arg);
     } else if (eq(cmd, "stats")) {
         try ui.printClientStats(out, client);
+    } else if (eq(cmd, "paddles")) {
+        const tx = try client.begin(.read_only);
+        defer _ = tx.commit(null) catch {};
+        const users = try model.listUsers(tx, arena);
+        if (users.len == 0) {
+            try out.print("  no paddles collected yet — the web registrar is open\n", .{});
+        } else {
+            try out.print("  {s}paddles collected{s}\n", .{ ui.ansi.bold, ui.ansi.reset });
+            for (users) |u| {
+                var rbuf: [16]u8 = undefined;
+                try out.print("  {s}\u{2116} {s}  {s}{s}\n", .{ ui.ansi.dim, ui.toRoman(&rbuf, @intCast(@max(u.user.paddle_no, 0))), u.user.name, ui.ansi.reset });
+            }
+        }
     } else {
         try out.print("unknown command: {s} (try help)\n", .{cmd});
     }
