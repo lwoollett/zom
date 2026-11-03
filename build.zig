@@ -10,7 +10,7 @@ pub fn build(b: *std.Build) void {
     // silently.
     const sqlite_version = "3.45.3";
 
-    const mod = b.addModule("jom", .{
+    const mod = b.addModule("zom", .{
         .root_source_file = b.path("src/root.zig"),
         .target = target,
         .link_libc = true,
@@ -21,16 +21,16 @@ pub fn build(b: *std.Build) void {
     });
     const build_options = b.addOptions();
     build_options.addOption([]const u8, "sqlite_version", sqlite_version);
-    mod.addOptions("jom_build_options", build_options);
+    mod.addOptions("zom_build_options", build_options);
 
     const exe = b.addExecutable(.{
-        .name = "jom",
+        .name = "zom",
         .root_module = b.createModule(.{
             .root_source_file = b.path("src/main.zig"),
             .target = target,
             .optimize = optimize,
             .link_libc = true,
-            .imports = &.{.{ .name = "jom", .module = mod }},
+            .imports = &.{.{ .name = "zom", .module = mod }},
         }),
     });
     b.installArtifact(exe);
@@ -45,9 +45,9 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("src/bench.zig"),
         .target = target,
         .optimize = optimize,
-        .imports = &.{.{ .name = "jom", .module = mod }},
+        .imports = &.{.{ .name = "zom", .module = mod }},
     });
-    const bench_exe = b.addExecutable(.{ .name = "jom-bench", .root_module = bench_mod });
+    const bench_exe = b.addExecutable(.{ .name = "zom-bench", .root_module = bench_mod });
     const bench_step = b.step("bench", "Run performance benchmarks");
     const bench_run = b.addRunArtifact(bench_exe);
     bench_step.dependOn(&bench_run.step);
@@ -59,9 +59,9 @@ pub fn build(b: *std.Build) void {
             .root_source_file = b.path("examples/" ++ name ++ "/main.zig"),
             .target = target,
             .optimize = optimize,
-            .imports = &.{.{ .name = "jom", .module = mod }},
+            .imports = &.{.{ .name = "zom", .module = mod }},
         });
-        const ex_exe = b.addExecutable(.{ .name = "jom-" ++ name, .root_module = ex_mod });
+        const ex_exe = b.addExecutable(.{ .name = "zom-" ++ name, .root_module = ex_mod });
         const ex_install = b.addInstallArtifact(ex_exe, .{});
         examples_step.dependOn(&ex_install.step);
 

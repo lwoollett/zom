@@ -3,11 +3,11 @@
 //! persistence, and member-deletion propagation.
 
 const std = @import("std");
-const jom = @import("root.zig");
-const Ref = jom.Ref;
+const zom = @import("root.zig");
+const Ref = zom.Ref;
 
 const Note = struct {
-    pub const jom = .{
+    pub const zom = .{
         .class_id = 9401,
         .layout_version = 1,
         .property_ids = .{ .text = 1 },
@@ -15,7 +15,7 @@ const Note = struct {
     text: []const u8,
 };
 
-fn expectCommitted(result: jom.CommitResult) !u64 {
+fn expectCommitted(result: zom.CommitResult) !u64 {
     return switch (result) {
         .committed => |c| c.commit_sequence,
         .conflict => return error.TestUnexpectedConflict,
@@ -28,9 +28,9 @@ test "sequence: append, ordered iteration, persistence" {
     defer std.testing.allocator.free(path);
     defer tmp.cleanup();
 
-    var seq_oid: jom.Oid = undefined;
+    var seq_oid: zom.Oid = undefined;
     {
-        const db = try jom.Database.open(std.testing.allocator, path, .{ .event_log = .off });
+        const db = try zom.Database.open(std.testing.allocator, path, .{ .event_log = .off });
         defer db.close();
         var session = db.session();
         defer session.deinit();
@@ -50,14 +50,14 @@ test "sequence: append, ordered iteration, persistence" {
         _ = try expectCommitted(try tx.commit());
     }
     {
-        const db = try jom.Database.open(std.testing.allocator, path, .{ .event_log = .off });
+        const db = try zom.Database.open(std.testing.allocator, path, .{ .event_log = .off });
         defer db.close();
         var session = db.session();
         defer session.deinit();
         var tx = try session.begin(.read_only);
         defer tx.deinit();
 
-        const seq = jom.SeqRef(Note).fromOid(seq_oid);
+        const seq = zom.SeqRef(Note).fromOid(seq_oid);
         try std.testing.expectEqual(@as(u64, 3), try tx.seqCount(seq));
         var it = try tx.seqIter(seq);
         try std.testing.expectEqual(@as(u64, 0), it.next().?.position);
@@ -79,12 +79,12 @@ test "sequence: insert and remove shift the tail" {
     defer std.testing.allocator.free(path);
     defer tmp.cleanup();
 
-    const db = try jom.Database.open(std.testing.allocator, path, .{ .event_log = .off });
+    const db = try zom.Database.open(std.testing.allocator, path, .{ .event_log = .off });
     defer db.close();
     var session = db.session();
     defer session.deinit();
 
-    var seq_oid: jom.Oid = undefined;
+    var seq_oid: zom.Oid = undefined;
     {
         var tx = try session.begin(.read_write);
         defer tx.deinit();
@@ -104,7 +104,7 @@ test "sequence: insert and remove shift the tail" {
         // Insert X at position 1: [a, X, b, c, d].
         var tx = try session.begin(.read_write);
         defer tx.deinit();
-        const seq = jom.SeqRef(Note).fromOid(seq_oid);
+        const seq = zom.SeqRef(Note).fromOid(seq_oid);
         const x = try tx.create(Note, .{ .text = "X" });
         try tx.seqInsertAt(seq, 1, x);
         try std.testing.expectEqual(@as(u64, 5), try tx.seqCount(seq));
@@ -117,7 +117,7 @@ test "sequence: insert and remove shift the tail" {
         // Remove position 1: back to [a, b, c, d].
         var tx = try session.begin(.read_write);
         defer tx.deinit();
-        const seq = jom.SeqRef(Note).fromOid(seq_oid);
+        const seq = zom.SeqRef(Note).fromOid(seq_oid);
         try tx.seqRemoveAt(seq, 1);
         _ = try expectCommitted(try tx.commit());
 
@@ -142,13 +142,13 @@ test "sequence: member deletion propagates; empty-then-reuse" {
     defer std.testing.allocator.free(path);
     defer tmp.cleanup();
 
-    const db = try jom.Database.open(std.testing.allocator, path, .{ .event_log = .off });
+    const db = try zom.Database.open(std.testing.allocator, path, .{ .event_log = .off });
     defer db.close();
     var session = db.session();
     defer session.deinit();
 
-    var seq_oid: jom.Oid = undefined;
-    var victim: jom.Oid = undefined;
+    var seq_oid: zom.Oid = undefined;
+    var victim: zom.Oid = undefined;
     {
         var tx = try session.begin(.read_write);
         defer tx.deinit();
@@ -174,7 +174,7 @@ test "sequence: member deletion propagates; empty-then-reuse" {
 
         var tx2 = try session.begin(.read_only);
         defer tx2.deinit();
-        const seq = jom.SeqRef(Note).fromOid(seq_oid);
+        const seq = zom.SeqRef(Note).fromOid(seq_oid);
         try std.testing.expectEqual(@as(u64, 2), try tx2.seqCount(seq));
         try std.testing.expectEqualStrings("a", try tx2.get((try tx2.seqGet(seq, 0)).?, .text));
         try std.testing.expect((try tx2.seqGet(seq, 1)) == null); // the gap

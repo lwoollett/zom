@@ -1,7 +1,7 @@
 //! Runtime relationship registry (spec.md "Relationships and inverses",
 //! "Metadata and schema registry").
 //!
-//! Classes declare relationships in their comptime `jom` metadata; this
+//! Classes declare relationships in their comptime `zom` metadata; this
 //! module turns those declarations into ordinary runtime data plus a small
 //! per-class vtable so the commit-time planner can walk payloads of any
 //! registered class without compile-time type information.
@@ -212,7 +212,7 @@ pub const Registry = struct {
 /// Comptime relationship id of `T.field_sel` (used for typed inverse reads).
 pub fn relIdOf(comptime T: type, comptime field_sel: anytype) u32 {
     const field_name = comptime schema.fieldName(field_sel);
-    const j = T.jom;
+    const j = T.zom;
     if (!@hasField(@TypeOf(j), "relationships")) {
         @compileError(@typeName(T) ++ " declares no relationships");
     }
@@ -226,7 +226,7 @@ pub fn relIdOf(comptime T: type, comptime field_sel: anytype) u32 {
 
 /// Build the runtime vtable for a class with relationship declarations.
 ///
-/// Declaration format inside `pub const jom`:
+/// Declaration format inside `pub const zom`:
 ///   .relationships = .{
 ///       .customer = .{ .id = 10, .cardinality = .one_to_many,
 ///                      .on_delete = .nullify },
@@ -236,7 +236,7 @@ pub fn relIdOf(comptime T: type, comptime field_sel: anytype) u32 {
 pub fn classVTable(comptime T: type) ClassVTable {
     comptime {
         const def = schema.classDefOf(T);
-        const j = T.jom;
+        const j = T.zom;
         const has_rels = @hasField(@TypeOf(j), "relationships");
 
         const rels_info: []const RelationshipDesc = if (has_rels) build: {
@@ -275,7 +275,7 @@ pub fn classVTable(comptime T: type) ClassVTable {
                     if (std.mem.eql(u8, p.name, rname)) pid = p.id;
                 }
                 if (pid == 0) {
-                    @compileError("relationship field " ++ @typeName(T) ++ "." ++ rname ++ " must appear in jom.property_ids");
+                    @compileError("relationship field " ++ @typeName(T) ++ "." ++ rname ++ " must appear in zom.property_ids");
                 }
                 var mk_pid: u32 = 0;
                 var mk_field: ?[]const u8 = null;
@@ -368,10 +368,10 @@ pub fn classVTable(comptime T: type) ClassVTable {
 }
 
 fn refTargetOf(comptime FT: type) ?type {
-    if (comptime ids.isRefType(FT)) return FT.jom_ref_target;
+    if (comptime ids.isRefType(FT)) return FT.zom_ref_target;
     if (@typeInfo(FT) == .optional) {
         const child = @typeInfo(FT).optional.child;
-        if (comptime ids.isRefType(child)) return child.jom_ref_target;
+        if (comptime ids.isRefType(child)) return child.zom_ref_target;
     }
     return null;
 }
@@ -380,7 +380,7 @@ fn edgesOfFn(comptime T: type) *const fn ([]const u8, std.mem.Allocator) Error![
     return struct {
         fn edgesOf(payload: []const u8, alloc: std.mem.Allocator) Error![]const Edge {
             const def = comptime schema.classDefOf(T);
-            const j = T.jom;
+            const j = T.zom;
             const has_rels = comptime @hasField(@TypeOf(j), "relationships");
             const value = try codec.decode(T, payload, alloc);
             var out: std.ArrayList(Edge) = .empty;

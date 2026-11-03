@@ -7,11 +7,11 @@
 //! seed; a failure prints the seed.
 
 const std = @import("std");
-const jom = @import("root.zig");
-const Ref = jom.Ref;
+const zom = @import("root.zig");
+const Ref = zom.Ref;
 
 const Customer = struct {
-    pub const jom = .{
+    pub const zom = .{
         .class_id = 6001,
         .layout_version = 1,
         .property_ids = .{ .name = 1, .credit_limit = 2 },
@@ -109,15 +109,15 @@ fn runRound(seed: u64) !void {
     defer std.testing.allocator.free(path);
     defer tmp.cleanup();
 
-    const db = try jom.Database.open(std.testing.allocator, path, .{ .event_log = .off });
+    const db = try zom.Database.open(std.testing.allocator, path, .{ .event_log = .off });
     defer db.close();
     var session = db.session();
     defer session.deinit();
 
     var model = Model{ .alloc = alloc };
 
-    var set_oid: jom.Oid = undefined;
-    var dict_oid: jom.Oid = undefined;
+    var set_oid: zom.Oid = undefined;
+    var dict_oid: zom.Oid = undefined;
     {
         var tx = try session.begin(.read_write);
         defer tx.deinit();
@@ -177,23 +177,23 @@ fn runRound(seed: u64) !void {
             } else if (pick < 62) {
                 // set_add
                 const serial = tx_live.items[rnd.uintLessThan(usize, tx_live.items.len)];
-                try tx.setAdd(jom.SetRef(Customer).fromOid(set_oid), Ref(Customer).fromOid(.{ .database_id = db.db_id, .serial = serial }));
+                try tx.setAdd(zom.SetRef(Customer).fromOid(set_oid), Ref(Customer).fromOid(.{ .database_id = db.db_id, .serial = serial }));
                 try ops.append(alloc, .{ .kind = .set_add, .serial = serial });
             } else if (pick < 72) {
                 // set_remove
                 const serial = tx_live.items[rnd.uintLessThan(usize, tx_live.items.len)];
-                try tx.setRemove(jom.SetRef(Customer).fromOid(set_oid), Ref(Customer).fromOid(.{ .database_id = db.db_id, .serial = serial }));
+                try tx.setRemove(zom.SetRef(Customer).fromOid(set_oid), Ref(Customer).fromOid(.{ .database_id = db.db_id, .serial = serial }));
                 try ops.append(alloc, .{ .kind = .set_remove, .serial = serial });
             } else if (pick < 84) {
                 // dict_put
                 const serial = tx_live.items[rnd.uintLessThan(usize, tx_live.items.len)];
                 const key: i64 = @intCast(rnd.uintLessThan(u32, 16));
-                try tx.dictPut(jom.DictRef(Customer, i64).fromOid(dict_oid), key, Ref(Customer).fromOid(.{ .database_id = db.db_id, .serial = serial }));
+                try tx.dictPut(zom.DictRef(Customer, i64).fromOid(dict_oid), key, Ref(Customer).fromOid(.{ .database_id = db.db_id, .serial = serial }));
                 try ops.append(alloc, .{ .kind = .dict_put, .serial = serial, .key = key });
             } else if (pick < 90) {
                 // dict_remove
                 const key: i64 = @intCast(rnd.uintLessThan(u32, 16));
-                try tx.dictRemove(jom.DictRef(Customer, i64).fromOid(dict_oid), key);
+                try tx.dictRemove(zom.DictRef(Customer, i64).fromOid(dict_oid), key);
                 try ops.append(alloc, .{ .kind = .dict_remove, .key = key });
             } else if (pick < 96) {
                 // set_root
@@ -237,9 +237,9 @@ fn runRound(seed: u64) !void {
 fn verifyModel(
     model: *Model,
     session: anytype,
-    db: *jom.Database,
-    set_oid: jom.Oid,
-    dict_oid: jom.Oid,
+    db: *zom.Database,
+    set_oid: zom.Oid,
+    dict_oid: zom.Oid,
 ) !void {
     var tx = try session.begin(.read_only);
     defer tx.deinit();
@@ -266,7 +266,7 @@ fn verifyModel(
 
     // Set contents match exactly.
     {
-        var it2 = try tx.setIter(jom.SetRef(Customer).fromOid(set_oid));
+        var it2 = try tx.setIter(zom.SetRef(Customer).fromOid(set_oid));
         var seen: std.AutoHashMapUnmanaged(u64, void) = .empty;
         var count: u64 = 0;
         while (it2.next()) |member| {
@@ -283,7 +283,7 @@ fn verifyModel(
 
     // Dictionary contents match exactly (key -> member).
     {
-        var it3 = try tx.dictIter(jom.DictRef(Customer, i64).fromOid(dict_oid));
+        var it3 = try tx.dictIter(zom.DictRef(Customer, i64).fromOid(dict_oid));
         var seen: std.AutoHashMapUnmanaged(i64, u64) = .empty;
         var count: u64 = 0;
         var last_key: ?i64 = null;

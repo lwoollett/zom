@@ -8,11 +8,11 @@
 //! structured event logging.
 
 const std = @import("std");
-const jom = @import("root.zig");
-const Ref = jom.Ref;
+const zom = @import("root.zig");
+const Ref = zom.Ref;
 
 const Customer = struct {
-    pub const jom = .{
+    pub const zom = .{
         .class_id = 3001,
         .layout_version = 1,
         .property_ids = .{ .name = 1, .credit_limit = 2 },
@@ -22,7 +22,7 @@ const Customer = struct {
 };
 
 const Order = struct {
-    pub const jom = .{
+    pub const zom = .{
         .class_id = 3002,
         .layout_version = 1,
         .property_ids = .{ .order_number = 1, .amount = 2, .customer = 3 },
@@ -53,14 +53,14 @@ const TestDb = struct {
         self.tmp.cleanup();
     }
 
-    fn open(self: *TestDb) !*jom.Database {
-        return jom.Database.open(std.testing.allocator, self.path, .{
+    fn open(self: *TestDb) !*zom.Database {
+        return zom.Database.open(std.testing.allocator, self.path, .{
             .event_log = if (self.log_events) .default else .off,
         });
     }
 
-    fn openLogged(self: *TestDb) !*jom.Database {
-        return jom.Database.open(std.testing.allocator, self.path, .{ .event_log = .default });
+    fn openLogged(self: *TestDb) !*zom.Database {
+        return zom.Database.open(std.testing.allocator, self.path, .{ .event_log = .default });
     }
 
     fn logPath(self: *TestDb) ![:0]u8 {
@@ -73,7 +73,7 @@ const TestDb = struct {
     }
 };
 
-fn expectCommitted(result: jom.CommitResult) !u64 {
+fn expectCommitted(result: zom.CommitResult) !u64 {
     return switch (result) {
         .committed => |info| info.commit_sequence,
         .conflict => |c| blk: {
@@ -87,7 +87,7 @@ test "set: add, contains, count, iterate, remove, persist" {
     var tdb = try TestDb.init();
     defer tdb.deinit();
 
-    var set_oid: jom.Oid = undefined;
+    var set_oid: zom.Oid = undefined;
     {
         const db = try tdb.open();
         defer db.close();
@@ -133,7 +133,7 @@ test "set: add, contains, count, iterate, remove, persist" {
         var tx = try session.begin(.read_only);
         defer tx.deinit();
 
-        const set = jom.SetRef(Order).fromOid(set_oid);
+        const set = zom.SetRef(Order).fromOid(set_oid);
         try std.testing.expectEqual(@as(u64, 2), try tx.setCount(set));
         var it = try tx.setIter(set);
         const first = it.next().?;
@@ -148,7 +148,7 @@ test "dict: put, get, overwrite, remove, ordering, string keys" {
     var tdb = try TestDb.init();
     defer tdb.deinit();
 
-    var dict_oid: jom.Oid = undefined;
+    var dict_oid: zom.Oid = undefined;
     {
         const db = try tdb.open();
         defer db.close();
@@ -193,7 +193,7 @@ test "dict: put, get, overwrite, remove, ordering, string keys" {
         var tx = try session.begin(.read_only);
         defer tx.deinit();
 
-        const by_number = jom.DictRef(Order, i64).fromOid(dict_oid);
+        const by_number = zom.DictRef(Order, i64).fromOid(dict_oid);
         try std.testing.expectEqual(@as(u64, 2), try tx.dictCount(by_number));
 
         // Iteration ordered by key.
@@ -261,7 +261,7 @@ test "T-08 empty collection read + concurrent insert conflicts" {
     var session = db.session();
     defer session.deinit();
 
-    var set_oid: jom.Oid = undefined;
+    var set_oid: zom.Oid = undefined;
     {
         var tx = try session.begin(.read_write);
         defer tx.deinit();
@@ -273,7 +273,7 @@ test "T-08 empty collection read + concurrent insert conflicts" {
     // Y iterates the (empty) set — a dependency on its revision (INV-16).
     var tx_y = try session.begin(.read_write);
     defer tx_y.deinit();
-    const set = jom.SetRef(Order).fromOid(set_oid);
+    const set = zom.SetRef(Order).fromOid(set_oid);
     var it = try tx_y.setIter(set);
     try std.testing.expect(it.next() == null);
 
@@ -281,7 +281,7 @@ test "T-08 empty collection read + concurrent insert conflicts" {
     var tx_x = try session.begin(.read_write);
     defer tx_x.deinit();
     const o = try tx_x.create(Order, .{ .order_number = 1, .amount = 1 });
-    try tx_x.setAdd(jom.SetRef(Order).fromOid(set_oid), o);
+    try tx_x.setAdd(zom.SetRef(Order).fromOid(set_oid), o);
     _ = try expectCommitted(try tx_x.commit());
 
     // Y writes something else and commits: the collection dependency fails.
@@ -289,7 +289,7 @@ test "T-08 empty collection read + concurrent insert conflicts" {
     _ = c;
     const result = try tx_y.commit();
     switch (result) {
-        .conflict => |cf| try std.testing.expectEqual(jom.ConflictKind.collection_conflict, cf.kind),
+        .conflict => |cf| try std.testing.expectEqual(zom.ConflictKind.collection_conflict, cf.kind),
         .committed => return error.TestExpectedConflict,
     }
 }
@@ -319,7 +319,7 @@ test "T-09 failed root lookup + concurrent insertion conflicts" {
     _ = c2;
     const result = try tx_y.commit();
     switch (result) {
-        .conflict => |cf| try std.testing.expectEqual(jom.ConflictKind.root_conflict, cf.kind),
+        .conflict => |cf| try std.testing.expectEqual(zom.ConflictKind.root_conflict, cf.kind),
         .committed => return error.TestExpectedConflict,
     }
 }
@@ -333,7 +333,7 @@ test "T-14 concurrent unique-key inserts: one commits, one conflicts" {
     var session = db.session();
     defer session.deinit();
 
-    var dict_oid: jom.Oid = undefined;
+    var dict_oid: zom.Oid = undefined;
     {
         var tx = try session.begin(.read_write);
         defer tx.deinit();
@@ -345,17 +345,17 @@ test "T-14 concurrent unique-key inserts: one commits, one conflicts" {
     var tx1 = try session.begin(.read_write);
     defer tx1.deinit();
     const o1 = try tx1.create(Order, .{ .order_number = 1, .amount = 1 });
-    try tx1.dictPut(jom.DictRef(Order, i64).fromOid(dict_oid), @as(i64, 42), o1);
+    try tx1.dictPut(zom.DictRef(Order, i64).fromOid(dict_oid), @as(i64, 42), o1);
 
     var tx2 = try session.begin(.read_write);
     defer tx2.deinit();
     const o2 = try tx2.create(Order, .{ .order_number = 2, .amount = 2 });
-    try tx2.dictPut(jom.DictRef(Order, i64).fromOid(dict_oid), @as(i64, 42), o2);
+    try tx2.dictPut(zom.DictRef(Order, i64).fromOid(dict_oid), @as(i64, 42), o2);
 
     _ = try expectCommitted(try tx1.commit());
     const result = try tx2.commit();
     switch (result) {
-        .conflict => |cf| try std.testing.expectEqual(jom.ConflictKind.collection_conflict, cf.kind),
+        .conflict => |cf| try std.testing.expectEqual(zom.ConflictKind.collection_conflict, cf.kind),
         .committed => return error.TestExpectedConflict,
     }
 }
@@ -369,9 +369,9 @@ test "T-15 swap two unique keys in one transaction succeeds" {
     var session = db.session();
     defer session.deinit();
 
-    var dict_oid: jom.Oid = undefined;
-    var a_oid: jom.Oid = undefined;
-    var b_oid: jom.Oid = undefined;
+    var dict_oid: zom.Oid = undefined;
+    var a_oid: zom.Oid = undefined;
+    var b_oid: zom.Oid = undefined;
     {
         var tx = try session.begin(.read_write);
         defer tx.deinit();
@@ -389,7 +389,7 @@ test "T-15 swap two unique keys in one transaction succeeds" {
         // The swap: final state has both keys, members exchanged.
         var tx = try session.begin(.read_write);
         defer tx.deinit();
-        const d = jom.DictRef(Order, i64).fromOid(dict_oid);
+        const d = zom.DictRef(Order, i64).fromOid(dict_oid);
         try tx.dictPut(d, @as(i64, 1), Ref(Order).fromOid(b_oid));
         try tx.dictPut(d, @as(i64, 2), Ref(Order).fromOid(a_oid));
         _ = try expectCommitted(try tx.commit());
@@ -397,7 +397,7 @@ test "T-15 swap two unique keys in one transaction succeeds" {
     {
         var tx = try session.begin(.read_only);
         defer tx.deinit();
-        const d = jom.DictRef(Order, i64).fromOid(dict_oid);
+        const d = zom.DictRef(Order, i64).fromOid(dict_oid);
         const k1 = try tx.dictGet(d, @as(i64, 1));
         const k2 = try tx.dictGet(d, @as(i64, 2));
         try std.testing.expect(k1.?.oid.eql(b_oid));
@@ -445,9 +445,9 @@ test "deleting a member removes its collection memberships" {
     var session = db.session();
     defer session.deinit();
 
-    var set_oid: jom.Oid = undefined;
-    var a_oid: jom.Oid = undefined;
-    var b_oid: jom.Oid = undefined;
+    var set_oid: zom.Oid = undefined;
+    var a_oid: zom.Oid = undefined;
+    var b_oid: zom.Oid = undefined;
     {
         var tx = try session.begin(.read_write);
         defer tx.deinit();
@@ -471,7 +471,7 @@ test "deleting a member removes its collection memberships" {
     {
         var tx = try session.begin(.read_only);
         defer tx.deinit();
-        const set = jom.SetRef(Customer).fromOid(set_oid);
+        const set = zom.SetRef(Customer).fromOid(set_oid);
         try std.testing.expectEqual(@as(u64, 1), try tx.setCount(set));
         var it = try tx.setIter(set);
         try std.testing.expectEqual(b_oid.serial, it.next().?.oid.serial);
@@ -488,8 +488,8 @@ test "deleting a collection purges entries; wrong-typed handle rejected" {
     var session = db.session();
     defer session.deinit();
 
-    var set_oid: jom.Oid = undefined;
-    var member_oid: jom.Oid = undefined;
+    var set_oid: zom.Oid = undefined;
+    var member_oid: zom.Oid = undefined;
     {
         var tx = try session.begin(.read_write);
         defer tx.deinit();
@@ -506,13 +506,13 @@ test "deleting a collection purges entries; wrong-typed handle rejected" {
         defer tx.deinit();
         try std.testing.expectError(
             error.ClassMismatch,
-            tx.dictPut(jom.DictRef(Customer, i64).fromOid(set_oid), @as(i64, 1), Ref(Customer).fromOid(member_oid)),
+            tx.dictPut(zom.DictRef(Customer, i64).fromOid(set_oid), @as(i64, 1), Ref(Customer).fromOid(member_oid)),
         );
     }
     {
         var tx = try session.begin(.read_write);
         defer tx.deinit();
-        try tx.deleteCollection(jom.SetRef(Customer).fromOid(set_oid));
+        try tx.deleteCollection(zom.SetRef(Customer).fromOid(set_oid));
         _ = try expectCommitted(try tx.commit());
     }
     {
@@ -520,7 +520,7 @@ test "deleting a collection purges entries; wrong-typed handle rejected" {
         defer tx.deinit();
         try std.testing.expectError(
             error.NotFound,
-            tx.setCount(jom.SetRef(Customer).fromOid(set_oid)),
+            tx.setCount(zom.SetRef(Customer).fromOid(set_oid)),
         );
         // The member object itself survives.
         try std.testing.expectEqualStrings("A", try tx.get(Ref(Customer).fromOid(member_oid), .name));
@@ -531,7 +531,7 @@ test "named roots: set, get, class check, remove, overlay, persist" {
     var tdb = try TestDb.init();
     defer tdb.deinit();
 
-    var c_oid: jom.Oid = undefined;
+    var c_oid: zom.Oid = undefined;
     {
         const db = try tdb.open();
         defer db.close();
@@ -591,7 +591,7 @@ test "transients: session-local lifecycle, never persistently resolvable" {
     defer session.deinit();
 
     const scratch = struct {
-        pub const jom = .{
+        pub const zom = .{
             .class_id = 4001,
             .layout_version = 1,
             .property_ids = .{ .note = 1, .customer = 2 },

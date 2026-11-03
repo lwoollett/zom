@@ -1,6 +1,6 @@
 //! Compile-time class descriptors (spec.md "Metadata and schema registry").
 //!
-//! Application structs declare their persistent metadata via a `jom` decl:
+//! Application structs declare their persistent metadata via a `zom` decl:
 
 const std = @import("std");
 const ids = @import("ids.zig");
@@ -27,29 +27,29 @@ pub const ClassDef = struct {
 pub fn classDefOf(comptime T: type) ClassDef {
     comptime {
         if (@typeInfo(T) != .@"struct") {
-            @compileError("jom class " ++ @typeName(T) ++ " must be a struct");
+            @compileError("zom class " ++ @typeName(T) ++ " must be a struct");
         }
-        if (!@hasDecl(T, "jom")) {
-            @compileError("jom class " ++ @typeName(T) ++ " must declare `pub const jom = .{...}`");
+        if (!@hasDecl(T, "zom")) {
+            @compileError("zom class " ++ @typeName(T) ++ " must declare `pub const zom = .{...}`");
         }
-        const j = T.jom;
+        const j = T.zom;
         const JT = @TypeOf(j);
         if (!@hasField(JT, "class_id")) {
-            @compileError("jom class " ++ @typeName(T) ++ " must declare jom.class_id");
+            @compileError("zom class " ++ @typeName(T) ++ " must declare zom.class_id");
         }
         if (!@hasField(JT, "property_ids")) {
-            @compileError("jom class " ++ @typeName(T) ++ " must declare jom.property_ids");
+            @compileError("zom class " ++ @typeName(T) ++ " must declare zom.property_ids");
         }
         const pid_type = @TypeOf(j.property_ids);
         if (@typeInfo(pid_type) != .@"struct") {
-            @compileError("jom.property_ids of " ++ @typeName(T) ++ " must be an anonymous struct literal");
+            @compileError("zom.property_ids of " ++ @typeName(T) ++ " must be an anonymous struct literal");
         }
 
         const pinfo = @typeInfo(pid_type).@"struct";
         var props: [pinfo.field_names.len]PropDef = undefined;
         for (pinfo.field_names, 0..) |pf_name, i| {
             if (!@hasField(T, pf_name)) {
-                @compileError("jom.property_ids of " ++ @typeName(T) ++
+                @compileError("zom.property_ids of " ++ @typeName(T) ++
                     " names field \"" ++ pf_name ++ "\" which the struct does not declare");
             }
             const id = @field(j.property_ids, pf_name);

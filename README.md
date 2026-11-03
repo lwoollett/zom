@@ -1,4 +1,4 @@
-# jom — Managed Object Runtime for Zig
+# zom — Managed Object Runtime for Zig
 
 A JADE-inspired object-management runtime: application objects, durable
 storage, relationships, collections, transactions, caches, and remote
@@ -55,7 +55,7 @@ every database also appends a structured event log to
 
 ```zig
 const Customer = struct {
-    pub const jom = .{
+    pub const zom = .{
         .class_id = 2001,                       // stable, explicit ids
         .layout_version = 1,
         .property_ids = .{ .name = 1, .credit_limit = 2 },
@@ -65,7 +65,7 @@ const Customer = struct {
 };
 
 const Order = struct {
-    pub const jom = .{
+    pub const zom = .{
         .class_id = 2002,
         .layout_version = 1,
         .property_ids = .{ .order_number = 1, .amount = 2, .customer = 3 },
@@ -81,10 +81,10 @@ const Order = struct {
     };
     order_number: i64,
     amount: f64,
-    customer: ?jom.Ref(Customer) = null,
+    customer: ?zom.Ref(Customer) = null,
 };
 
-const db = try jom.Database.open(alloc, "app.db", .{});
+const db = try zom.Database.open(alloc, "app.db", .{});
 defer db.close();
 try db.registerClass(Customer);
 try db.registerClass(Order);
@@ -110,8 +110,8 @@ switch (try tx.commit()) {
 Remote mode is the same semantics over TCP:
 
 ```zig
-const server = try jom.Server.start(alloc, db, auth_token);
-const client = try jom.Client.connect(alloc, "127.0.0.1", server.port(), auth_token);
+const server = try zom.Server.start(alloc, db, auth_token);
+const client = try zom.Client.connect(alloc, "127.0.0.1", server.port(), auth_token);
 const tx = try client.begin(.read_write);
 const serial = try tx.create(class_id, layout, payload_bytes);
 const result = try tx.commit(.{ .client_id = id, .request_id = rid, .request_seq = 1 });

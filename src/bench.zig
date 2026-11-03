@@ -9,15 +9,15 @@
 
 const std = @import("std");
 const Io = std.Io;
-const jom = @import("jom");
-const Ref = jom.Ref;
+const zom = @import("zom");
+const Ref = zom.Ref;
 
 // ---------------------------------------------------------------------------
 // Model
 // ---------------------------------------------------------------------------
 
 const Customer = struct {
-    pub const jom = .{
+    pub const zom = .{
         .class_id = 10001,
         .layout_version = 1,
         .property_ids = .{ .name = 1, .credit_limit = 2 },
@@ -27,7 +27,7 @@ const Customer = struct {
 };
 
 const Order = struct {
-    pub const jom = .{
+    pub const zom = .{
         .class_id = 10002,
         .layout_version = 1,
         .property_ids = .{ .order_number = 1, .amount = 2, .customer = 3 },
@@ -46,21 +46,21 @@ const Order = struct {
 };
 
 const ItemV1 = struct {
-    pub const jom = .{ .class_id = 10003, .layout_version = 1, .property_ids = .{ .a = 1 } };
+    pub const zom = .{ .class_id = 10003, .layout_version = 1, .property_ids = .{ .a = 1 } };
     a: i64,
 };
 
 const ItemV2 = struct {
-    pub const jom = .{ .class_id = 10003, .layout_version = 2, .property_ids = .{ .a = 1, .b = 2 } };
+    pub const zom = .{ .class_id = 10003, .layout_version = 2, .property_ids = .{ .a = 1, .b = 2 } };
     a: i64,
     b: i64,
 };
 
 fn migrateItem(alloc: std.mem.Allocator, old_payload: []const u8) anyerror![]const u8 {
-    const old = try jom.codec.decode(ItemV1, old_payload, alloc);
+    const old = try zom.codec.decode(ItemV1, old_payload, alloc);
     const value = ItemV2{ .a = old.a, .b = old.a };
     var buf: std.ArrayList(u8) = .empty;
-    try jom.codec.encode(ItemV2, alloc, &value, &buf);
+    try zom.codec.encode(ItemV2, alloc, &value, &buf);
     return buf.items;
 }
 
@@ -68,7 +68,7 @@ fn migrateItem(alloc: std.mem.Allocator, old_payload: []const u8) anyerror![]con
 // Harness
 // ---------------------------------------------------------------------------
 
-const now = jom.monotonicNanos;
+const now = zom.monotonicNanos;
 
 var tmp_counter = std.atomic.Value(u64).init(0);
 
@@ -79,7 +79,7 @@ const BenchTmp = struct {
 
     fn create(io: Io, alloc: std.mem.Allocator) !BenchTmp {
         const n = tmp_counter.fetchAdd(1, .monotonic);
-        const path = try std.fmt.allocPrintSentinel(alloc, ".zig-cache/bench-{d}-{x}", .{ n, jom.monotonicNanos() }, 0);
+        const path = try std.fmt.allocPrintSentinel(alloc, ".zig-cache/bench-{d}-{x}", .{ n, zom.monotonicNanos() }, 0);
         errdefer alloc.free(path);
         const cwd = std.Io.Dir.cwd();
         var dir = try cwd.createDirPathOpen(io, path, .{});
@@ -160,8 +160,8 @@ const Bench = struct {
     alloc: std.mem.Allocator, // arena for the whole run
     tmp: BenchTmp,
     path: [:0]u8,
-    db: *jom.Database,
-    session: jom.Session,
+    db: *zom.Database,
+    session: zom.Session,
     counting: Counting = .{ .child = std.heap.page_allocator },
     samples: Stats = .{},
     ops: u64 = 0,
@@ -170,7 +170,7 @@ const Bench = struct {
     fn open(io: Io, alloc: std.mem.Allocator, name: []const u8, register: bool) !Bench {
         const tmp = try BenchTmp.create(io, alloc);
         const path = try std.fmt.allocPrintSentinel(alloc, "{s}/{s}.db", .{ tmp.path, name }, 0);
-        const db = try jom.Database.open(std.heap.page_allocator, path, .{ .event_log = .off });
+        const db = try zom.Database.open(std.heap.page_allocator, path, .{ .event_log = .off });
         errdefer db.close();
         if (register) {
             try db.registerClass(Customer);
@@ -224,9 +224,9 @@ pub fn main(init: std.process.Init) !void {
     var fw: Io.File.Writer = .init(.stdout(), init.io, &stdout_buffer);
     const w = &fw.interface;
 
-    try w.print("== jom performance report ==\n", .{});
+    try w.print("== zom performance report ==\n", .{});
     try w.print("sqlite={s} (vendored) durability=WAL,synchronous=FULL build={s} mode=embedded\n\n", .{
-        jom.sqlite.libVersionString(),
+        zom.sqlite.libVersionString(),
         @tagName(@import("builtin").mode),
     });
     try w.print("each workload reports its primary measurements (latencies in us)\n\n", .{});
@@ -300,7 +300,7 @@ fn benchTraversal(io: Io, alloc: std.mem.Allocator, w: *Io.Writer) !void {
     defer b.close();
     const orders_per = 200;
 
-    var c_oid: jom.Oid = undefined;
+    var c_oid: zom.Oid = undefined;
     {
         var tx = try b.session.begin(.read_write);
         defer tx.deinit();
@@ -355,7 +355,7 @@ fn benchIndependentUpdates(io: Io, alloc: std.mem.Allocator, w: *Io.Writer) !voi
         const r = try tx.readRaw(round + 1);
         var payload: std.ArrayList(u8) = .empty;
         const value = Customer{ .name = "x", .credit_limit = @as(i64, @intCast(round)) + 1000 };
-        try jom.codec.encode(Customer, alloc, &value, &payload);
+        try zom.codec.encode(Customer, alloc, &value, &payload);
         _ = r;
         try tx.updateRaw(round + 1, 10001, 1, payload.items);
         _ = tx.commit() catch {};
@@ -375,7 +375,7 @@ fn benchSharedCollectionInserts(io: Io, alloc: std.mem.Allocator, w: *Io.Writer)
     defer b.close();
     const n_inserts = 500;
 
-    var dict_oid: jom.Oid = undefined;
+    var dict_oid: zom.Oid = undefined;
     {
         var tx = try b.session.begin(.read_write);
         defer tx.deinit();
@@ -392,7 +392,7 @@ fn benchSharedCollectionInserts(io: Io, alloc: std.mem.Allocator, w: *Io.Writer)
         defer tx.deinit();
         const key: i64 = @intCast(round);
         const o = try tx.create(Order, .{ .order_number = key, .amount = 1, .customer = null });
-        try tx.dictPut(jom.DictRef(Order, i64).fromOid(dict_oid), key, o);
+        try tx.dictPut(zom.DictRef(Order, i64).fromOid(dict_oid), key, o);
         _ = tx.commit() catch {};
         b.samples.record(alloc, now() - s);
     }
@@ -407,13 +407,13 @@ fn benchSharedCollectionInserts(io: Io, alloc: std.mem.Allocator, w: *Io.Writer)
         defer tx_a.deinit();
         var tx_b = try b.session.begin(.read_write);
         defer tx_b.deinit();
-        _ = try tx_a.dictGet(jom.DictRef(Order, i64).fromOid(dict_oid), @as(i64, 1));
-        _ = try tx_b.dictGet(jom.DictRef(Order, i64).fromOid(dict_oid), @as(i64, 2));
+        _ = try tx_a.dictGet(zom.DictRef(Order, i64).fromOid(dict_oid), @as(i64, 1));
+        _ = try tx_b.dictGet(zom.DictRef(Order, i64).fromOid(dict_oid), @as(i64, 2));
         const oa = try tx_a.create(Order, .{ .order_number = 1, .amount = 1, .customer = null });
-        try tx_a.dictPut(jom.DictRef(Order, i64).fromOid(dict_oid), @as(i64, 1), oa);
+        try tx_a.dictPut(zom.DictRef(Order, i64).fromOid(dict_oid), @as(i64, 1), oa);
         _ = tx_a.commit() catch {};
         const ob = try tx_b.create(Order, .{ .order_number = 2, .amount = 1, .customer = null });
-        try tx_b.dictPut(jom.DictRef(Order, i64).fromOid(dict_oid), @as(i64, 2), ob);
+        try tx_b.dictPut(zom.DictRef(Order, i64).fromOid(dict_oid), @as(i64, 2), ob);
         const res = tx_b.commit() catch {
             conflicts += 1;
             continue;
@@ -437,8 +437,8 @@ fn benchMemberKeyUpdates(io: Io, alloc: std.mem.Allocator, w: *Io.Writer) !void 
     defer b.close();
     const n = 500;
 
-    var c_oid: jom.Oid = undefined;
-    var order_oids: std.ArrayList(jom.Oid) = .empty;
+    var c_oid: zom.Oid = undefined;
+    var order_oids: std.ArrayList(zom.Oid) = .empty;
     {
         var tx = try b.session.begin(.read_write);
         defer tx.deinit();
@@ -488,7 +488,7 @@ fn benchCascadeDeletes(io: Io, alloc: std.mem.Allocator, w: *Io.Writer) !void {
     const parents = 25;
     const children_per = 20;
 
-    var parent_oids: std.ArrayList(jom.Oid) = .empty;
+    var parent_oids: std.ArrayList(zom.Oid) = .empty;
     {
         var tx = try b.session.begin(.read_write);
         defer tx.deinit();
@@ -540,9 +540,9 @@ fn benchRemoteReads(io: Io, alloc: std.mem.Allocator, w: *Io.Writer) !void {
         _ = tx.commit() catch {};
     }
 
-    const server = try jom.Server.start(std.heap.page_allocator, b.db, @splat(7));
+    const server = try zom.Server.start(std.heap.page_allocator, b.db, @splat(7));
     defer server.stop();
-    const client = try jom.Client.connect(std.heap.page_allocator, "127.0.0.1", server.port(), @splat(7));
+    const client = try zom.Client.connect(std.heap.page_allocator, "127.0.0.1", server.port(), @splat(7));
     defer client.close();
 
     var serials: std.ArrayList(u64) = .empty;
@@ -576,7 +576,7 @@ fn benchRemoteReads(io: Io, alloc: std.mem.Allocator, w: *Io.Writer) !void {
 
 const FanCollector = struct {
     delivered: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
-    fn cb(ctx: *anyopaque, n: jom.Notification) void {
+    fn cb(ctx: *anyopaque, n: zom.Notification) void {
         const self: *FanCollector = @ptrCast(@alignCast(ctx));
         if (n.kind == .object_changed) _ = self.delivered.fetchAdd(1, .monotonic);
     }
@@ -679,7 +679,7 @@ fn benchMigration(io: Io, alloc: std.mem.Allocator, w: *Io.Writer) !void {
         _ = tx.commit() catch {};
     }
 
-    const plan = jom.MigrationPlan{
+    const plan = zom.MigrationPlan{
         .new_epoch = 2,
         .steps = &.{.{ .class_id = 10003, .new_layout_version = 2, .transform = migrateItem }},
     };
@@ -699,7 +699,7 @@ fn benchMigration(io: Io, alloc: std.mem.Allocator, w: *Io.Writer) !void {
 
     // Online: shadow in batches of 500 while transactions keep committing,
     // then activate (a fresh epoch: the offline pass above consumed epoch 2).
-    const online_plan = jom.MigrationPlan{
+    const online_plan = zom.MigrationPlan{
         .new_epoch = 3,
         .steps = &.{.{ .class_id = 10003, .new_layout_version = 2, .transform = migrateItem }},
     };

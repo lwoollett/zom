@@ -1,6 +1,6 @@
 # AGENTS.md — working in this repository
 
-Guidance for coding agents (and humans) making changes to jom.
+Guidance for coding agents (and humans) making changes to zom.
 The authoritative design document is **`spec.md`** — read the relevant
 section before implementing, and check it after: behaviour must not
 silently diverge from the stated invariants (INV-01…INV-16).
@@ -138,8 +138,8 @@ loudly.
   (`&fn_returns_array()`); hoist to a local first. And watch the
   recurring prepared-but-never-stepped statement bug: every `prepare` +
   `bind` needs its `.step()`.
-- A class struct's `pub const jom = .{...}` decl shadows a file-level
-  `@import("jom")` inside field types — alias `const Ref = jom.Ref;` at
+- A class struct's `pub const zom = .{...}` decl shadows a file-level
+  `@import("zom")` inside field types — alias `const Ref = zom.Ref;` at
   file scope in app/test code.
 - Struct fields must be contiguous — a declaration between fields is a
   compile error (the "declarations are not allowed between container

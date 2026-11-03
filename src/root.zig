@@ -1,4 +1,4 @@
-//! jom — JADE-inspired Managed Object Runtime for Zig (see spec.md).
+//! zom — JADE-inspired Managed Object Runtime for Zig (see spec.md).
 //!
 //! Vertical slice implemented here:
 //!   - stable database-qualified OIDs with never-reused serials,

@@ -88,8 +88,8 @@ pub fn SetRef(comptime T: type) type {
     return struct {
         oid: ids.Oid,
 
-        pub const jom_element = T;
-        pub const jom_collection = .set;
+        pub const zom_element = T;
+        pub const zom_collection = .set;
         const Self = @This();
         pub fn fromOid(oid: ids.Oid) Self {
             return .{ .oid = oid };
@@ -102,8 +102,8 @@ pub fn SeqRef(comptime T: type) type {
     return struct {
         oid: ids.Oid,
 
-        pub const jom_element = T;
-        pub const jom_collection = .sequence;
+        pub const zom_element = T;
+        pub const zom_collection = .sequence;
         const Self = @This();
         pub fn fromOid(oid: ids.Oid) Self {
             return .{ .oid = oid };
@@ -116,9 +116,9 @@ pub fn DictRef(comptime T: type, comptime K: type) type {
     return struct {
         oid: ids.Oid,
 
-        pub const jom_element = T;
-        pub const jom_key = K;
-        pub const jom_collection = .dict;
+        pub const zom_element = T;
+        pub const zom_key = K;
+        pub const zom_collection = .dict;
         const Self = @This();
         pub fn fromOid(oid: ids.Oid) Self {
             return .{ .oid = oid };

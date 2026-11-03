@@ -2,10 +2,10 @@
 //! outbox consumption, and AllocateObjectIds over the wire.
 
 const std = @import("std");
-const jom = @import("root.zig");
+const zom = @import("root.zig");
 
 const Plain = struct {
-    pub const jom = .{ .class_id = 9501, .layout_version = 1, .property_ids = .{ .v = 1 } };
+    pub const zom = .{ .class_id = 9501, .layout_version = 1, .property_ids = .{ .v = 1 } };
     v: i64,
 };
 
@@ -13,7 +13,7 @@ const token = [16]u8{ 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5 };
 const class_id = 9501;
 const layout = 1;
 
-fn expectCommitted(result: jom.CommitResult) !u64 {
+fn expectCommitted(result: zom.CommitResult) !u64 {
     return switch (result) {
         .committed => |c| c.commit_sequence,
         .conflict => return error.TestUnexpectedConflict,
@@ -23,7 +23,7 @@ fn expectCommitted(result: jom.CommitResult) !u64 {
 fn encodePlain(alloc: std.mem.Allocator, v: i64) ![]const u8 {
     const value = Plain{ .v = v };
     var buf: std.ArrayList(u8) = .empty;
-    try jom.codec.encode(Plain, alloc, &value, &buf);
+    try zom.codec.encode(Plain, alloc, &value, &buf);
     return buf.items;
 }
 
@@ -36,7 +36,7 @@ test "embedded: freeze then updateRaw rejects" {
     const path = try std.fmt.allocPrintSentinel(std.testing.allocator, ".zig-cache/tmp/{s}/t.db", .{tmp.sub_path}, 0);
     defer std.testing.allocator.free(path);
     defer tmp.cleanup();
-    const db = try jom.Database.open(std.testing.allocator, path, .{ .event_log = .off });
+    const db = try zom.Database.open(std.testing.allocator, path, .{ .event_log = .off });
     defer db.close();
     var session = db.session();
     defer session.deinit();
@@ -73,12 +73,12 @@ test "remote parity: freeze/thaw over the wire" {
     defer std.testing.allocator.free(path);
     defer tmp.cleanup();
 
-    const db = try jom.Database.open(std.testing.allocator, path, .{ .event_log = .off });
+    const db = try zom.Database.open(std.testing.allocator, path, .{ .event_log = .off });
     defer db.close();
 
-    const server = try jom.Server.start(std.testing.allocator, db, token);
+    const server = try zom.Server.start(std.testing.allocator, db, token);
     defer server.stop();
-    const c = try jom.Client.connect(std.testing.allocator, "127.0.0.1", server.port(), token);
+    const c = try zom.Client.connect(std.testing.allocator, "127.0.0.1", server.port(), token);
     defer c.close();
 
     var serial: u64 = 0;
@@ -111,7 +111,7 @@ test "remote parity: freeze/thaw over the wire" {
 
         const tx2 = try c.begin(.read_only);
         const r = try tx2.read(serial);
-        const value = try jom.codec.decode(Plain, r.payload, a);
+        const value = try zom.codec.decode(Plain, r.payload, a);
         try std.testing.expectEqual(@as(i64, 8), value.v);
         _ = try tx2.commit(null);
     }
@@ -127,14 +127,14 @@ test "remote parity: dynamic properties over the wire" {
     defer std.testing.allocator.free(path);
     defer tmp.cleanup();
 
-    const db = try jom.Database.open(std.testing.allocator, path, .{ .event_log = .off });
+    const db = try zom.Database.open(std.testing.allocator, path, .{ .event_log = .off });
     defer db.close();
     try db.defineDynamicProperty(.{ .class_id = class_id, .property_id = 90, .name = "score", .kind = .int_signed });
     try db.defineDynamicProperty(.{ .class_id = class_id, .property_id = 91, .name = "note", .kind = .text });
 
-    const server = try jom.Server.start(std.testing.allocator, db, token);
+    const server = try zom.Server.start(std.testing.allocator, db, token);
     defer server.stop();
-    const c = try jom.Client.connect(std.testing.allocator, "127.0.0.1", server.port(), token);
+    const c = try zom.Client.connect(std.testing.allocator, "127.0.0.1", server.port(), token);
     defer c.close();
 
     var serial: u64 = 0;
@@ -182,12 +182,12 @@ test "remote parity: outbox consumption and id allocation" {
     defer std.testing.allocator.free(path);
     defer tmp.cleanup();
 
-    const db = try jom.Database.open(std.testing.allocator, path, .{ .event_log = .off });
+    const db = try zom.Database.open(std.testing.allocator, path, .{ .event_log = .off });
     defer db.close();
 
-    const server = try jom.Server.start(std.testing.allocator, db, token);
+    const server = try zom.Server.start(std.testing.allocator, db, token);
     defer server.stop();
-    const c = try jom.Client.connect(std.testing.allocator, "127.0.0.1", server.port(), token);
+    const c = try zom.Client.connect(std.testing.allocator, "127.0.0.1", server.port(), token);
     defer c.close();
 
     // AllocateObjectIds: reserve a range; embedded allocations continue

@@ -353,7 +353,7 @@ test "canonical encoding is deterministic and round-trips" {
     const alloc = std.testing.allocator;
     const DummyOrder = struct {};
     const Customer = struct {
-        pub const jom = .{
+        pub const zom = .{
             .class_id = 9001,
             .layout_version = 3,
             .property_ids = .{ .credit_limit = 2, .name = 1, .main_order = 4 },

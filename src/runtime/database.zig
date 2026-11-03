@@ -13,7 +13,7 @@ const EventLog = @import("../diagnostics/events.zig").EventLog;
 const notifications_mod = @import("../events/notifications.zig");
 const Transaction = @import("../transaction/transaction.zig").Transaction;
 
-const build_options = @import("jom_build_options");
+const build_options = @import("zom_build_options");
 
 pub const Error = error{
     SqliteVersionMismatch,
@@ -142,7 +142,7 @@ pub const Database = struct {
         // INV: pin a supported backend version; a vendor bump cannot pass
         // silently because build.zig injects the expected string.
         if (!std.mem.eql(u8, sqlite.libVersionString(), build_options.sqlite_version)) {
-            std.log.scoped(.jom).err(
+            std.log.scoped(.zom).err(
                 "sqlite version mismatch: vendored {s}, running {s}",
                 .{ build_options.sqlite_version, sqlite.libVersionString() },
             );
@@ -728,10 +728,10 @@ pub const Database = struct {
     }
 
     pub fn getSharedTransient(self: *Database, ref: anytype, comptime field_sel: anytype) Error!@FieldType(
-        @TypeOf(ref).jom_transient_target,
+        @TypeOf(ref).zom_transient_target,
         schema.fieldName(field_sel),
     ) {
-        const T = @TypeOf(ref).jom_transient_target;
+        const T = @TypeOf(ref).zom_transient_target;
         const field_name = comptime schema.fieldName(field_sel);
         const def = comptime schema.classDefOf(T);
         const rec = self.shared_transients.get(ref.serial) orelse return error.NotFound;
@@ -741,7 +741,7 @@ pub const Database = struct {
     }
 
     pub fn setSharedTransient(self: *Database, ref: anytype, comptime field_sel: anytype, value: anytype) Error!void {
-        const T = @TypeOf(ref).jom_transient_target;
+        const T = @TypeOf(ref).zom_transient_target;
         const field_name = comptime schema.fieldName(field_sel);
         const def = comptime schema.classDefOf(T);
         const a = self.shared_arena_state.allocator();
@@ -1279,10 +1279,10 @@ pub const Session = struct {
     /// Read one transient property. String slices point into the session
     /// arena and remain valid until the session ends.
     pub fn getTransient(self: *Session, ref: anytype, comptime field_sel: anytype) Error!@FieldType(
-        @TypeOf(ref).jom_transient_target,
+        @TypeOf(ref).zom_transient_target,
         schema.fieldName(field_sel),
     ) {
-        const T = @TypeOf(ref).jom_transient_target;
+        const T = @TypeOf(ref).zom_transient_target;
         const field_name = comptime schema.fieldName(field_sel);
         const rec = try self.transientRecord(T, ref);
         const value = try codec.decode(T, rec.payload, self.arena());
@@ -1291,7 +1291,7 @@ pub const Session = struct {
 
     /// Update one transient property (session-local; no transaction).
     pub fn setTransient(self: *Session, ref: anytype, comptime field_sel: anytype, value: anytype) Error!void {
-        const T = @TypeOf(ref).jom_transient_target;
+        const T = @TypeOf(ref).zom_transient_target;
         const field_name = comptime schema.fieldName(field_sel);
         const a = self.arena();
         const rec = try self.transientRecord(T, ref);
@@ -1304,7 +1304,7 @@ pub const Session = struct {
 
     /// Explicitly destroy a transient before session end.
     pub fn destroyTransient(self: *Session, ref: anytype) Error!void {
-        const T = @TypeOf(ref).jom_transient_target;
+        const T = @TypeOf(ref).zom_transient_target;
         _ = try self.transientRecord(T, ref);
         _ = self.transients.remove(ref.serial);
     }
@@ -1330,7 +1330,7 @@ fn fillRandomBytes(buf: []u8) void {
             var done: usize = 0;
             while (done < buf.len) {
                 const n = getrandom(buf.ptr + done, buf.len - done, 0);
-                if (n < 0) @panic("jom: getrandom failed");
+                if (n < 0) @panic("zom: getrandom failed");
                 done += @intCast(n);
             }
         },

@@ -4,11 +4,11 @@
 //! generative reference-model tester (spec "Generative testing").
 
 const std = @import("std");
-const jom = @import("root.zig");
-const Ref = jom.Ref;
+const zom = @import("root.zig");
+const Ref = zom.Ref;
 
 const Customer = struct {
-    pub const jom = .{
+    pub const zom = .{
         .class_id = 5001,
         .layout_version = 1,
         .property_ids = .{ .name = 1, .credit_limit = 2 },
@@ -37,16 +37,16 @@ const TestDb = struct {
         self.tmp.cleanup();
     }
 
-    fn open(self: *TestDb) !*jom.Database {
-        return jom.Database.open(std.testing.allocator, self.path, .{ .event_log = .off });
+    fn open(self: *TestDb) !*zom.Database {
+        return zom.Database.open(std.testing.allocator, self.path, .{ .event_log = .off });
     }
 
-    fn openLimited(self: *TestDb, limits: jom.Limits) !*jom.Database {
-        return jom.Database.open(std.testing.allocator, self.path, .{ .event_log = .off, .limits = limits });
+    fn openLimited(self: *TestDb, limits: zom.Limits) !*zom.Database {
+        return zom.Database.open(std.testing.allocator, self.path, .{ .event_log = .off, .limits = limits });
     }
 };
 
-fn expectCommitted(result: jom.CommitResult) !u64 {
+fn expectCommitted(result: zom.CommitResult) !u64 {
     return switch (result) {
         .committed => |info| info.commit_sequence,
         .conflict => |c| blk: {
@@ -91,7 +91,7 @@ test "limits: read count is enforced" {
     var session = db.session();
     defer session.deinit();
 
-    var ids: [3]jom.Oid = undefined;
+    var ids: [3]zom.Oid = undefined;
     {
         var tx = try session.begin(.read_write);
         defer tx.deinit();
@@ -122,7 +122,7 @@ test "limits: iterator count and duration are enforced" {
     var session = db.session();
     defer session.deinit();
 
-    var set_oid: jom.Oid = undefined;
+    var set_oid: zom.Oid = undefined;
     {
         var tx = try session.begin(.read_write);
         defer tx.deinit();
@@ -133,7 +133,7 @@ test "limits: iterator count and duration are enforced" {
     {
         var tx = try session.begin(.read_write);
         defer tx.deinit();
-        const set = jom.SetRef(Customer).fromOid(set_oid);
+        const set = zom.SetRef(Customer).fromOid(set_oid);
         _ = try tx.setIter(set); // the one allowed iterator
         try std.testing.expectError(error.ResourceLimitExceeded, tx.setIter(set));
     }
@@ -157,14 +157,14 @@ test "T-22 collected request is rejected and never re-executed" {
 
     const client_id: [16]u8 = @splat(0xD2);
     const request_id: [16]u8 = @splat(0x22);
-    const key = jom.RequestKey{ .client_id = client_id, .request_id = request_id, .request_seq = 5 };
+    const key = zom.RequestKey{ .client_id = client_id, .request_id = request_id, .request_seq = 5 };
 
     const db = try tdb.open();
     defer db.close();
     var session = db.session();
     defer session.deinit();
 
-    var first_oid: jom.Oid = undefined;
+    var first_oid: zom.Oid = undefined;
     {
         var tx = try session.begin(.read_write);
         defer tx.deinit();
@@ -224,7 +224,7 @@ test "T-22 watermarks survive restart" {
 
     const client_id: [16]u8 = @splat(0xD3);
     const request_id: [16]u8 = @splat(0x23);
-    const key = jom.RequestKey{ .client_id = client_id, .request_id = request_id, .request_seq = 5 };
+    const key = zom.RequestKey{ .client_id = client_id, .request_id = request_id, .request_seq = 5 };
 
     // Prepare: commit with the key, then collect the outcome.
     {
@@ -243,7 +243,7 @@ test "T-22 watermarks survive restart" {
     // Reopen the authority: the durable watermark still rejects the
     // collected request; it is never re-executed.
     {
-        const db2 = try jom.Database.open(std.testing.allocator, tdb.path, .{ .event_log = .off });
+        const db2 = try zom.Database.open(std.testing.allocator, tdb.path, .{ .event_log = .off });
         defer db2.close();
         var session2 = db2.session();
         defer session2.deinit();
@@ -300,7 +300,7 @@ test "fault during_apply: no partial durable state (T-26)" {
     var session = db.session();
     defer session.deinit();
 
-    var oids: [3]jom.Oid = undefined;
+    var oids: [3]zom.Oid = undefined;
     {
         var tx = try session.begin(.read_write);
         defer tx.deinit();

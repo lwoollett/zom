@@ -483,17 +483,17 @@ pub const Transaction = struct {
     /// Returned string slices are owned by the transaction arena and remain
     /// valid until the transaction ends.
     pub fn get(self: *Transaction, ref: anytype, comptime field_sel: anytype) Error!GetFieldT(
-        @TypeOf(ref).jom_ref_target,
+        @TypeOf(ref).zom_ref_target,
         field_sel,
     ) {
-        const T = @TypeOf(ref).jom_ref_target;
+        const T = @TypeOf(ref).zom_ref_target;
         const field_name = comptime schema.fieldName(field_sel);
         comptime {
             const def = schema.classDefOf(T);
             for (def.props) |p| {
                 if (std.mem.eql(u8, p.name, field_name)) break;
             } else {
-                @compileError(@typeName(T) ++ " has no jom property \"" ++ field_name ++ "\"");
+                @compileError(@typeName(T) ++ " has no zom property \"" ++ field_name ++ "\"");
             }
         }
         const r = try self.resolve(T, ref);
@@ -505,7 +505,7 @@ pub const Transaction = struct {
     /// sequence, or 0 for objects created but not yet committed in this
     /// transaction.
     pub fn readEdition(self: *Transaction, ref: anytype) Error!u64 {
-        const T = @TypeOf(ref).jom_ref_target;
+        const T = @TypeOf(ref).zom_ref_target;
         const r = try self.resolve(T, ref);
         return r.edition;
     }
@@ -552,7 +552,7 @@ pub const Transaction = struct {
         const field_name = comptime schema.fieldName(field_sel);
         try self.requireActive();
         try self.requireWrite();
-        const T = @TypeOf(ref).jom_ref_target;
+        const T = @TypeOf(ref).zom_ref_target;
         const serial = ref.oid.serial;
         const a = self.arena();
 
@@ -611,7 +611,7 @@ pub const Transaction = struct {
     pub fn delete(self: *Transaction, ref: anytype) Error!void {
         try self.requireActive();
         try self.requireWrite();
-        const T = @TypeOf(ref).jom_ref_target;
+        const T = @TypeOf(ref).zom_ref_target;
         const serial = ref.oid.serial;
 
         if (self.created.contains(serial)) {
@@ -771,8 +771,8 @@ pub const Transaction = struct {
         try self.requireActive();
         try self.requireWrite();
         const H = @TypeOf(set_handle);
-        comptime if (H.jom_collection != .set) @compileError("setAdd expects a SetRef");
-        const T = H.jom_element;
+        comptime if (H.zom_collection != .set) @compileError("setAdd expects a SetRef");
+        const T = H.zom_element;
         _ = try self.resolve(T, member); // class check + edition dependency
         const serial = set_handle.oid.serial;
         const meta = try self.checkCollection(.set, serial);
@@ -784,8 +784,8 @@ pub const Transaction = struct {
         try self.requireActive();
         try self.requireWrite();
         const H = @TypeOf(set_handle);
-        comptime if (H.jom_collection != .set) @compileError("setRemove expects a SetRef");
-        const T = H.jom_element;
+        comptime if (H.zom_collection != .set) @compileError("setRemove expects a SetRef");
+        const T = H.zom_element;
         _ = try self.resolve(T, member);
         const serial = set_handle.oid.serial;
         const meta = try self.checkCollection(.set, serial);
@@ -837,7 +837,7 @@ pub const Transaction = struct {
     /// Materialized, deterministic set iteration (snapshot merged with
     /// transaction-local deltas, ordered by member serial). The member
     /// slices are owned by the transaction arena.
-    pub fn setIter(self: *Transaction, set_handle: anytype) Error!SetIterator(@TypeOf(set_handle).jom_element) {
+    pub fn setIter(self: *Transaction, set_handle: anytype) Error!SetIterator(@TypeOf(set_handle).zom_element) {
         try self.requireActive();
         try self.chargeIterator();
         const serial = set_handle.oid.serial;
@@ -893,9 +893,9 @@ pub const Transaction = struct {
         try self.requireActive();
         try self.requireWrite();
         const H = @TypeOf(dict_handle);
-        comptime if (H.jom_collection != .dict) @compileError("dictPut expects a DictRef");
-        const T = H.jom_element;
-        const K = H.jom_key;
+        comptime if (H.zom_collection != .dict) @compileError("dictPut expects a DictRef");
+        const T = H.zom_element;
+        const K = H.zom_key;
         _ = try self.resolve(T, member); // class check + edition dependency
         const serial = dict_handle.oid.serial;
         const meta = try self.checkCollection(comptime coll.KeyTypeFor(K), serial);
@@ -914,8 +914,8 @@ pub const Transaction = struct {
         try self.requireActive();
         try self.requireWrite();
         const H = @TypeOf(dict_handle);
-        comptime if (H.jom_collection != .dict) @compileError("dictRemove expects a DictRef");
-        const K = H.jom_key;
+        comptime if (H.zom_collection != .dict) @compileError("dictRemove expects a DictRef");
+        const K = H.zom_key;
         const serial = dict_handle.oid.serial;
         const meta = try self.checkCollectionNoDep(comptime coll.KeyTypeFor(K), serial);
         const kb = try self.encodeKeyBytes(K, key);
@@ -923,11 +923,11 @@ pub const Transaction = struct {
         try d.ops.append(self.arena(), .{ .remove = .{ .key = kb, .member = null } });
     }
 
-    pub fn dictGet(self: *Transaction, dict_handle: anytype, key: anytype) Error!?ids.Ref(@TypeOf(dict_handle).jom_element) {
+    pub fn dictGet(self: *Transaction, dict_handle: anytype, key: anytype) Error!?ids.Ref(@TypeOf(dict_handle).zom_element) {
         try self.requireActive();
         const H = @TypeOf(dict_handle);
-        const T = H.jom_element;
-        const K = H.jom_key;
+        const T = H.zom_element;
+        const K = H.zom_key;
         const serial = dict_handle.oid.serial;
         _ = try self.checkCollectionNoDep(comptime coll.KeyTypeFor(K), serial);
         const kb = try self.encodeKeyBytes(K, key);
@@ -971,12 +971,12 @@ pub const Transaction = struct {
     /// Materialized, deterministic dictionary iteration: snapshot entries
     /// merged with transaction-local deltas, ordered by canonical key bytes
     /// then member serial. Entries live in the transaction arena.
-    pub fn dictIter(self: *Transaction, dict_handle: anytype) Error!DictIterator(@TypeOf(dict_handle).jom_element, @TypeOf(dict_handle).jom_key) {
+    pub fn dictIter(self: *Transaction, dict_handle: anytype) Error!DictIterator(@TypeOf(dict_handle).zom_element, @TypeOf(dict_handle).zom_key) {
         try self.requireActive();
         try self.chargeIterator();
         const H = @TypeOf(dict_handle);
-        const T = H.jom_element;
-        const K = H.jom_key;
+        const T = H.zom_element;
+        const K = H.zom_key;
         const serial = dict_handle.oid.serial;
         _ = try self.checkCollection(comptime coll.KeyTypeFor(K), serial);
         const a = self.arena();
@@ -1117,7 +1117,7 @@ pub const Transaction = struct {
 
     fn memberKeyInfo(comptime Source: type, comptime rel_sel: anytype) struct { rel_id: u32, key_field: []const u8, unique: bool } {
         const field_name = comptime schema.fieldName(rel_sel);
-        const j = Source.jom;
+        const j = Source.zom;
         const rels = j.relationships;
         if (!@hasField(@TypeOf(rels), field_name)) {
             @compileError(@typeName(Source) ++ " has no relationship \"" ++ field_name ++ "\"");
@@ -1353,7 +1353,7 @@ pub const Transaction = struct {
     /// True when `T.field_name` is declared as an ownership (on_delete =
     /// .cascade) relationship endpoint.
     fn isOwnershipField(comptime T: type, comptime field_name: []const u8) bool {
-        const j = T.jom;
+        const j = T.zom;
         if (!@hasField(@TypeOf(j), "relationships")) return false;
         const rels = j.relationships;
         const R = @TypeOf(rels);
@@ -1447,7 +1447,7 @@ pub const Transaction = struct {
     pub fn setRoot(self: *Transaction, name: []const u8, ref: anytype) Error!void {
         try self.requireActive();
         try self.requireWrite();
-        const T = @TypeOf(ref).jom_ref_target;
+        const T = @TypeOf(ref).zom_ref_target;
         _ = try self.resolve(T, ref); // dependency + class check + existence
         const def = comptime schema.classDefOf(T);
         try self.stageRootWrite(name, .{ .member = ref.oid.serial, .class_id = def.class_id });
@@ -1574,7 +1574,7 @@ pub const Transaction = struct {
     pub fn seqAppend(self: *Transaction, seq: anytype, member: anytype) Error!u64 {
         try self.requireActive();
         try self.requireWrite();
-        const T = @TypeOf(seq).jom_element;
+        const T = @TypeOf(seq).zom_element;
         _ = try self.resolve(T, member);
         const serial = seq.oid.serial;
         const meta = try self.checkCollection(.sequence, serial);
@@ -1598,7 +1598,7 @@ pub const Transaction = struct {
     pub fn seqInsertAt(self: *Transaction, seq: anytype, position: u64, member: anytype) Error!void {
         try self.requireActive();
         try self.requireWrite();
-        const T = @TypeOf(seq).jom_element;
+        const T = @TypeOf(seq).zom_element;
         _ = try self.resolve(T, member);
         const serial = seq.oid.serial;
         const meta = try self.checkCollection(.sequence, serial);
@@ -1648,12 +1648,12 @@ pub const Transaction = struct {
         }
     }
 
-    pub fn seqGet(self: *Transaction, seq: anytype, position: u64) Error!?ids.Ref(@TypeOf(seq).jom_element) {
+    pub fn seqGet(self: *Transaction, seq: anytype, position: u64) Error!?ids.Ref(@TypeOf(seq).zom_element) {
         const result = try self.seqGetRaw(seq.oid.serial, position);
         switch (result) {
             .found => |member| {
                 const oid = ids.Oid{ .database_id = self.db.db_id, .serial = member };
-                return ids.Ref(@TypeOf(seq).jom_element).fromOid(oid);
+                return ids.Ref(@TypeOf(seq).zom_element).fromOid(oid);
             },
             .absent => return null,
         }
@@ -1677,9 +1677,9 @@ pub const Transaction = struct {
         return .absent;
     }
 
-    pub fn seqIter(self: *Transaction, seq: anytype) Error!SeqIterator(@TypeOf(seq).jom_element) {
+    pub fn seqIter(self: *Transaction, seq: anytype) Error!SeqIterator(@TypeOf(seq).zom_element) {
         try self.requireActive();
-        const T = @TypeOf(seq).jom_element;
+        const T = @TypeOf(seq).zom_element;
         const serial = seq.oid.serial;
         _ = try self.checkCollection(.sequence, serial);
         const a = self.arena();

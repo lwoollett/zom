@@ -8,11 +8,11 @@
 //! read-your-writes, delete, and no-op edition semantics.
 
 const std = @import("std");
-const jom = @import("root.zig");
-const Ref = jom.Ref;
+const zom = @import("root.zig");
+const Ref = zom.Ref;
 
 const Customer = struct {
-    pub const jom = .{
+    pub const zom = .{
         .class_id = 2001,
         .layout_version = 1,
         .property_ids = .{ .name = 1, .credit_limit = 2 },
@@ -22,7 +22,7 @@ const Customer = struct {
 };
 
 const Order = struct {
-    pub const jom = .{
+    pub const zom = .{
         .class_id = 2002,
         .layout_version = 1,
         .property_ids = .{ .order_number = 1, .amount = 2, .customer = 3 },
@@ -33,7 +33,7 @@ const Order = struct {
 };
 
 const Doctor = struct {
-    pub const jom = .{
+    pub const zom = .{
         .class_id = 2003,
         .layout_version = 1,
         .property_ids = .{ .name = 1, .on_call = 2 },
@@ -62,12 +62,12 @@ const TestDb = struct {
         self.tmp.cleanup();
     }
 
-    fn open(self: *TestDb) !*jom.Database {
-        return jom.Database.open(std.testing.allocator, self.path, .{ .event_log = .off });
+    fn open(self: *TestDb) !*zom.Database {
+        return zom.Database.open(std.testing.allocator, self.path, .{ .event_log = .off });
     }
 };
 
-fn expectCommitted(result: jom.CommitResult) !u64 {
+fn expectCommitted(result: zom.CommitResult) !u64 {
     return switch (result) {
         .committed => |info| info.commit_sequence,
         .conflict => |c| blk: {
@@ -81,8 +81,8 @@ test "T-01 create, commit, restart: same OID and values resolve" {
     var tdb = try TestDb.init();
     defer tdb.deinit();
 
-    var oid: jom.Oid = undefined;
-    var order_ref_oid: jom.Oid = undefined;
+    var oid: zom.Oid = undefined;
+    var order_ref_oid: zom.Oid = undefined;
     {
         const db = try tdb.open();
         defer db.close();
@@ -129,7 +129,7 @@ test "T-02 abort: OID does not resolve and is never reused" {
     var tdb = try TestDb.init();
     defer tdb.deinit();
 
-    var aborted_oid: jom.Oid = undefined;
+    var aborted_oid: zom.Oid = undefined;
     var next_after_abort: u64 = 0;
     {
         const db = try tdb.open();
@@ -212,7 +212,7 @@ test "read-your-writes, staged delete, and no-op edition rule" {
     defer db.close();
     var session = db.session();
 
-    var oid: jom.Oid = undefined;
+    var oid: zom.Oid = undefined;
     {
         var tx = try session.begin(.read_write);
         defer tx.deinit();
@@ -267,7 +267,7 @@ test "T-06 two transactions update same edition: at most one commits" {
     defer db.close();
     var session = db.session();
 
-    var oid: jom.Oid = undefined;
+    var oid: zom.Oid = undefined;
     {
         var tx = try session.begin(.read_write);
         defer tx.deinit();
@@ -294,7 +294,7 @@ test "T-06 two transactions update same edition: at most one commits" {
     const result = try tx2.commit();
     switch (result) {
         .conflict => |c| {
-            try std.testing.expectEqual(jom.ConflictKind.edition_mismatch, c.kind);
+            try std.testing.expectEqual(zom.ConflictKind.edition_mismatch, c.kind);
             try std.testing.expectEqual(oid.serial, c.serial);
             try std.testing.expectEqual(@as(u64, 1), c.expected_edition);
             try std.testing.expectEqual(@as(u64, 2), c.found_edition);
@@ -311,8 +311,8 @@ test "T-07 write skew: dependent read aborts the second transaction" {
     defer db.close();
     var session = db.session();
 
-    var a_oid: jom.Oid = undefined;
-    var b_oid: jom.Oid = undefined;
+    var a_oid: zom.Oid = undefined;
+    var b_oid: zom.Oid = undefined;
     {
         var tx = try session.begin(.read_write);
         defer tx.deinit();
@@ -346,7 +346,7 @@ test "T-07 write skew: dependent read aborts the second transaction" {
     const result = try tx_y.commit();
     switch (result) {
         .conflict => |c| {
-            try std.testing.expectEqual(jom.ConflictKind.edition_mismatch, c.kind);
+            try std.testing.expectEqual(zom.ConflictKind.edition_mismatch, c.kind);
             try std.testing.expectEqual(a_oid.serial, c.serial);
         },
         .committed => return error.TestExpectedConflict,
@@ -384,7 +384,7 @@ test "T-08/T-09 absent-lookup dependency: concurrent insertion conflicts" {
     const result = try tx_y.commit();
     switch (result) {
         .conflict => |c| {
-            try std.testing.expectEqual(jom.ConflictKind.absence_violated, c.kind);
+            try std.testing.expectEqual(zom.ConflictKind.absence_violated, c.kind);
             try std.testing.expectEqual(fabricated_serial, c.serial);
             try std.testing.expectEqual(@as(u64, 0), c.expected_edition);
         },
@@ -400,7 +400,7 @@ test "T-10 read-only transaction: commit validation rejects stale reads" {
     defer db.close();
     var session = db.session();
 
-    var oid: jom.Oid = undefined;
+    var oid: zom.Oid = undefined;
     {
         var tx = try session.begin(.read_write);
         defer tx.deinit();
@@ -421,7 +421,7 @@ test "T-10 read-only transaction: commit validation rejects stale reads" {
 
     const result = try tx_ro.commit();
     switch (result) {
-        .conflict => |c| try std.testing.expectEqual(jom.ConflictKind.edition_mismatch, c.kind),
+        .conflict => |c| try std.testing.expectEqual(zom.ConflictKind.edition_mismatch, c.kind),
         .committed => return error.TestExpectedConflict,
     }
 }
@@ -433,7 +433,7 @@ test "T-20 lost response: outcome lookup resolves the original result" {
     const client_id: [16]u8 = @splat(0xC1);
     const request_id: [16]u8 = @splat(0x01);
 
-    var oid: jom.Oid = undefined;
+    var oid: zom.Oid = undefined;
     {
         const db = try tdb.open();
         defer db.close();
@@ -467,7 +467,7 @@ test "T-21 same key with different request digest is rejected" {
     const client_id: [16]u8 = @splat(0xC2);
     const request_id: [16]u8 = @splat(0x02);
 
-    var oid: jom.Oid = undefined;
+    var oid: zom.Oid = undefined;
     const db = try tdb.open();
     defer db.close();
     var session = db.session();
@@ -522,7 +522,7 @@ test "cross-database reference is rejected" {
     var session = db.session();
     var tx = try session.begin(.read_only);
     defer tx.deinit();
-    const foreign: jom.Oid = .{ .database_id = @splat(0xEE), .serial = 1 };
+    const foreign: zom.Oid = .{ .database_id = @splat(0xEE), .serial = 1 };
     try std.testing.expectError(
         error.WrongDatabase,
         tx.get(Ref(Customer).fromOid(foreign), .name),
