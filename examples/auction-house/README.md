@@ -12,6 +12,16 @@ zig build run-auction-house -- house           # terminal 3 (auctioneer)
 open http://127.0.0.1:7910                     # browser (live board)
 ```
 
+## The floor
+
+![The Saleroom — live auction board](docs/board-desktop.png)
+
+Desktop above; phones reflow to a single column (`docs/board-mobile.png`).
+The board is "The Saleroom": warm cream paper, ink typography, one oxblood
+accent, Roman lot numerals, dotted-ledger bid lists — a printed catalog that
+happens to be live. The terminal consoles mirror it (double-rule masthead,
+Roman numerals, dotted leaders). Design notes: `../../.impeccable/DESIGN.md`.
+
 ## Architecture
 
 ```text
@@ -101,7 +111,7 @@ smoke tests).
 
 ## HTTP board
 
-- `GET /` — the live floor (dark theme, auto-refresh 2s, pulses on change)
+- `GET /` — the live floor (The Saleroom, auto-refresh 2s, oxblood underline sweep on change)
 - `GET /api/state` — JSON snapshot: lots, reserves, statuses, top-3 bids
 
 ## Testing

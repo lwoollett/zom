@@ -44,46 +44,101 @@ pub const ansi = struct {
     }
 };
 
-/// Render the lot board (shared by `lots`, `info` and watch mode).
+/// Roman numerals for lot numbers (saleroom catalog style).
+pub fn toRoman(buf: []u8, n: u64) []const u8 {
+    const Table = struct { v: u64, s: []const u8 };
+    const table = [_]Table{
+        .{ .v = 1000, .s = "M" }, .{ .v = 900, .s = "CM" }, .{ .v = 500, .s = "D" },
+        .{ .v = 400, .s = "CD" }, .{ .v = 100, .s = "C" },  .{ .v = 90, .s = "XC" },
+        .{ .v = 50, .s = "L" },   .{ .v = 40, .s = "XL" },  .{ .v = 10, .s = "X" },
+        .{ .v = 9, .s = "IX" },   .{ .v = 5, .s = "V" },    .{ .v = 4, .s = "IV" },
+        .{ .v = 1, .s = "I" },
+    };
+    var pos: usize = 0;
+    var rest = n;
+    for (table) |t| {
+        while (rest >= t.v) {
+            if (pos + t.s.len > buf.len) return buf[0..pos];
+            @memcpy(buf[pos .. pos + t.s.len], t.s);
+            pos += t.s.len;
+            rest -= t.v;
+        }
+    }
+    return buf[0..pos];
+}
+
+/// The saleroom masthead (shared by both consoles).
+pub fn printMasthead(out: *Io.Writer, role: []const u8) !void {
+    try out.print(
+        \\{s}══════════════════════════════════════════════
+        \\HAMMER · the saleroom — {s}
+        \\══════════════════════════════════════════════{s}
+        \\
+    , .{ ansi.bold, role, ansi.reset });
+}
+
+/// Render the lot board as a printed catalog: lot numeral, title, ledger
+/// with dotted leaders, right-aligned prices, letterspaced status.
 pub fn printLots(out: *Io.Writer, arena: std.mem.Allocator, tx: anytype, verbose: bool) !void {
     const lots = try model.listLots(tx, arena);
     if (lots.len == 0) {
-        try out.print("  no lots yet\n", .{});
+        try out.print("  The saleroom is empty.\n", .{});
+        try out.print("  {s}consign from the auctioneer console: new Title | 120.00 | notes{s}\n", .{ ansi.dim, ansi.reset });
         return;
     }
     for (lots) |l| {
         var mbuf: [24]u8 = undefined;
+        var rbuf: [16]u8 = undefined;
         const bids = try model.topBids(tx, arena, l.serial, if (verbose) 10 else 3);
+        const roman_no = toRoman(&rbuf, @intCast(@max(l.lot.lot_no, 0)));
         const top = if (bids.len > 0) bids[0].bid.amount_cents else l.lot.reserve_cents;
-        try out.print("  lot #{d}  {s}{s}{s}", .{ l.lot.lot_no, ansi.bold, l.lot.title, ansi.reset });
+
+        // Header line: LOT <roman>  title ..... price  STATUS
+        try out.print("  {s}LOT {s}{s}  ", .{ ansi.dim, roman_no, ansi.reset });
+        var line_len: usize = roman_no.len;
+        const title_budget = 34;
+        const shown_title = if (l.lot.title.len > title_budget) l.lot.title[0..title_budget] else l.lot.title;
+        try out.print("{s}{s}{s}", .{ ansi.bold, shown_title, ansi.reset });
+        line_len += shown_title.len;
+        if (l.lot.description.len > 0 and verbose) {
+            const d = if (l.lot.description.len > 30) l.lot.description[0..30] else l.lot.description;
+            try out.print("  {s}{s}{s}", .{ ansi.dim, d, ansi.reset });
+            line_len += d.len + 2;
+        }
+        const pad = if (line_len + 20 < 62) 62 - line_len else 2;
+        var i: usize = 0;
+        while (i < pad) : (i += 1) try out.print(" ", .{});
         switch (l.lot.status) {
             model.status_open => {
-                if (bids.len > 0) {
-                    try out.print("  top {s}", .{model.fmtMoney(&mbuf, top)});
-                } else {
-                    try out.print("  reserve {s}", .{model.fmtMoney(&mbuf, l.lot.reserve_cents)});
-                }
-                try out.print("  [{s}OPEN{s}]\n", .{ ansi.statusColor(l.lot.status), ansi.reset });
+                const lbl = if (bids.len > 0) "top " else "reserve ";
+                try out.print("{s} {s}{s}OPEN{s}\n", .{ model.fmtMoney(&mbuf, top), lbl, ansi.teal, ansi.reset });
             },
-            model.status_sold => try out.print("  hammered at {s}  [{s}SOLD{s}]\n", .{ model.fmtMoney(&mbuf, l.lot.hammer_cents), ansi.statusColor(l.lot.status), ansi.reset }),
-            else => try out.print("  reserve not met  [{s}PASSED{s}]\n", .{ ansi.statusColor(l.lot.status), ansi.reset }),
+            model.status_sold => try out.print("{s} {s}{s}SOLD{s}\n", .{ model.fmtMoney(&mbuf, l.lot.hammer_cents), "", ansi.green, ansi.reset }),
+            else => try out.print("{s} {s}{s}PASSED{s}\n", .{ model.fmtMoney(&mbuf, l.lot.reserve_cents), "", ansi.amber, ansi.reset }),
         }
-        if (l.lot.description.len > 0 and verbose)
-            try out.print("           {s}{s}{s}\n", .{ ansi.dim, l.lot.description, ansi.reset });
-        for (bids, 0..) |b, i| {
+
+        // Ledger: rank, leader dot, bidder, dotted leader, amount.
+        for (bids, 0..) |b, bi| {
             const winning = l.lot.status == model.status_sold and
                 l.lot.winner_bid != null and l.lot.winner_bid.?.oid.serial == b.serial;
-            try out.print("           {s}#{d} {s} {s}{s} {s}\n", .{
-                if (i == 0) ansi.amber else ansi.gray,
-                i + 1,
-                b.bid.bidder,
-                model.fmtMoney(&mbuf, b.bid.amount_cents),
-                if (winning) " ★" else "",
+            const who_len: usize = @min(b.bid.bidder.len, 16);
+            const who = b.bid.bidder[0..who_len];
+            const dots: usize = 34 -| (who_len + 6);
+            try out.print("         {s}{s}{d} {s}{s}{s}{s}", .{
+                if (bi == 0) ansi.amber else ansi.gray,
+                if (bi == 0) "● " else "  ",
+                bi + 1,
+                who,
                 ansi.reset,
+                ansi.dim,
+                "",
             });
+            var di: usize = 0;
+            while (di < dots) : (di += 1) try out.print(".", .{});
+            try out.print(" {s}{s}{s}\n", .{ ansi.reset, model.fmtMoney(&mbuf, b.bid.amount_cents), if (winning) " ★" else "" });
         }
         if (bids.len == 0 and l.lot.status == model.status_open)
-            try out.print("           {s}(no bids — bidding opens at the reserve){s}\n", .{ ansi.dim, ansi.reset });
+            try out.print("         {s}no bids — bidding opens at the reserve{s}\n", .{ ansi.dim, ansi.reset });
     }
 }
 
