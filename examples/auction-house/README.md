@@ -111,7 +111,7 @@ smoke tests).
 
 ## HTTP board
 
-- `GET /` — the live floor (The Saleroom, auto-refresh 2s, oxblood underline sweep on change)
+- `GET /` — the live floor (The Saleroom — live SSE stream with FLIP ledger reordering on outbids, fresh-ink new bids, oxblood sweep on change, SOLD rubber-stamp at the hammer; 2s poll fallback when disconnected)
 - `GET /api/state` — JSON snapshot: lots, reserves, statuses, top-3 bids
 
 ## Testing

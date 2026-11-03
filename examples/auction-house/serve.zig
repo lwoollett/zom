@@ -144,6 +144,11 @@ fn handleHttp(conn: http.Conn, arena: std.mem.Allocator) !void {
         try respond(conn, "200 OK", "application/json", try stateJson(arena));
         return;
     }
+    if (std.mem.eql(u8, method, "GET") and std.mem.eql(u8, path, "/api/stream")) {
+        // Server-sent events: full state pushed whenever a commit lands.
+        try streamSse(conn);
+        return;
+    }
     if (std.mem.eql(u8, method, "GET") and (std.mem.eql(u8, path, "/") or std.mem.eql(u8, path, "/index.html"))) {
         try respond(conn, "200 OK", "text/html; charset=utf-8", board_html);
         return;
@@ -156,6 +161,37 @@ fn respond(conn: http.Conn, status: []const u8, content_type: []const u8, body: 
     const head = try std.fmt.bufPrint(&hdr, "HTTP/1.1 {s}\r\nContent-Type: {s}\r\nContent-Length: {d}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n", .{ status, content_type, body.len });
     try conn.sendAll(head);
     try conn.sendAll(body);
+}
+
+/// SSE endpoint: push the full board state on every commit (polled
+/// in-process at 250ms; at auction scale this is bytes). A comment
+/// keepalive every ~15s surfaces dead connections as send errors.
+fn streamSse(conn: http.Conn) !void {
+    var hdr: [256]u8 = undefined;
+    const head = try std.fmt.bufPrint(&hdr, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n", .{});
+    try conn.sendAll(head);
+    var last_seq: u64 = 0;
+    var last_send_ns: u128 = zom.monotonicNanos();
+    var first = true;
+    while (true) {
+        var tarena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+        defer tarena.deinit();
+        const info = db.inspect() catch break;
+        const now = zom.monotonicNanos();
+        if (first or info.commit_seq != last_seq) {
+            last_seq = info.commit_seq;
+            last_send_ns = now;
+            const json = try stateJson(tarena.allocator());
+            try conn.sendAll("event: state\ndata: ");
+            try conn.sendAll(json);
+            try conn.sendAll("\n\n");
+            first = false;
+        } else if (now - last_send_ns > 15_000_000_000) {
+            try conn.sendAll(": keepalive\n\n");
+            last_send_ns = now;
+        }
+        model.sleepMs(250);
+    }
 }
 
 fn jsonEscape(alloc: std.mem.Allocator, s: []const u8) ![]const u8 {
@@ -284,9 +320,11 @@ const board_html =
     \\/* catalog entries */
     \\.lot { display: grid; grid-template-columns: 84px 1fr 208px; column-gap: 28px;
     \\  padding: 30px 0 34px; border-bottom: 1px solid var(--hairline); }
-    \\.lotnum { padding-top: 6px; }
-    \\.lotnum .k { font-size: 11px; letter-spacing: 0.28em; color: var(--ink-2); }
-    \\.lotnum .n { font-size: 30px; line-height: 1.1; margin-top: 2px; transition: color 0.4s; }
+  \\.lot:first-of-type { padding-top: 36px; }
+    \\.lotnum { padding-top: 6px; text-align: right; }
+    \\.lotnum .k { font-size: 11px; letter-spacing: 0.24em; color: var(--ink-2); }
+    \\.lotnum .n { font-size: 30px; line-height: 1.1; margin-top: 2px; transition: color 0.4s;
+  \\font-variant-numeric: oldstyle-nums; }
     \\.lot.changed .lotnum .n { color: var(--oxblood); }
     \\.title-wrap { position: relative; }
     \\.title { font-size: 21px; font-weight: 600; line-height: 1.3; }
@@ -294,7 +332,7 @@ const board_html =
     \\  background: var(--oxblood); transform: scaleX(0); transform-origin: left; }
     \\.lot.changed .title::after { animation: sweep 0.7s cubic-bezier(0.16, 1, 0.3, 1); }
     \\@keyframes sweep { from { transform: scaleX(0); } to { transform: scaleX(1); } }
-    \\.desc { font-style: italic; color: var(--ink-2); font-size: 15px; margin-top: 3px; }
+    \\.desc { font-style: italic; color: var(--ink-2); font-size: 15px; margin-top: 3px; max-width: 46ch; }
     \\
     \\/* bid ledger */
     \\.ledger { margin-top: 16px; border-top: 1px solid var(--hairline); padding-top: 8px; }
@@ -311,8 +349,8 @@ const board_html =
     \\
     \\/* price block */
     \\.price { text-align: right; padding-top: 4px; }
-    \\.price .amount { font-size: 26px; font-variant-numeric: tabular-nums lining-nums; }
-    \\.price .label { font-size: 11px; letter-spacing: 0.22em; color: var(--ink-2); margin-top: 2px; }
+    \\.price .amount { font-size: 28px; font-variant-numeric: tabular-nums lining-nums; }
+    \\.price .label { font-size: 11px; letter-spacing: 0.24em; color: var(--ink-2); margin-top: 2px; }
     \\.price .status { font-size: 12px; letter-spacing: 0.3em; margin-top: 12px; font-weight: 600; }
     \\.status.open { color: var(--ink); }
     \\.status.sold { color: var(--oxblood); }
@@ -327,6 +365,18 @@ const board_html =
     \\.colophon { display: flex; justify-content: space-between; gap: 12px; flex-wrap: wrap;
     \\  padding-top: 18px; font-size: 11px; letter-spacing: 0.14em; color: var(--ink-2); }
     \\
+    \\/* fresh ink: the row that just arrived dries on the page */
+    \\.row.fresh { animation: inkdry 1.8s ease-out; }
+    \\@keyframes inkdry { from { background: rgba(112, 31, 36, 0.10); } to { background: transparent; } }
+    \\/* FLIP movement applied inline by the script; timing lives here */
+    \\.row.moving { transition: transform 0.5s cubic-bezier(0.16, 1, 0.3, 1); will-change: transform; }
+    \\/* the hammer falls: SOLD lands as a set stamp */
+    \\.status.sold { transform: rotate(-2deg); }
+    \\.price .status.stamp { animation: stamp 0.55s cubic-bezier(0.16, 1, 0.3, 1) both; }
+    \\@keyframes stamp {
+      \\from { transform: scale(1.8) rotate(-7deg); opacity: 0; }
+      \\to { transform: scale(1) rotate(-2deg); opacity: 1; }
+    \\}
     \\@media (max-width: 700px) {
     \\  .lot { grid-template-columns: 1fr; row-gap: 10px; }
     \\  .lotnum { display: flex; align-items: baseline; gap: 10px; padding-top: 0; }
@@ -337,6 +387,8 @@ const board_html =
     \\@media (prefers-reduced-motion: reduce) {
     \\  .lot.changed .title::after, .liveline.blip .dot { animation: none; }
     \\  .lot.changed .title::after { transform: scaleX(1); }
+    \\  .price .status.stamp { animation: none; }
+    \\  .row.moving { transition: none; }
     \\}
     \\</style>
     \\</head>
@@ -350,7 +402,7 @@ const board_html =
     \\  <main id="floor"></main>
     \\  <footer class="colophon">
     \\    <span>hammer · a live zom auction house</span>
-    \\    <span>board refreshes every 2 seconds</span>
+    \\    <span>board streams live from the authority</span>
     \\  </footer>
     \\</div>
     \\<script>
@@ -362,61 +414,164 @@ const board_html =
     \\  for (const [v, s] of table) while (n >= v) { out += s; n -= v; }
     \\  return out || "—";
     \\};
-    \\let sig = {}; let changes = 0; let ever_seen = false;
+    \\const reduced = matchMedia("(prefers-reduced-motion: reduce)").matches;
+    \\let sig = {};         // lotNo -> content signature
+    \\let lastStatus = {};  // lotNo -> last status
+    \\let changes = 0, ever = false;
+    \\
     \\const lotSig = l => [l.status, l.hammer, l.bids.map(b => b.serial + ":" + b.amount).join(",")].join("|");
-    \\async function load() {
-    \\  let state = null;
-    \\  try { state = await (await fetch("/api/state")).json(); }
-    \\  catch { live(false); return; }
-    \\  live(true);
+    \\
+    \\function ledgerHtml(lot) {
+    \\  let h = '<div class="ledger">';
+    \\  lot.bids.forEach((b, i) => {
+    \\    const won = lot.status === 1 && i === 0;
+    \\    h += '<div class="row' + (won ? " won" : "") + '" data-serial="' + b.serial + '">' +
+    \\      '<span class="mark">' + (i === 0 ? "●" : "") + '</span>' +
+    \\      '<span class="rank">' + (i + 1) + '</span>' +
+    \\      '<span class="who">' + b.bidder + '</span><span class="leader"></span>' +
+    \\      '<span class="amt">' + money(b.amount) + "</span></div>";
+    \\  });
+    \\  return h + "</div>";
+    \\}
+    \\
+    \\function render(state) {
     \\  const el = document.getElementById("floor");
-    \\  const seen = ever_seen;
     \\  if (!state.lots.length) {
     \\    el.innerHTML = '<div class="empty"><div class="big">The saleroom is empty.</div>' +
     \\      '<div class="how">consign the first lot from the auctioneer console:<br>' +
     \\      '<code>zom-auction-house house</code> &nbsp;→&nbsp; <code>new Title | 120.00 | notes</code></div></div>';
-    \\    ever_seen = true; sig = {}; return;
+    \\    ever = true; sig = {}; lastStatus = {};
+    \\    return;
     \\  }
-    \\  let changed_any = false;
-    \\  let html = "";
+    \\  const seen = ever;
+    \\  let changedAny = false;
+    \\  const keys = new Set(state.lots.map(l => "" + l.no));
+    \\  for (const sec of [...el.querySelectorAll("section.lot")])
+    \\    if (!keys.has(sec.dataset.lot)) sec.remove();
+    \\  let cursor = el.firstElementChild;
     \\  for (const lot of state.lots) {
+    \\    const key = "" + lot.no;
     \\    const s = lotSig(lot);
-    \\    const changed = seen && sig[lot.no] !== undefined && sig[lot.no] !== s;
-    \\    changed_any = changed_any || changed;
-    \\    sig[lot.no] = s;
-    \\    const cls = lot.status === 0 ? "open" : lot.status === 1 ? "sold" : "passed";
-    \\    const stat = lot.status === 0 ? "OPEN" : lot.status === 1 ? "SOLD" : "PASSED";
-    \\    let amount, label;
-    \\    if (lot.status === 1) { amount = lot.hammer; label = "hammer"; }
-    \\    else if (lot.bids.length) { amount = lot.bids[0].amount; label = "top bid"; }
-    \\    else { amount = lot.reserve; label = "reserve"; }
-    \\    let ledger = "";
-    \\    if (lot.bids.length) {
-    \\      ledger = '<div class="ledger">';
-    \\      lot.bids.forEach((b, i) => {
-    \\        const won = lot.status === 1 && i === 0;
-    \\        ledger += '<div class="row' + (won ? " won" : "") + '">' +
-    \\          '<span class="mark">' + (i === 0 ? "●" : "") + '</span>' +
-    \\          '<span class="rank">' + (i + 1) + '</span>' +
-    \\          '<span class="who">' + b.bidder + '</span><span class="leader"></span>' +
-    \\          '<span class="amt">' + money(b.amount) + "</span></div>";
-    \\      });
-    \\      ledger += "</div>";
-    \\    } else if (lot.status === 0) {
-    \\      ledger = '<div class="nobids">no bids yet — bidding opens at the reserve</div>';
-    \\    }
-    \\    html += '<section class="lot ' + cls + (changed ? " changed" : "") + '">' +
-    \\      '<div class="lotnum"><div class="k">LOT</div><div class="n">' + roman(lot.no) + "</div></div>" +
-    \\      '<div class="title-wrap"><div class="title">' + lot.title + "</div>" +
-    \\      (lot.desc ? '<div class="desc">' + lot.desc + "</div>" : "") + ledger + "</div>" +
-    \\      '<div class="price"><div class="amount">' + money(amount) + "</div>" +
-    \\      '<div class="label">' + label + "</div>" +
-    \\      '<div class="status ' + cls + '">' + stat + "</div></div></section>";
+    \\    const changed = seen && sig[key] !== undefined && sig[key] !== s;
+    \\    if (changed) changedAny = true;
+    \\    sig[key] = s;
+    \\    let sec = el.querySelector('section.lot[data-lot="' + key + '"]');
+    \\    const freshLot = !sec;
+    \\    if (!sec) { sec = document.createElement("section"); sec.dataset.lot = key; }
+    \\    if (cursor && cursor.dataset.lot === key) cursor = cursor.nextElementSibling;
+    \\    else if (cursor) el.insertBefore(sec, cursor);
+    \\    else el.appendChild(sec);
+    \\    updateLot(sec, lot, changed, freshLot, lastStatus[key]);
+    \\    lastStatus[key] = lot.status;
     \\  }
-    \\  el.innerHTML = html;
-    \\  ever_seen = true;
-    \\  if (changed_any) { changes++; blip(); }
-    \\  document.getElementById("livetext").textContent = "live · " + changes + " change" + (changes === 1 ? "" : "s");
+    \\  ever = true;
+    \\  if (changedAny) { changes++; blip(); }
+    \\  document.getElementById("livetext").textContent =
+    \\    "live · " + changes + " change" + (changes === 1 ? "" : "s");
+    \\}
+    \\
+    \\function updateLot(sec, lot, changed, freshLot, prevStatus) {
+    \\  const cls = lot.status === 0 ? "open" : lot.status === 1 ? "sold" : "passed";
+    \\  sec.className = "lot " + cls + (changed ? " changed" : "");
+    \\  if (changed) setTimeout(() => sec.classList.remove("changed"), 1400);
+    \\
+    \\  let tw = sec.querySelector(".title-wrap");
+    \\  if (!tw) {
+    \\    tw = document.createElement("div"); tw.className = "title-wrap";
+    \\    tw.innerHTML = '<div class="title"></div>';
+    \\    sec.appendChild(tw);
+    \\  }
+    \\  const titleEl = tw.querySelector(".title");
+    \\  if (titleEl.textContent !== lot.title) titleEl.textContent = lot.title;
+    \\  const descEl = tw.querySelector(".desc");
+    \\  if (lot.desc) {
+    \\    if (!descEl) {
+    \\      const d = document.createElement("div"); d.className = "desc";
+    \\      tw.insertBefore(d, tw.querySelector(".ledger"));
+    \\      d.textContent = lot.desc;
+    \\    } else if (descEl.textContent !== lot.desc) descEl.textContent = lot.desc;
+    \\  } else if (descEl) descEl.remove();
+    \\
+    \\  if (lot.bids.length) {
+    \\    const led = tw.querySelector(".ledger");
+    \\    const first = new Map();
+    \\    if (led && !freshLot)
+    \\      led.querySelectorAll(".row").forEach(r => first.set(r.dataset.serial, r.getBoundingClientRect().top));
+    \\    const newHtml = ledgerHtml(lot);
+    \\    if (led) led.outerHTML = newHtml; else tw.insertAdjacentHTML("beforeend", newHtml);
+    \\    if (!freshLot) flipRows(sec, first);
+    \\  } else {
+    \\    const led = tw.querySelector(".ledger");
+    \\    if (led) led.remove();
+    \\    const nb = tw.querySelector(".nobids");
+    \\    if (lot.status === 0) {
+    \\      if (!nb) tw.insertAdjacentHTML("beforeend",
+    \\        '<div class="nobids">no bids yet — bidding opens at the reserve</div>');
+    \\    } else if (nb) nb.remove();
+    \\  }
+    \\
+    \\  let price = sec.querySelector(".price");
+    \\  if (!price) {
+    \\    price = document.createElement("div"); price.className = "price";
+    \\    price.innerHTML = '<div class="amount"></div><div class="label"></div><div class="status"></div>';
+    \\    sec.appendChild(price);
+    \\  }
+    \\  let amount, label;
+    \\  if (lot.status === 1) { amount = lot.hammer; label = "hammer"; }
+    \\  else if (lot.bids.length) { amount = lot.bids[0].amount; label = "top bid"; }
+    \\  else { amount = lot.reserve; label = "reserve"; }
+    \\  price.querySelector(".amount").textContent = money(amount);
+    \\  price.querySelector(".label").textContent = label;
+    \\  const st = price.querySelector(".status");
+    \\  st.textContent = lot.status === 0 ? "OPEN" : lot.status === 1 ? "SOLD" : "PASSED";
+    \\  st.className = "status " + cls;
+    \\  if (lot.status === 1 && prevStatus === 0) {
+    \\    st.classList.add("stamp");
+    \\    setTimeout(() => st.classList.remove("stamp"), 700);
+    \\  }
+    \\
+    \\  let num = sec.querySelector(".lotnum");
+    \\  if (!num) {
+    \\    num = document.createElement("div"); num.className = "lotnum";
+    \\    num.innerHTML = '<div class="k">LOT</div><div class="n"></div>';
+    \\    sec.insertBefore(num, sec.firstChild);
+    \\  }
+    \\  num.querySelector(".n").textContent = roman(lot.no);
+    \\}
+    \\
+    \\function flipRows(sec, first) {
+    \\  sec.querySelectorAll(".row").forEach(r => {
+    \\    const f = first.get(r.dataset.serial);
+    \\    if (f === undefined) { r.classList.add("fresh"); return; }
+    \\    const d = f - r.getBoundingClientRect().top;
+    \\    if (Math.abs(d) < 1 || reduced) return;
+    \\    r.style.transition = "none";
+    \\    r.style.transform = "translateY(" + d + "px)";
+    \\    void r.offsetWidth;
+    \\    r.classList.add("moving");
+    \\    r.style.transition = "";
+    \\    r.style.transform = "";
+    \\    r.addEventListener("transitionend", () => r.classList.remove("moving"), { once: true });
+    \\  });
+    \\}
+    \\
+    \\let es = null, pollTimer = null;
+    \\function connect() {
+    \\  es = new EventSource("/api/stream");
+    \\  es.addEventListener("state", e => { live(true); render(JSON.parse(e.data)); });
+    \\  es.onopen = () => {
+    \\    live(true);
+    \\    if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
+    \\  };
+    \\  es.onerror = () => {
+    \\    live(false);
+    \\    if (!pollTimer) pollTimer = setInterval(reconcile, 2000);
+    \\  };
+    \\}
+    \\function reconcile() {
+    \\  fetch("/api/state").then(r => r.json())
+    \\    .then(st => { live(true); render(st); })
+    \\    .catch(() => live(false));
     \\}
     \\function live(ok) {
     \\  const el = document.getElementById("live");
@@ -427,8 +582,8 @@ const board_html =
     \\  const el = document.getElementById("live");
     \\  el.classList.remove("blip"); void el.offsetWidth; el.classList.add("blip");
     \\}
-    \\load();
-    \\setInterval(load, 2000);
+    \\reconcile();
+    \\connect();
     \\</script>
     \\</body>
     \\</html>
