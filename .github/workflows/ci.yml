@@ -1,0 +1,38 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+
+jobs:
+  test:
+    strategy:
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+        mode: [Debug, ReleaseSafe]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Zig 0.17.0
+        uses: mlugg/setup-zig@v1
+        with:
+          version: 0.17.0
+
+      - name: Unit and integration tests
+        run: zig build test -Doptimize=${{ matrix.mode }} --summary all
+
+  bench-smoke:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Zig 0.17.0
+        uses: mlugg/setup-zig@v1
+        with:
+          version: 0.17.0
+
+      - name: Bench smoke (all workloads must run to completion)
+        run: zig build bench -Doptimize=ReleaseSafe --summary all
