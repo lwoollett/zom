@@ -552,6 +552,117 @@ fn dispatch(state: *Server.ConnState, hdr: protocol.RequestHeader, dec: *protoco
                 sleepMs(5);
             }
         },
+        .freeze_object => {
+            const tx = try txnFor(state, try dec.u64v());
+            const serial = try dec.u64v();
+            const flags_before = (try tx.readRaw(serial)).edition;
+            try tx.freezeSerial(serial);
+            _ = flags_before;
+        },
+        .thaw_object => {
+            // Thaw is an authority-level explicit protocol: it runs in its
+            // own durable write transaction, not the caller's transaction.
+            const serial = try dec.u64v();
+            try state.server.db.thaw(serial);
+        },
+        .get_dynamic => {
+            const tx = try txnFor(state, try dec.u64v());
+            const serial = try dec.u64v();
+            const property_id = try dec.u32v();
+            const value = try tx.getDynamic(serial, property_id);
+            try enc.u8v(a, if (value != null) 1 else 0);
+            if (value) |v| {
+                switch (v) {
+                    .boolean => |b| {
+                        try enc.u8v(a, 1);
+                        try enc.u8v(a, @intFromBool(b));
+                    },
+                    .int => |i| {
+                        try enc.u8v(a, 2);
+                        var b8: [8]u8 = undefined;
+                        std.mem.writeInt(u64, &b8, @bitCast(i), .little);
+                        try enc.buf.appendSlice(a, &b8);
+                    },
+                    .uint => |u| {
+                        try enc.u8v(a, 3);
+                        var b8: [8]u8 = undefined;
+                        std.mem.writeInt(u64, &b8, u, .little);
+                        try enc.buf.appendSlice(a, &b8);
+                    },
+                    .text => |t| {
+                        try enc.u8v(a, 4);
+                        try enc.bytes(a, t);
+                    },
+                    .reference => |oid| {
+                        try enc.u8v(a, 5);
+                        try enc.id16(a, oid.database_id);
+                        var b8: [8]u8 = undefined;
+                        std.mem.writeInt(u64, &b8, oid.serial, .little);
+                        try enc.buf.appendSlice(a, &b8);
+                    },
+                }
+            }
+        },
+        .set_dynamic => {
+            const tx = try txnFor(state, try dec.u64v());
+            const serial = try dec.u64v();
+            const property_id = try dec.u32v();
+            const kind = try dec.u8v();
+            const value: transaction_mod.Transaction.DynamicValue = switch (kind) {
+                1 => .{ .boolean = (try dec.u8v()) != 0 },
+                2 => blk: {
+                    const b = try dec.bytes();
+                    if (b.len != 8) return error.ProtocolMismatch;
+                    break :blk .{ .int = @bitCast(std.mem.readInt(u64, b[0..8], .little)) };
+                },
+                3 => blk: {
+                    const b = try dec.bytes();
+                    if (b.len != 8) return error.ProtocolMismatch;
+                    break :blk .{ .uint = std.mem.readInt(u64, b[0..8], .little) };
+                },
+                4 => .{ .text = try dec.bytes() },
+                5 => blk: {
+                    const db_id = try dec.id16();
+                    const b = try dec.bytes();
+                    if (b.len != 8) return error.ProtocolMismatch;
+                    break :blk .{ .reference = .{ .database_id = db_id, .serial = std.mem.readInt(u64, b[0..8], .little) } };
+                },
+                else => return error.ProtocolMismatch,
+            };
+            try tx.setDynamic(serial, property_id, value);
+        },
+        .read_outbox => {
+            const consumer = try dec.bytes();
+            const since_raw = try dec.u64v();
+            const since: ?u64 = if (since_raw == 0) null else since_raw;
+            const limit = try dec.u32v();
+            const events = try state.server.db.readOutbox(a, consumer, since, limit);
+            defer state.server.db.freeOutboxEvents(a, events);
+            try enc.u32v(a, @intCast(events.len));
+            for (events) |e| {
+                try enc.u64v(a, e.position);
+                try enc.u64v(a, e.commit_sequence);
+                try enc.bytes(a, e.topic);
+                try enc.bytes(a, e.payload);
+            }
+        },
+        .ack_outbox => {
+            const consumer = try dec.bytes();
+            const position = try dec.u64v();
+            try state.server.db.ackOutbox(consumer, position);
+        },
+        .allocate_ids => {
+            // Reserve a range of persistent serials for the client
+            // (spec "Initial operations": AllocateObjectIds).
+            const count = try dec.u32v();
+            if (count == 0 or count > 4096) return error.ProtocolMismatch;
+            const base = state.server.db.allocateSerialRange(count) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return error.StorageError,
+            };
+            try enc.u64v(a, base);
+            try enc.u32v(a, count);
+        },
         .execute_method => {
             // Registered server execution: a pre-registered operation with
             // an id and input payload — no arbitrary code from clients.

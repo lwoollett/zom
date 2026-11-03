@@ -384,7 +384,7 @@ pub const Transaction = struct {
 
         const conn = self.read_conn.?;
         var stmt = try conn.prepare(
-            "SELECT class_id, layout_version, edition, payload FROM objects WHERE serial = ?;",
+            "SELECT class_id, layout_version, edition, flags, payload FROM objects WHERE serial = ?;",
         );
         defer stmt.finalize();
         try stmt.bindInt(1, @intCast(serial));
@@ -402,8 +402,8 @@ pub const Transaction = struct {
             .class_id = @intCast(@max(stmt.columnInt(0), 0)),
             .layout_version = @intCast(std.math.clamp(stmt.columnInt(1), 0, std.math.maxInt(i32))),
             .edition = edition,
-            .flags = @intCast(std.math.clamp(stmt.columnInt(4), 0, std.math.maxInt(u32))),
-            .payload = try self.arena().dupe(u8, stmt.columnBlob(3)),
+            .flags = @intCast(std.math.clamp(stmt.columnInt(3), 0, std.math.maxInt(u32))),
+            .payload = try self.arena().dupe(u8, stmt.columnBlob(4)),
         };
     }
 
@@ -533,6 +533,11 @@ pub const Transaction = struct {
         }
         try self.updated.put(a, serial, staged);
         self.db.event_log.log("object_freeze", "serial={d}", .{serial});
+    }
+
+    /// Serial-based freeze (remote authority use).
+    pub fn freezeSerial(self: *Transaction, serial: u64) Error!void {
+        return self.freeze(.{ .oid = .{ .database_id = self.db.db_id, .serial = serial } });
     }
 
     fn requireMutable(flags: u32) Error!void {

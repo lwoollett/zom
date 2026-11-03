@@ -593,6 +593,19 @@ pub const Database = struct {
         return serial;
     }
 
+    /// Reserve `count` consecutive serials and return the base (spec
+    /// "AllocateObjectIds": clients pre-allocate for offline staging).
+    pub fn allocateSerialRange(self: *Database, count: u32) Error!u64 {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        const base = try self.allocateSerialLocked();
+        var i: u32 = 1;
+        while (i < count) : (i += 1) {
+            _ = try self.allocateSerialLocked();
+        }
+        return base;
+    }
+
     /// Test/inspection hook: the serial the next successful allocation gets.
     pub fn peekNextSerial(self: *Database) u64 {
         self.mutex.lock();

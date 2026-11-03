@@ -39,6 +39,7 @@ pub const ConflictKind = transaction_mod.ConflictKind;
 pub const RequestKey = transaction_mod.RequestKey;
 pub const SetIterator = transaction_mod.SetIterator;
 pub const DynamicValue = transaction_mod.Transaction.DynamicValue;
+pub const RemoteDynamicValue = @import("transport/client.zig").Client.RemoteTxn.DynamicValue;
 pub const flag_immutable = transaction_mod.flag_immutable;
 pub const DictIterator = transaction_mod.DictIterator;
 pub const DictEntry = transaction_mod.DictEntry;
@@ -105,4 +106,5 @@ test {
     _ = @import("remote_collections_test.zig");
     _ = @import("p3_test.zig");
     _ = @import("sequence_test.zig");
+    _ = @import("remote_parity_test.zig");
 }

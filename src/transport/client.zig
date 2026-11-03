@@ -455,6 +455,80 @@ pub const Client = struct {
             return out;
         }
 
+        /// Freeze an object (durable immutability until authority thaw).
+        pub fn freeze(self: RemoteTxn, serial: u64) !void {
+            const a = self.client.arena_state.allocator();
+            var enc = protocol.Encoder.init();
+            try enc.u64v(a, self.txn_id);
+            try enc.u64v(a, serial);
+            _ = try self.client.request(.freeze_object, enc.buf.items);
+        }
+
+        /// Read one dynamic property; null when absent.
+        pub fn getDynamic(self: RemoteTxn, serial: u64, property_id: u32) !?DynamicValue {
+            const a = self.client.arena_state.allocator();
+            var enc = protocol.Encoder.init();
+            try enc.u64v(a, self.txn_id);
+            try enc.u64v(a, serial);
+            try enc.u32v(a, property_id);
+            const body = try self.client.request(.get_dynamic, enc.buf.items);
+            var dec = protocol.Decoder.init(body);
+            if ((try dec.u8v()) == 0) return null;
+            const kind = try dec.u8v();
+            return switch (kind) {
+                1 => .{ .boolean = (try dec.u8v()) != 0 },
+                2 => .{ .int = @bitCast(try dec.u64v()) },
+                3 => .{ .uint = try dec.u64v() },
+                4 => .{ .text = try a.dupe(u8, try dec.bytes()) },
+                5 => .{ .reference = .{ .database_id = try dec.id16(), .serial = try dec.u64v() } },
+                else => error.ProtocolMismatch,
+            };
+        }
+
+        pub const DynamicValue = union(enum) {
+            boolean: bool,
+            int: i64,
+            uint: u64,
+            text: []const u8,
+            reference: struct { database_id: [16]u8, serial: u64 },
+        };
+
+        pub fn setDynamic(self: RemoteTxn, serial: u64, property_id: u32, value: DynamicValue) !void {
+            const a = self.client.arena_state.allocator();
+            var enc = protocol.Encoder.init();
+            try enc.u64v(a, self.txn_id);
+            try enc.u64v(a, serial);
+            try enc.u32v(a, property_id);
+            var b8: [8]u8 = undefined;
+            switch (value) {
+                .boolean => |b| {
+                    try enc.u8v(a, 1);
+                    try enc.u8v(a, @intFromBool(b));
+                },
+                .int => |i| {
+                    try enc.u8v(a, 2);
+                    std.mem.writeInt(u64, &b8, @bitCast(i), .little);
+                    try enc.bytes(a, &b8);
+                },
+                .uint => |u| {
+                    try enc.u8v(a, 3);
+                    std.mem.writeInt(u64, &b8, u, .little);
+                    try enc.bytes(a, &b8);
+                },
+                .text => |t| {
+                    try enc.u8v(a, 4);
+                    try enc.bytes(a, t);
+                },
+                .reference => |r| {
+                    try enc.u8v(a, 5);
+                    try enc.id16(a, r.database_id);
+                    std.mem.writeInt(u64, &b8, r.serial, .little);
+                    try enc.bytes(a, &b8);
+                },
+            }
+            _ = try self.client.request(.set_dynamic, enc.buf.items);
+        }
+
         pub const RootRecord = struct { serial: u64, class_id: u64 };
 
         pub fn getRoot(self: RemoteTxn, name: []const u8) !?RootRecord {
@@ -538,6 +612,63 @@ pub const Client = struct {
         self.pruneTxn(txn_id);
         if (seq > self.last_change_seq) self.last_change_seq = seq;
     }
+
+    /// Authority-level thaw (explicit protocol; own durable transaction).
+    pub fn thaw(self: *Client, serial: u64) !void {
+        const a = self.arena_state.allocator();
+        var enc = protocol.Encoder.init();
+        try enc.u64v(a, serial);
+        _ = try self.request(.thaw_object, enc.buf.items);
+    }
+
+        /// Reserve `count` consecutive serials; returns the base.
+        pub fn allocateIds(self: *Client, count: u32) !u64 {
+            const a = self.arena_state.allocator();
+            var enc = protocol.Encoder.init();
+            try enc.u32v(a, count);
+            const body = try self.request(.allocate_ids, enc.buf.items);
+            var dec = protocol.Decoder.init(body);
+            const base = try dec.u64v();
+            const got = try dec.u32v();
+            if (got != count) return error.ProtocolMismatch;
+            return base;
+        }
+
+        pub const OutboxEvent = struct {
+            position: u64,
+            commit_sequence: u64,
+            topic: []const u8,
+            payload: []const u8,
+        };
+
+        /// Read durable outbox events (replay is idempotent).
+        pub fn readOutbox(self: *Client, consumer: []const u8, since: ?u64, limit: u32) ![]OutboxEvent {
+            const a = self.arena_state.allocator();
+            var enc = protocol.Encoder.init();
+            try enc.bytes(a, consumer);
+            try enc.u64v(a, since orelse 0);
+            try enc.u32v(a, limit);
+            const body = try self.request(.read_outbox, enc.buf.items);
+            var dec = protocol.Decoder.init(body);
+            const count = try dec.u32v();
+            const out = try a.alloc(OutboxEvent, count);
+            for (out) |*e| {
+                e.position = try dec.u64v();
+                e.commit_sequence = try dec.u64v();
+                e.topic = try a.dupe(u8, try dec.bytes());
+                e.payload = try a.dupe(u8, try dec.bytes());
+            }
+            return out;
+        }
+
+        pub fn ackOutbox(self: *Client, consumer: []const u8, position: u64) !void {
+            const a = self.arena_state.allocator();
+            var enc = protocol.Encoder.init();
+            try enc.bytes(a, consumer);
+            try enc.u64v(a, position);
+            _ = try self.request(.ack_outbox, enc.buf.items);
+        }
+
 
     pub fn begin(self: *Client, mode: transaction_mod.Mode) !RemoteTxn {
         const a = self.arena_state.allocator();

@@ -41,6 +41,13 @@ pub const Op = enum(u16) {
     mk_entries = 27,
     subscribe_changes = 28,
     poll_changes = 29,
+    freeze_object = 30,
+    thaw_object = 31,
+    get_dynamic = 32,
+    set_dynamic = 33,
+    read_outbox = 34,
+    ack_outbox = 35,
+    allocate_ids = 36,
 };
 
 /// Stable error categories (spec.md "Error model"). Values never change.
@@ -70,6 +77,7 @@ pub const ErrorCode = enum(u16) {
     storage_error = 22,
     out_of_memory = 23,
     not_connected = 24,
+    immutable_violation = 25,
 };
 
 /// Map an embedded-runtime error to its wire category.
@@ -92,6 +100,7 @@ pub fn codeFor(err: anyerror) ErrorCode {
         error.CascadeLimitExceeded => .cascade_limit_exceeded,
         error.OwnershipCycle => .ownership_cycle,
         error.LifetimeViolation => .lifetime_violation,
+        error.ImmutableViolation => .immutable_violation,
         error.DuplicateKey => .duplicate_key,
         error.CorruptionDetected => .corruption_detected,
         error.StorageError => .storage_error,
@@ -124,6 +133,7 @@ pub fn errorFor(code: ErrorCode) anyerror {
         .cascade_limit_exceeded => error.CascadeLimitExceeded,
         .ownership_cycle => error.OwnershipCycle,
         .lifetime_violation => error.LifetimeViolation,
+        .immutable_violation => error.ImmutableViolation,
         .duplicate_key => error.DuplicateKey,
         .permission_denied => error.PermissionDenied,
         .protocol_mismatch => error.ProtocolMismatch,
