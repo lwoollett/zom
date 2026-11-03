@@ -49,6 +49,8 @@ pub const decodeKey = coll_mod.decodeKey;
 pub const KeyKind = coll_mod.KeyKind;
 pub const SetRef = coll_mod.SetRef;
 pub const DictRef = coll_mod.DictRef;
+pub const SeqRef = coll_mod.SeqRef;
+pub const SeqIterator = transaction_mod.SeqIterator;
 pub const TransientRef = ids.TransientRef;
 pub const transient_serial_base = ids.transient_serial_base;
 
@@ -102,4 +104,5 @@ test {
     _ = @import("p2_notifications_test.zig");
     _ = @import("remote_collections_test.zig");
     _ = @import("p3_test.zig");
+    _ = @import("sequence_test.zig");
 }

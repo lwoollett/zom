@@ -214,7 +214,7 @@ pub const Transaction = struct {
         if (try stmt.step() != .row) return null;
         return .{
             .element_class_id = @intCast(@max(stmt.columnInt(0), 0)),
-            .key_kind = @enumFromInt(std.math.clamp(stmt.columnInt(1), 0, 3)),
+            .key_kind = @enumFromInt(std.math.clamp(stmt.columnInt(1), 0, 4)),
             .unique_keys = stmt.columnInt(2) != 0,
             .revision = @intCast(@max(stmt.columnInt(3), 0)),
         };
@@ -647,7 +647,7 @@ pub const Transaction = struct {
         try self.collection_read_set.put(self.arena(), serial, revision);
         return .{
             .element_class_id = @intCast(@max(stmt.columnInt(0), 0)),
-            .key_kind = @enumFromInt(std.math.clamp(stmt.columnInt(1), 0, 3)),
+            .key_kind = @enumFromInt(std.math.clamp(stmt.columnInt(1), 0, 4)),
             .unique_keys = stmt.columnInt(2) != 0,
             .revision = revision,
         };
@@ -1479,6 +1479,221 @@ pub const Transaction = struct {
             .topic = try a.dupe(u8, topic),
             .payload = try a.dupe(u8, payload),
         });
+    }
+
+    // ---- persistent sequences ------------------------------------------------
+    // Ordered, position-based collections (spec "Required types" P1):
+    // append assigns dense positions; insert/remove shift the tail. The
+    // shifts are staged as ordered log ops over the canonical entry rows,
+    // so the same sequential semantics, repair invariant, and revision
+    // dependency model apply.
+
+    pub fn createSeq(self: *Transaction, comptime T: type) Error!coll.SeqRef(T) {
+        try self.requireActive();
+        try self.requireWrite();
+        const def = comptime schema.classDefOf(T);
+        const serial = self.db.allocateSerial() catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return error.StorageError,
+        };
+        const meta: coll.CollectionMeta = .{
+            .element_class_id = def.class_id,
+            .key_kind = .sequence,
+            .unique_keys = true,
+            .revision = 0,
+        };
+        try self.created_collections.put(self.arena(), serial, meta);
+        _ = try self.collectionDelta(serial, meta);
+        return coll.SeqRef(T).fromOid(.{ .database_id = self.db.db_id, .serial = serial });
+    }
+
+    /// Final merged entries of one collection (snapshot + sequential log
+    /// walk), ordered by canonical key. Sequence internals.
+    fn finalEntries(self: *Transaction, serial: u64, a: std.mem.Allocator) Error!std.ArrayList(coll.Entry) {
+        var raw: std.ArrayList(coll.Entry) = .empty;
+        {
+            const conn = self.read_conn.?;
+            var stmt = try conn.prepare(
+                "SELECT key, member_serial FROM collection_entries WHERE collection_serial = ?;",
+            );
+            defer stmt.finalize();
+            try stmt.bindInt(1, @intCast(serial));
+            while (try stmt.step() == .row) {
+                const key_bytes = stmt.columnBlob(0);
+                if (key_bytes.len != 8) return error.CorruptionDetected;
+                try raw.append(a, .{
+                    .key = try a.dupe(u8, key_bytes),
+                    .member = @intCast(@max(stmt.columnInt(1), 0)),
+                });
+            }
+        }
+        if (self.collection_deltas.get(serial)) |d| {
+            for (d.ops.items) |op| {
+                switch (op) {
+                    .add => |ad| {
+                        var present = false;
+                        for (raw.items) |e| {
+                            if (std.mem.eql(u8, e.key, ad.key) and e.member == ad.member) {
+                                present = true;
+                                break;
+                            }
+                        }
+                        if (!present) try raw.append(a, ad);
+                    },
+                    .remove => |r| {
+                        var i: usize = 0;
+                        while (i < raw.items.len) {
+                            const e = raw.items[i];
+                            const key_match = std.mem.eql(u8, e.key, r.key);
+                            const member_match = r.member == null or r.member.? == e.member;
+                            if (key_match and member_match) {
+                                _ = raw.orderedRemove(i);
+                            } else {
+                                i += 1;
+                            }
+                        }
+                    },
+                }
+            }
+        }
+        std.mem.sort(coll.Entry, raw.items, {}, coll.entryLess);
+        return raw;
+    }
+
+    fn posToKey(pos: u64, buf: *[8]u8) []const u8 {
+        std.mem.writeInt(u64, buf, pos, .big);
+        return buf[0..8];
+    }
+
+    /// Append at the next dense position; returns the position.
+    pub fn seqAppend(self: *Transaction, seq: anytype, member: anytype) Error!u64 {
+        try self.requireActive();
+        try self.requireWrite();
+        const T = @TypeOf(seq).jom_element;
+        _ = try self.resolve(T, member);
+        const serial = seq.oid.serial;
+        const meta = try self.checkCollection(.sequence, serial);
+        const d = try self.collectionDelta(serial, meta);
+        const a = self.arena();
+
+        const entries = try self.finalEntries(serial, a);
+        const next: u64 = if (entries.items.len == 0)
+            0
+        else
+            std.mem.readInt(u64, entries.items[entries.items.len - 1].key[0..8], .big) + 1;
+
+        var kb: [8]u8 = undefined;
+        const key = posToKey(next, &kb);
+        try d.ops.append(a, .{ .add = .{ .key = try a.dupe(u8, key), .member = member.oid.serial } });
+        return next;
+    }
+
+    /// Insert at `position`, shifting the tail right. `position` may equal
+    /// the length (append).
+    pub fn seqInsertAt(self: *Transaction, seq: anytype, position: u64, member: anytype) Error!void {
+        try self.requireActive();
+        try self.requireWrite();
+        const T = @TypeOf(seq).jom_element;
+        _ = try self.resolve(T, member);
+        const serial = seq.oid.serial;
+        const meta = try self.checkCollection(.sequence, serial);
+        const d = try self.collectionDelta(serial, meta);
+        const a = self.arena();
+
+        const entries = try self.finalEntries(serial, a);
+        if (position > entries.items.len) return error.NotFound;
+
+        // Shift the tail right: remove each entry at pos >= `position`,
+        // re-add at +1 (descending order so removals see original keys).
+        var i: usize = entries.items.len;
+        while (i > 0) {
+            i -= 1;
+            const pos = std.mem.readInt(u64, entries.items[i].key[0..8], .big);
+            if (pos < position) break;
+            try d.ops.append(a, .{ .remove = .{ .key = entries.items[i].key, .member = entries.items[i].member } });
+            var kb: [8]u8 = undefined;
+            const nk = posToKey(pos + 1, &kb);
+            try d.ops.append(a, .{ .add = .{ .key = try a.dupe(u8, nk), .member = entries.items[i].member } });
+        }
+        var kb: [8]u8 = undefined;
+        const key = posToKey(position, &kb);
+        try d.ops.append(a, .{ .add = .{ .key = try a.dupe(u8, key), .member = member.oid.serial } });
+    }
+
+    /// Remove at `position`, shifting the tail left.
+    pub fn seqRemoveAt(self: *Transaction, seq: anytype, position: u64) Error!void {
+        try self.requireActive();
+        try self.requireWrite();
+        const serial = seq.oid.serial;
+        const meta = try self.checkCollection(.sequence, serial);
+        const d = try self.collectionDelta(serial, meta);
+        const a = self.arena();
+
+        const entries = try self.finalEntries(serial, a);
+        if (position >= entries.items.len) return error.NotFound;
+
+        try d.ops.append(a, .{ .remove = .{ .key = entries.items[position].key, .member = entries.items[position].member } });
+        var i: usize = position + 1;
+        while (i < entries.items.len) : (i += 1) {
+            const pos = std.mem.readInt(u64, entries.items[i].key[0..8], .big);
+            try d.ops.append(a, .{ .remove = .{ .key = entries.items[i].key, .member = entries.items[i].member } });
+            var kb: [8]u8 = undefined;
+            const nk = posToKey(pos - 1, &kb);
+            try d.ops.append(a, .{ .add = .{ .key = try a.dupe(u8, nk), .member = entries.items[i].member } });
+        }
+    }
+
+    pub fn seqGet(self: *Transaction, seq: anytype, position: u64) Error!?ids.Ref(@TypeOf(seq).jom_element) {
+        const result = try self.seqGetRaw(seq.oid.serial, position);
+        switch (result) {
+            .found => |member| {
+                const oid = ids.Oid{ .database_id = self.db.db_id, .serial = member };
+                return ids.Ref(@TypeOf(seq).jom_element).fromOid(oid);
+            },
+            .absent => return null,
+        }
+    }
+
+    const SeqLookup = union(enum) { found: u64, absent };
+
+    fn seqGetRaw(self: *Transaction, serial: u64, position: u64) Error!SeqLookup {
+        try self.requireActive();
+        // Coarse revision dependency (positions shift on any mutation).
+        _ = try self.checkCollection(.sequence, serial);
+        const a = self.arena();
+
+        // Lookup BY POSITION KEY, not by list index: member-deletion
+        // propagation leaves gaps (stable positions).
+        const entries = try self.finalEntries(serial, a);
+        for (entries.items) |e| {
+            const pos = std.mem.readInt(u64, e.key[0..8], .big);
+            if (pos == position) return .{ .found = e.member };
+        }
+        return .absent;
+    }
+
+    pub fn seqIter(self: *Transaction, seq: anytype) Error!SeqIterator(@TypeOf(seq).jom_element) {
+        try self.requireActive();
+        const T = @TypeOf(seq).jom_element;
+        const serial = seq.oid.serial;
+        _ = try self.checkCollection(.sequence, serial);
+        const a = self.arena();
+        const entries = try self.finalEntries(serial, a);
+        const out = try a.alloc(SeqIterator(T).SeqPos, entries.items.len);
+        for (entries.items, 0..) |e, i| {
+            out[i] = .{
+                .position = std.mem.readInt(u64, e.key[0..8], .big),
+                .member = e.member,
+            };
+        }
+        return .{ .db_id = self.db.db_id, .entries = out, .i = 0 };
+    }
+
+    pub fn seqCount(self: *Transaction, seq: anytype) Error!u64 {
+        try self.requireActive();
+        _ = try self.checkCollection(.sequence, seq.oid.serial);
+        const entries = try self.finalEntries(seq.oid.serial, self.arena());
+        return entries.items.len;
     }
 
     // ---- raw (dynamic) object operations -----------------------------------
@@ -3435,6 +3650,26 @@ pub fn DictIterator(comptime T: type, comptime K: type) type {
             const e = self.entries[self.i];
             self.i += 1;
             return e;
+        }
+    };
+}
+
+/// Deterministic sequence iteration over a materialized snapshot+overlay
+/// merge; entries ordered by position.
+pub fn SeqIterator(comptime T: type) type {
+    return struct {
+        db_id: ids.DatabaseId,
+        entries: []const SeqPos,
+        i: usize = 0,
+
+        const Self = @This();
+        pub const SeqPos = struct { position: u64, member: u64 };
+
+        pub fn next(self: *Self) ?struct { position: u64, member: ids.Ref(T) } {
+            if (self.i >= self.entries.len) return null;
+            const e = self.entries[self.i];
+            self.i += 1;
+            return .{ .position = e.position, .member = ids.Ref(T).fromOid(.{ .database_id = self.db_id, .serial = e.member }) };
         }
     };
 }

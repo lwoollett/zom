@@ -22,6 +22,8 @@ pub const KeyKind = enum(u8) {
     int_signed = 1,
     int_unsigned = 2,
     text = 3,
+    /// Ordered persistent sequences: key = 8-byte big-endian position.
+    sequence = 4,
 };
 
 pub const max_key_len: usize = 256;
@@ -42,7 +44,7 @@ pub fn KeyTypeFor(comptime K: type) KeyKind {
 ///   str: raw bytes (shorter prefix sorts first)
 pub fn encodeKey(comptime K: type, key: K, out: *[8]u8) []const u8 {
     return switch (comptime KeyTypeFor(K)) {
-        .set => @compileError("sets are unkeyed; encodeKey is for dictionary keys"),
+        .set, .sequence => @compileError("sets and sequences are position/internal keyed; encodeKey is for dictionary keys"),
         .int_signed => blk: {
             const v: i64 = key;
             const bits = @as(u64, @bitCast(v)) ^ (@as(u64, 1) << 63);
@@ -67,7 +69,7 @@ pub fn keyKindSize(kind: KeyKind) ?usize {
 /// Decode a canonical fixed-width key back into K (for dictionary iterators).
 pub fn decodeKey(comptime K: type, bytes: []const u8) !K {
     return switch (comptime KeyTypeFor(K)) {
-        .set => @compileError("sets are unkeyed; decodeKey is for dictionary keys"),
+        .set, .sequence => @compileError("sets and sequences are position/internal keyed; decodeKey is for dictionary keys"),
         .int_signed => blk: {
             if (bytes.len != 8) return error.CorruptionDetected;
             const bits = std.mem.readInt(u64, bytes[0..8], .big) ^ (@as(u64, 1) << 63);
@@ -88,6 +90,20 @@ pub fn SetRef(comptime T: type) type {
 
         pub const jom_element = T;
         pub const jom_collection = .set;
+        const Self = @This();
+        pub fn fromOid(oid: ids.Oid) Self {
+            return .{ .oid = oid };
+        }
+    };
+}
+
+/// Typed handle to an ordered persistent sequence of `T`.
+pub fn SeqRef(comptime T: type) type {
+    return struct {
+        oid: ids.Oid,
+
+        pub const jom_element = T;
+        pub const jom_collection = .sequence;
         const Self = @This();
         pub fn fromOid(oid: ids.Oid) Self {
             return .{ .oid = oid };
