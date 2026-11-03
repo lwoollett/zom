@@ -52,6 +52,26 @@ pub fn build(b: *std.Build) void {
     const bench_run = b.addRunArtifact(bench_exe);
     bench_step.dependOn(&bench_run.step);
 
+    // Examples (zig build examples / zig build run-todo / run-kanban / run-monitor)
+    const examples_step = b.step("examples", "Build all example applications");
+    inline for (.{ "todo-tui", "kanban-web", "remote-monitor" }) |name| {
+        const ex_mod = b.createModule(.{
+            .root_source_file = b.path("examples/" ++ name ++ "/main.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{.{ .name = "jom", .module = mod }},
+        });
+        const ex_exe = b.addExecutable(.{ .name = "jom-" ++ name, .root_module = ex_mod });
+        const ex_install = b.addInstallArtifact(ex_exe, .{});
+        examples_step.dependOn(&ex_install.step);
+
+        const ex_run_step = b.step("run-" ++ name, "Run the " ++ name ++ " example");
+        const ex_run_cmd = b.addRunArtifact(ex_exe);
+        ex_run_cmd.step.dependOn(b.getInstallStep());
+        ex_run_cmd.addPassthruArgs();
+        ex_run_step.dependOn(&ex_run_cmd.step);
+    }
+
     const mod_tests = b.addTest(.{ .root_module = mod });
     const run_mod_tests = b.addRunArtifact(mod_tests);
     const exe_tests = b.addTest(.{ .root_module = exe.root_module });

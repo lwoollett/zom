@@ -33,7 +33,7 @@ test "protocol: decoder rejects truncation at every boundary" {
     var buf: [64]u8 = @splat(0);
     std.mem.writeInt(u32, buf[0..4], protocol.protocol_version, .little);
     const op = protocol.Op.begin_transaction;
-    std.mem.writeInt(u16, buf[44..46], @intFromEnum(op), .little);
+    std.mem.writeInt(u16, buf[44..46], @backingInt(op), .little);
 
     // Truncate at EVERY length: no prefix may crash any read sequence.
     var len: usize = 0;
