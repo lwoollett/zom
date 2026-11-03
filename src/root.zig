@@ -80,6 +80,7 @@ pub const notification_capacity = notifications_mod.default_capacity;
 pub const monotonicNanos = events_mod.monotonicNanos;
 
 pub const net = @import("transport/net.zig");
+pub const Mutex = @import("runtime/mutex.zig").Mutex;
 pub const Method = @import("transport/server.zig").Method;
 pub const protocol = @import("transport/protocol.zig");
 pub const Server = @import("transport/server.zig").Server;

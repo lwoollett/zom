@@ -30,7 +30,20 @@ PASSED = italic secondary. No pills, no capsules, no card borders.
 - Entries, not cards: single column ≤920px; each lot is `LOT numeral | title + italic description + bid ledger | right-aligned price block`; hairline separators. Numerals hang right-aligned into the gutter, hugging the entry like a set catalog; the money amount (28px tabular lining) is the biggest number on the page.
 - Ledger rows: rank, ● (oxblood, current leader only), bidder, dotted leader, tabular amount. Winner keeps ● on SOLD.
 - Empty state names the cause and the exact console command.
-- Colophon: two small-caps truths (`hammer · a live zom auction house` / `board refreshes every 2 seconds`).
+- Colophon: two small-caps truths (`hammer · a live zom auction house` / `board streams live from the authority`).
+- Paddles: the masthead's right column stacks the live line over the
+  user line (quiet text links `collect a paddle · sign in`; when signed
+  in, `№ XVII · name` with the numeral in oxblood + `sign out`). The
+  registrar is an inline desk under the double rule — ledger-line
+  fields (small-caps label, hairline underline, oxblood focus), italic
+  serif title, no card box. Signed-in open lots grow a bid row on the
+  ledger line: `your paddle $[input on the dotted leader] raise ·
+  next $X` — the bid is literally written on the ledger. `raise` is an
+  oxblood-outlined small-caps rectangle (a control, never a pill);
+  hover fills it like a stamp. Messages speak the room: `bid accepted
+  — paddle № II`, `bid must be at least…`, `the room is too fast —
+  try again`. Input fields take plain typeable numbers (no separators);
+  displays always use grouped money.
 
 ## Motion (each explains, none loops)
 
@@ -57,5 +70,9 @@ Connection loss: hollow dot + honest `connection lost — retrying`.
 
 - `::selection` tinted oxblood; scrollbar colored from the palette.
 - `Cache-Control: no-store` — a live board is never heuristically cached; the stream endpoint speaks SSE with a 15s keepalive comment.
-- Responsive ≤700px: entries stack (numeral inline, price row left-aligned with status pushed right).
+- Responsive ≤700px: entries stack (numeral inline, price row left-aligned with status pushed right); the desk goes full width, the bid row drops its label and wraps the hint cleanly, nothing clips.
+- Accounts: bcrypt (crypt-format) passphrases, random 32-byte cookie
+  session tokens (HttpOnly, SameSite=Strict, 12h), registrations and
+  bids serialized behind one mutex; HTTP bids reuse the terminal wire
+  path via a loopback client. Clear-text only by design: localhost.
 - Terminals mirror the world: double-rule masthead (`ui.printMasthead`), Roman numerals, dotted leaders, ● leader marker.

@@ -22,6 +22,17 @@ accent, Roman lot numerals, dotted-ledger bid lists — a printed catalog that
 happens to be live. The terminal consoles mirror it (double-rule masthead,
 Roman numerals, dotted leaders). Design notes: `../../.impeccable/DESIGN.md`.
 
+## Bidding from the browser — paddles
+
+The board is not just a monitor: click **collect a paddle** (top right),
+claim a name and passphrase, and every open lot grows a bid row on its
+ledger line — pre-filled at the floor (`next $X`), written on the dotted
+leader, sent as `raise`. Bids travel the same wire path as the terminals
+(the authority loops back to itself over TCP), so races, floors and
+freezes behave identically. `paddles` in the auctioneer console lists
+who holds which number (№ I, № II …). Passphrases are bcrypt-hashed;
+sessions are cookie-backed (`HttpOnly`, `SameSite=Strict`), 12h.
+
 ## Architecture
 
 ```text

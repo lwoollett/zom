@@ -23,6 +23,23 @@ const http = zom.net;
 var db: *zom.Database = undefined;
 var session: zom.Session = undefined;
 
+// Web paddles: cookie sessions + a loopback wire client so HTTP bids
+// travel exactly the same path as terminal bids.
+const bcrypt = std.crypto.pwhash.bcrypt;
+const web = struct {
+    var mutex: zom.Mutex = .{};
+    var client: *zom.Client = undefined;
+    var sessions: std.StringHashMap(WebSession) = undefined;
+};
+const WebSession = struct {
+    serial: u64,
+    name: []const u8,
+    paddle_no: i64,
+    expires_ms: i64,
+};
+const session_ttl_ms: i64 = 12 * 60 * 60 * 1000;
+const cookie_name = "hammer";
+
 // ---------------------------------------------------------------------------
 // The settle method (authority-registered, executed inside the caller's
 // transaction): pick the winner from member-key order, mark the lot, and
@@ -125,6 +142,136 @@ fn seedDemoLots() !void {
 // HTTP live board (embedded reads, the kanban-web pattern)
 // ---------------------------------------------------------------------------
 
+fn nowMs() i64 {
+    return @intCast(@divTrunc(zom.monotonicNanos(), std.time.ns_per_ms));
+}
+
+fn randomBytes(buf: []u8) void {
+    const arc4random_buf = @extern(*const fn (?*anyopaque, usize) callconv(.c) void, .{ .name = "arc4random_buf" });
+    arc4random_buf(buf.ptr, buf.len);
+}
+
+/// Mint a session; returns the cookie token. Names are intentionally
+/// never freed on logout (bounded demo usage, avoids a read-after-free
+/// race with in-flight handlers holding a session copy).
+fn setSession(serial: u64, name: []const u8, paddle_no: i64) ![64]u8 {
+    var raw: [32]u8 = undefined;
+    randomBytes(&raw);
+    var hex: [64]u8 = undefined;
+    const hc = "0123456789abcdef";
+    for (raw, 0..) |b, i| {
+        hex[i * 2] = hc[b >> 4];
+        hex[i * 2 + 1] = hc[b & 15];
+    }
+    web.mutex.lock();
+    defer web.mutex.unlock();
+    const key = try web.sessions.allocator.dupe(u8, &hex);
+    try web.sessions.put(key, .{
+        .serial = serial,
+        .name = try web.sessions.allocator.dupe(u8, name),
+        .paddle_no = paddle_no,
+        .expires_ms = nowMs() + session_ttl_ms,
+    });
+    return hex;
+}
+
+/// Resolve the session cookie (if any, if fresh) to a session copy.
+fn sessionFromReq(req: []const u8) ?WebSession {
+    const prefix = "Cookie: " ++ cookie_name ++ "=";
+    const i = std.mem.indexOf(u8, req, prefix) orelse return null;
+    const rest = req[i + prefix.len ..];
+    const end = std.mem.indexOfAny(u8, rest, ";\r\n") orelse rest.len;
+    if (end != 64) return null;
+    web.mutex.lock();
+    defer web.mutex.unlock();
+    if (web.sessions.get(rest[0..end])) |sess| {
+        if (sess.expires_ms > nowMs()) return sess;
+    }
+    return null;
+}
+
+fn removeSession(req: []const u8) void {
+    const prefix = "Cookie: " ++ cookie_name ++ "=";
+    const i = std.mem.indexOf(u8, req, prefix) orelse return;
+    const rest = req[i + prefix.len ..];
+    const end = std.mem.indexOfAny(u8, rest, ";\r\n") orelse rest.len;
+    if (end != 64) return;
+    web.mutex.lock();
+    defer web.mutex.unlock();
+    if (web.sessions.fetchRemove(rest[0..end])) |kv| {
+        web.sessions.allocator.free(kv.key);
+    }
+}
+
+fn cookieHeader(buf: []u8, token: []const u8, clear: bool) []const u8 {
+    if (clear) {
+        return std.fmt.bufPrint(buf, "{s}=; Max-Age=0; Path=/; HttpOnly; SameSite=Strict", .{cookie_name}) catch "";
+    }
+    return std.fmt.bufPrint(buf, "{s}={s}; Max-Age={d}; Path=/; HttpOnly; SameSite=Strict", .{ cookie_name, token, @divTrunc(session_ttl_ms, 1000) }) catch "";
+}
+
+/// Minimal JSON string-field reader: finds "key":"value" and unescapes
+/// \", \\ and \n. Returns null when absent.
+fn jsonStr(alloc: std.mem.Allocator, body: []const u8, key: []const u8) !?[]const u8 {
+    var pat: [64]u8 = undefined;
+    const needle = std.fmt.bufPrint(&pat, "\"{s}\":", .{key}) catch return null;
+    const i = std.mem.indexOf(u8, body, needle) orelse return null;
+    var j = i + needle.len;
+    while (j < body.len and (body[j] == ' ' or body[j] == '\t')) j += 1;
+    if (j >= body.len or body[j] != '"') return null;
+    j += 1;
+    var out: std.ArrayList(u8) = .empty;
+    while (j < body.len) : (j += 1) {
+        const ch = body[j];
+        if (ch == '"') return try out.toOwnedSlice(alloc);
+        if (ch == '\\' and j + 1 < body.len) {
+            j += 1;
+            const esc = body[j];
+            try out.append(alloc, switch (esc) {
+                'n' => '\n',
+                't' => '\t',
+                else => esc, // covers \" and \\
+            });
+        } else try out.append(alloc, ch);
+    }
+    return null;
+}
+
+/// Minimal JSON integer-field reader: finds "key":<number>.
+fn jsonInt(body: []const u8, key: []const u8) ?i64 {
+    var pat: [64]u8 = undefined;
+    const needle = std.fmt.bufPrint(&pat, "\"{s}\":", .{key}) catch return null;
+    const i = std.mem.indexOf(u8, body, needle) orelse return null;
+    var j = i + needle.len;
+    while (j < body.len and (body[j] == ' ' or body[j] == '\t')) j += 1;
+    const start = j;
+    if (j < body.len and (body[j] == '-' or body[j] == '+')) j += 1;
+    while (j < body.len and body[j] >= '0' and body[j] <= '9') j += 1;
+    if (j == start) return null;
+    return std.fmt.parseInt(i64, body[start..j], 10) catch null;
+}
+
+fn validPaddleName(name: []const u8) bool {
+    if (name.len < 2 or name.len > 24) return false;
+    for (name) |ch| {
+        const ok = (ch >= 'a' and ch <= 'z') or (ch >= 'A' and ch <= 'Z') or
+            (ch >= '0' and ch <= '9') or ch == '-' or ch == '_';
+        if (!ok) return false;
+    }
+    return true;
+}
+
+fn hashPassphrase(arena: std.mem.Allocator, pass: []const u8) ![]const u8 {
+    var salt: [bcrypt.salt_length]u8 = undefined;
+    randomBytes(&salt);
+    var hash: [bcrypt.hash_length]u8 = undefined;
+    const str = try bcrypt.strHashWithSalt(pass, .{
+        .params = .{ .rounds_log = 10, .silently_truncate_password = true },
+        .encoding = .crypt,
+    }, &hash, salt);
+    return try arena.dupe(u8, str);
+}
+
 fn handleHttp(conn: http.Conn, arena: std.mem.Allocator) !void {
     var buf: [4096]u8 = undefined;
     var total: usize = 0;
@@ -140,8 +287,59 @@ fn handleHttp(conn: http.Conn, arena: std.mem.Allocator) !void {
     const method = parts.next() orelse return;
     const path = parts.next() orelse return;
 
+    // Request body (POST auth/bid). The header loop stopped exactly at
+    // \r\n\r\n, so the body starts clean.
+    var body_buf: [1024]u8 = undefined;
+    var body: []const u8 = "";
+    {
+        var clen: usize = 0;
+        if (std.mem.indexOf(u8, req, "Content-Length:")) |ci| {
+            const rest = req[ci + "Content-Length:".len ..];
+            const bend = std.mem.indexOfScalar(u8, rest, '\r') orelse rest.len;
+            clen = std.fmt.parseInt(usize, std.mem.trim(u8, rest[0..bend], " "), 10) catch 0;
+        }
+        if (clen > body_buf.len) {
+            try respond(conn, "413 Payload Too Large", "application/json", "{\"ok\":false,\"reason\":\"too large\"}");
+            return;
+        }
+        if (clen > 0) {
+            conn.recvAll(body_buf[0..clen]) catch return;
+            body = body_buf[0..clen];
+        }
+    }
+
     if (std.mem.eql(u8, method, "GET") and std.mem.eql(u8, path, "/api/state")) {
         try respond(conn, "200 OK", "application/json", try stateJson(arena));
+        return;
+    }
+    if (std.mem.eql(u8, method, "GET") and std.mem.eql(u8, path, "/api/auth/me")) {
+        if (sessionFromReq(req)) |sess| {
+            var out: std.ArrayList(u8) = .empty;
+            try out.print(arena, "{{\"signed_in\":true,\"name\":\"{s}\",\"paddle_no\":{d}}}", .{
+                try jsonEscape(arena, sess.name), sess.paddle_no,
+            });
+            try respond(conn, "200 OK", "application/json", out.items);
+        } else {
+            try respond(conn, "200 OK", "application/json", "{\"signed_in\":false}");
+        }
+        return;
+    }
+    if (std.mem.eql(u8, method, "POST") and std.mem.eql(u8, path, "/api/auth/register")) {
+        try handleRegister(conn, arena, req, body);
+        return;
+    }
+    if (std.mem.eql(u8, method, "POST") and std.mem.eql(u8, path, "/api/auth/login")) {
+        try handleLogin(conn, arena, req, body);
+        return;
+    }
+    if (std.mem.eql(u8, method, "POST") and std.mem.eql(u8, path, "/api/auth/logout")) {
+        removeSession(req);
+        var cbuf: [128]u8 = undefined;
+        try respondCookie(conn, "200 OK", "application/json", "{\"ok\":true}", cookieHeader(&cbuf, "", true));
+        return;
+    }
+    if (std.mem.eql(u8, method, "POST") and std.mem.eql(u8, path, "/api/bid")) {
+        try handleBid(conn, arena, req, body);
         return;
     }
     if (std.mem.eql(u8, method, "GET") and std.mem.eql(u8, path, "/api/stream")) {
@@ -161,6 +359,122 @@ fn respond(conn: http.Conn, status: []const u8, content_type: []const u8, body: 
     const head = try std.fmt.bufPrint(&hdr, "HTTP/1.1 {s}\r\nContent-Type: {s}\r\nContent-Length: {d}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n", .{ status, content_type, body.len });
     try conn.sendAll(head);
     try conn.sendAll(body);
+}
+
+fn respondCookie(conn: http.Conn, status: []const u8, content_type: []const u8, body: []const u8, set_cookie: []const u8) !void {
+    var hdr: [512]u8 = undefined;
+    const head = try std.fmt.bufPrint(&hdr, "HTTP/1.1 {s}\r\nContent-Type: {s}\r\nContent-Length: {d}\r\nCache-Control: no-store\r\nSet-Cookie: {s}\r\nConnection: close\r\n\r\n", .{ status, content_type, body.len, set_cookie });
+    try conn.sendAll(head);
+    try conn.sendAll(body);
+}
+
+fn handleRegister(conn: http.Conn, arena: std.mem.Allocator, req: []const u8, body: []const u8) !void {
+    _ = req;
+    const name = (try jsonStr(arena, body, "name")) orelse {
+        try respond(conn, "400 Bad Request", "application/json", "{\"ok\":false,\"reason\":\"name required\"}");
+        return;
+    };
+    const pass = (try jsonStr(arena, body, "passphrase")) orelse {
+        try respond(conn, "400 Bad Request", "application/json", "{\"ok\":false,\"reason\":\"passphrase required\"}");
+        return;
+    };
+    if (!validPaddleName(name)) {
+        try respond(conn, "200 OK", "application/json", "{\"ok\":false,\"reason\":\"paddle names are 2-24 letters, digits, - or _\"}");
+        return;
+    }
+    if (pass.len < 6) {
+        try respond(conn, "200 OK", "application/json", "{\"ok\":false,\"reason\":\"passphrase needs at least 6 characters\"}");
+        return;
+    }
+    // bcrypt cost stays outside the writer lock.
+    const hash = hashPassphrase(arena, pass) catch {
+        try respond(conn, "500 Internal Server Error", "application/json", "{\"ok\":false,\"reason\":\"hash failed\"}");
+        return;
+    };
+    const outcome = blk: {
+        web.mutex.lock();
+        defer web.mutex.unlock();
+        break :blk model.registerUser(db, arena, name, hash) catch {
+            try respond(conn, "500 Internal Server Error", "application/json", "{\"ok\":false,\"reason\":\"registrar unavailable\"}");
+            return;
+        };
+    };
+    switch (outcome) {
+        .name_taken => try respond(conn, "200 OK", "application/json", "{\"ok\":false,\"reason\":\"that paddle name is taken\"}"),
+        .created => |u| {
+            const token = try setSession(u.serial, u.user.name, u.user.paddle_no);
+            var cbuf: [160]u8 = undefined;
+            var out: std.ArrayList(u8) = .empty;
+            try out.print(arena, "{{\"ok\":true,\"name\":\"{s}\",\"paddle_no\":{d}}}", .{
+                try jsonEscape(arena, u.user.name), u.user.paddle_no,
+            });
+            try respondCookie(conn, "200 OK", "application/json", out.items, cookieHeader(&cbuf, &token, false));
+        },
+    }
+}
+
+fn handleLogin(conn: http.Conn, arena: std.mem.Allocator, req: []const u8, body: []const u8) !void {
+    _ = req;
+    const name = (try jsonStr(arena, body, "name")) orelse {
+        try respond(conn, "400 Bad Request", "application/json", "{\"ok\":false,\"reason\":\"name required\"}");
+        return;
+    };
+    const pass = (try jsonStr(arena, body, "passphrase")) orelse {
+        try respond(conn, "400 Bad Request", "application/json", "{\"ok\":false,\"reason\":\"passphrase required\"}");
+        return;
+    };
+    const user = blk: {
+        web.mutex.lock();
+        defer web.mutex.unlock();
+        break :blk model.findUser(db, arena, name) catch null;
+    } orelse {
+        try respond(conn, "200 OK", "application/json", "{\"ok\":false,\"reason\":\"no paddle matches that name and passphrase\"}");
+        return;
+    };
+    // Constant-time-ish verify outside the lock.
+    bcrypt.strVerify(user.user.passphrase_hash, pass, .{ .silently_truncate_password = true }) catch {
+        try respond(conn, "200 OK", "application/json", "{\"ok\":false,\"reason\":\"no paddle matches that name and passphrase\"}");
+        return;
+    };
+    const token = try setSession(user.serial, user.user.name, user.user.paddle_no);
+    var cbuf: [160]u8 = undefined;
+    var out: std.ArrayList(u8) = .empty;
+    try out.print(arena, "{{\"ok\":true,\"name\":\"{s}\",\"paddle_no\":{d}}}", .{
+        try jsonEscape(arena, user.user.name), user.user.paddle_no,
+    });
+    try respondCookie(conn, "200 OK", "application/json", out.items, cookieHeader(&cbuf, &token, false));
+}
+
+fn handleBid(conn: http.Conn, arena: std.mem.Allocator, req: []const u8, body: []const u8) !void {
+    const sess = sessionFromReq(req) orelse {
+        try respond(conn, "401 Unauthorized", "application/json", "{\"ok\":false,\"reason\":\"sign in to bid\"}");
+        return;
+    };
+    const lot_no = jsonInt(body, "lot") orelse {
+        try respond(conn, "400 Bad Request", "application/json", "{\"ok\":false,\"reason\":\"lot required\"}");
+        return;
+    };
+    const amount = jsonInt(body, "amount_cents") orelse {
+        try respond(conn, "400 Bad Request", "application/json", "{\"ok\":false,\"reason\":\"amount required\"}");
+        return;
+    };
+    // Same path as the terminals: a wire transaction against our own
+    // authority — optimistic, frozen at creation, conflict-retried.
+    const outcome = blk: {
+        web.mutex.lock();
+        defer web.mutex.unlock();
+        break :blk model.placeBid(web.client, arena, sess.name, lot_no, amount) catch {
+            try respond(conn, "500 Internal Server Error", "application/json", "{\"ok\":false,\"reason\":\"floor unavailable\"}");
+            return;
+        };
+    };
+    var out: std.ArrayList(u8) = .empty;
+    switch (outcome) {
+        .accepted => |a| try out.print(arena, "{{\"ok\":true,\"serial\":{d},\"commit\":{d},\"attempts\":{d}}}", .{ a.serial, a.commit, a.attempts }),
+        .rejected => |r| try out.print(arena, "{{\"ok\":false,\"reason\":\"{s}\"}}", .{try jsonEscape(arena, r)}),
+        .conflict_exhausted => try out.appendSlice(arena, "{\"ok\":false,\"reason\":\"the room is too fast — try again\"}"),
+    }
+    try respond(conn, "200 OK", "application/json", out.items);
 }
 
 /// SSE endpoint: push the full board state on every commit (polled
@@ -267,7 +581,18 @@ fn stateJson(alloc: std.mem.Allocator) ![]const u8 {
             try out.print(alloc, "{d}", .{-bentry.key});
             try out.append(alloc, '}');
         }
-        try out.appendSlice(alloc, "]}");
+        // The floor for the next bid: top + min step once bidding starts,
+        // the reserve on an untouched lot.
+        const top_cents: i64 = blk: {
+            var tit = try tx.mkIter(lot, model.Bid, .lot);
+            const top_entry = tit.next() orelse break :blk 0;
+            break :blk -top_entry.key;
+        };
+        const floor: i64 = if (top_cents > 0)
+            top_cents + model.min_increment_cents
+        else
+            try tx.get(lot, .reserve_cents);
+        try out.print(alloc, "],\"top\":{d},\"next\":{d}}}", .{ top_cents, floor });
     }
     try out.appendSlice(alloc, "]}");
     _ = try tx.commit();
@@ -377,7 +702,60 @@ const board_html =
       \\from { transform: scale(1.8) rotate(-7deg); opacity: 0; }
       \\to { transform: scale(1) rotate(-2deg); opacity: 1; }
     \\}
+    \\  /* the registrar's desk + web bidding */
+    \\  .mhead-right { text-align: right; }
+    \\  .userline { margin-top: 5px; font-family: var(--mono); font-size: 12px; color: var(--ink-2); }
+    \\  .userline .pname { letter-spacing: 0.06em; }
+    \\  .userline .pname .no { color: var(--oxblood); }
+    \\  .tbtn { font: inherit; font-size: 12px; letter-spacing: 0.14em; background: none;
+    \\    border: none; padding: 0; color: var(--ink-2); cursor: pointer; }
+    \\  .tbtn:hover { color: var(--oxblood); text-decoration: underline; text-underline-offset: 3px; }
+    \\  .tbtn:focus-visible, input:focus-visible { outline: 1px solid var(--oxblood); outline-offset: 3px; }
+    \\  .desk { padding: 26px 0 30px; border-bottom: 1px solid var(--hairline); }
+    \\  .desk[hidden] { display: none; }
+    \\  .desk form { max-width: 430px; }
+    \\  .deskhead { display: flex; justify-content: space-between; align-items: baseline; gap: 16px; }
+    \\  .dtitle { font-style: italic; font-size: 17px; }
+    \\  .dmode { font-size: 12px; color: var(--ink-2); font-family: var(--mono); }
+    \\  .field { display: flex; align-items: baseline; gap: 14px; margin-top: 16px; }
+    \\  .flabel { flex: none; width: 96px; font-size: 11px; letter-spacing: 0.24em; color: var(--ink-2); }
+    \\  .field input { flex: 1; font: inherit; font-family: var(--mono); font-size: 14px; color: var(--ink);
+    \\    background: transparent; border: none; border-bottom: 1px solid var(--hairline);
+    \\    border-radius: 0; padding: 4px 2px; caret-color: var(--oxblood); }
+    \\  .field input:focus { outline: none; border-bottom-color: var(--oxblood); }
+    \\  .frow { display: flex; gap: 22px; margin-top: 22px; align-items: baseline; }
+    \\  .tbtn.go { font-size: 13px; letter-spacing: 0.2em; color: var(--oxblood); }
+    \\  .dmsg { margin-top: 14px; font-size: 13px; }
+    \\  .dmsg.bad { color: var(--oxblood); font-style: italic; }
+    \\  .dmsg.good { color: var(--ink-2); font-style: italic; }
+    \\
+    \\  /* the bid pane: writing your bid on the ledger line */
+    \\  .bidform { display: flex; align-items: baseline; gap: 10px; margin-top: 12px;
+    \\    font-family: var(--mono); font-size: 13px; }
+    \\  .bidform .yl { color: var(--ink-2); flex: none; }
+    \\  .bidform .money { position: relative; flex: none; }
+    \\  .bidform .money::before { content: "$"; position: absolute; left: 2px; color: var(--ink-2); }
+    \\  .bidform input { width: 9.5ch; font: inherit; color: var(--ink); background: transparent;
+    \\    border: none; border-bottom: 1px dotted var(--hairline); border-radius: 0;
+    \\    padding: 2px 2px 2px 13px; text-align: right; caret-color: var(--oxblood); }
+    \\  .bidform input:focus { outline: none; border-bottom-style: solid; border-bottom-color: var(--oxblood); }
+    \\  .bidform .hint { color: var(--ink-2); font-size: 12px; }
+    \\  .bidform .raise { font: inherit; font-size: 11px; letter-spacing: 0.2em; color: var(--oxblood);
+    \\    background: transparent; border: 1px solid var(--oxblood); border-radius: 0;
+    \\    padding: 3px 12px; cursor: pointer; }
+    \\  .bidform .raise:hover { background: var(--oxblood); color: var(--paper); }
+    \\  .bidform .raise:active { transform: translateY(1px); }
+    \\  .bidform .raise:disabled { opacity: 0.45; cursor: default; }
+    \\  .bidform .raise:focus-visible { outline: 1px solid var(--oxblood); outline-offset: 3px; }
+    \\  .bmsg { margin-top: 8px; font-size: 12.5px; font-family: var(--mono); }
+    \\  .bmsg.bad { color: var(--oxblood); font-style: italic; }
+    \\  .bmsg.good { color: var(--ink-2); font-style: italic; }
     \\@media (max-width: 700px) {
+    \\  .bidform { flex-wrap: wrap; row-gap: 8px; }
+    \\  .bidform .yl { display: none; }
+    \\  .bidform input { width: 8.5ch; }
+    \\  .bidform .hint { margin-left: auto; }
+
     \\  .lot { grid-template-columns: 1fr; row-gap: 10px; }
     \\  .lotnum { display: flex; align-items: baseline; gap: 10px; padding-top: 0; }
     \\  .lotnum .n { font-size: 22px; margin-top: 0; }
@@ -396,9 +774,29 @@ const board_html =
     \\<div class="sheet">
     \\  <header class="masthead">
     \\    <div class="house">HAMMER<span class="tag">the saleroom — live auction floor</span></div>
-    \\    <div class="liveline" id="live"><span class="dot"></span><span id="livetext">connecting</span></div>
+    \\    <div class="mhead-right">
+    \\      <div class="liveline" id="live"><span class="dot"></span><span id="livetext">connecting</span></div>
+    \\      <div class="userline" id="userline"></div>
+    \\    </div>
     \\  </header>
     \\  <div class="rule-double"></div>
+    \\  <div class="desk" id="desk" hidden>
+    \\    <form id="deskform" novalidate>
+    \\      <div class="deskhead">
+    \\        <span class="dtitle" id="desktitle">the registrar</span>
+    \\        <span class="dmode" id="deskmode"></span>
+    \\      </div>
+    \\      <label class="field"><span class="flabel">paddle name</span>
+    \\        <input id="f-name" autocomplete="username" spellcheck="false" maxlength="24"></label>
+    \\      <label class="field"><span class="flabel">passphrase</span>
+    \\        <input id="f-pass" type="password" autocomplete="current-password" maxlength="72"></label>
+    \\      <div class="frow">
+    \\        <button class="tbtn go" id="deskgo" type="submit">collect your paddle</button>
+    \\        <button class="tbtn" id="deskclose" type="button">close</button>
+    \\      </div>
+    \\      <div class="dmsg" id="deskmsg" hidden></div>
+    \\    </form>
+    \\  </div>
     \\  <main id="floor"></main>
     \\  <footer class="colophon">
     \\    <span>hammer · a live zom auction house</span>
@@ -510,6 +908,8 @@ const board_html =
     \\    } else if (nb) nb.remove();
     \\  }
     \\
+    \\  bidPane(sec, lot);
+    \\
     \\  let price = sec.querySelector(".price");
     \\  if (!price) {
     \\    price = document.createElement("div"); price.className = "price";
@@ -555,6 +955,162 @@ const board_html =
     \\  });
     \\}
     \\
+    \\// ---------------------------------------------------------------------------
+    \\// Paddles: the registrar, the user line, and the web bid panes.
+    \\// ---------------------------------------------------------------------------
+    \\let me = { signed_in: false };
+    \\let deskMode = "register";
+    \\
+    \\const esc = t => String(t).replace(/[&<>"']/g, c =>
+    \\  ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
+    \\const dollars = c => (c / 100).toFixed(2);
+    \\
+    \\async function loadMe() {
+    \\  try { me = await (await fetch("/api/auth/me")).json(); }
+    \\  catch { me = { signed_in: false }; }
+    \\  renderUserline();
+    \\}
+    \\
+    \\function renderUserline() {
+    \\  const el = document.getElementById("userline");
+    \\  if (me.signed_in) {
+    \\    el.innerHTML = '<span class="pname"><span class="no">\u{2116} ' + roman(me.paddle_no) +
+    \\      '</span> \u{00b7} ' + esc(me.name) + '</span>' +
+    \\      ' <button class="tbtn" id="signout">sign out</button>';
+    \\    el.classList.remove("fresh"); void el.offsetWidth; el.classList.add("fresh");
+    \\    document.getElementById("signout").onclick = async () => {
+    \\      await fetch("/api/auth/logout", { method: "POST" });
+    \\      me = { signed_in: false };
+    \\      renderUserline();
+    \\      reconcile();
+    \\    };
+    \\  } else {
+    \\    el.innerHTML = '<button class="tbtn" id="openreg">collect a paddle</button>' +
+    \\      ' <span>\u{00b7}</span> <button class="tbtn" id="opensign">sign in</button>';
+    \\    document.getElementById("openreg").onclick = () => openDesk("register");
+    \\    document.getElementById("opensign").onclick = () => openDesk("login");
+    \\  }
+    \\}
+    \\
+    \\function openDesk(mode) {
+    \\  deskMode = mode;
+    \\  const desk = document.getElementById("desk");
+    \\  desk.hidden = false;
+    \\  const go = document.getElementById("deskgo");
+    \\  go.textContent = mode === "register" ? "collect your paddle" : "sign in";
+    \\  document.getElementById("deskmode").innerHTML = mode === "register"
+    \\    ? 'have a paddle? <button class="tbtn" id="modetoggle" type="button">sign in</button>'
+    \\    : 'no paddle yet? <button class="tbtn" id="modetoggle" type="button">collect one</button>';
+    \\  document.getElementById("modetoggle").onclick = () => openDesk(mode === "register" ? "login" : "register");
+    \\  const msg = document.getElementById("deskmsg");
+    \\  msg.hidden = true; msg.textContent = "";
+    \\  document.getElementById("f-name").focus();
+    \\}
+    \\
+    \\function deskMsg(text, good) {
+    \\  const msg = document.getElementById("deskmsg");
+    \\  msg.hidden = false;
+    \\  msg.textContent = text;
+    \\  msg.className = "dmsg " + (good ? "good" : "bad");
+    \\}
+    \\
+    \\async function deskSubmit(e) {
+    \\  e.preventDefault();
+    \\  const name = document.getElementById("f-name").value.trim();
+    \\  const pass = document.getElementById("f-pass").value;
+    \\  if (name.length < 2) return deskMsg("paddle names are 2-24 letters, digits, - or _", false);
+    \\  if (pass.length < 6) return deskMsg("passphrase needs at least 6 characters", false);
+    \\  const go = document.getElementById("deskgo");
+    \\  go.disabled = true;
+    \\  try {
+    \\    const r = await fetch("/api/auth/" + (deskMode === "register" ? "register" : "login"),
+    \\      { method: "POST", headers: { "Content-Type": "application/json" },
+    \\        body: JSON.stringify({ name: name, passphrase: pass }) });
+    \\    const j = await r.json();
+    \\    if (j.ok) {
+    \\      me = { signed_in: true, name: j.name, paddle_no: j.paddle_no };
+    \\      document.getElementById("desk").hidden = true;
+    \\      document.getElementById("f-pass").value = "";
+    \\      renderUserline();
+    \\      reconcile();
+    \\    } else {
+    \\      deskMsg(j.reason || "the registrar declined", false);
+    \\    }
+    \\  } catch {
+    \\    deskMsg("the registrar is unreachable — try again", false);
+    \\  }
+    \\  go.disabled = false;
+    \\}
+    \\
+    \\// The bid pane lives on the ledger line: your bid is written on the
+    \\// dotted leader. It persists across stream re-renders; the floor hint
+    \\// follows the lot, the input only moves when the user has not typed.
+    \\function bidPane(sec, lot) {
+    \\  const tw = sec.querySelector(".title-wrap");
+    \\  const want = me.signed_in && lot.status === 0;
+    \\  let bf = tw.querySelector(".bidform");
+    \\  if (!want) { if (bf) bf.remove(); const bmsg = tw.querySelector(".bmsg"); if (bmsg) bmsg.remove(); return; }
+    \\  if (!bf) {
+    \\    bf = document.createElement("form");
+    \\    bf.className = "bidform";
+    \\    bf.innerHTML = '<span class="yl">your paddle</span>' +
+    \\      '<span class="money"><input inputmode="decimal" aria-label="your bid in dollars" spellcheck="false"></span>' +
+    \\      '<button class="raise" type="submit">raise</button>' +
+    \\      '<span class="hint"></span>';
+    \\    const inp = bf.querySelector("input");
+    \\    inp.addEventListener("input", () => { inp.dataset.dirty = "1"; });
+    \\    bf.addEventListener("submit", e => submitBid(e, bf, sec));
+    \\    tw.appendChild(bf);
+    \\  }
+    \\  bf.dataset.lot = lot.no;
+    \\  bf.dataset.floor = lot.next;
+    \\  bf.querySelector(".hint").textContent = "next " + money(lot.next);
+    \\  const inp = bf.querySelector("input");
+    \\  if (!inp.dataset.dirty) inp.value = dollars(lot.next);
+    \\  let bmsg = tw.querySelector(".bmsg");
+    \\  if (!bmsg) {
+    \\    bmsg = document.createElement("div");
+    \\    bmsg.className = "bmsg";
+    \\    bmsg.hidden = true;
+    \\    tw.appendChild(bmsg);
+    \\  }
+    \\}
+    \\
+    \\async function submitBid(e, bf, sec) {
+    \\  e.preventDefault();
+    \\  const inp = bf.querySelector("input");
+    \\  const btn = bf.querySelector(".raise");
+    \\  const tw = sec.querySelector(".title-wrap");
+    \\  const bmsg = tw.querySelector(".bmsg");
+    \\  const amount = Math.round(parseFloat(String(inp.value).replace(/,/g, "")) * 100);
+    \\  if (!Number.isFinite(amount) || amount <= 0) {
+    \\    bmsg.hidden = false; bmsg.className = "bmsg bad"; bmsg.textContent = "write a number — like 1200 or 1200.50";
+    \\    return;
+    \\  }
+    \\  btn.disabled = true;
+    \\  bmsg.hidden = true;
+    \\  try {
+    \\    const r = await fetch("/api/bid", {
+    \\      method: "POST", headers: { "Content-Type": "application/json" },
+    \\      body: JSON.stringify({ lot: +bf.dataset.lot, amount_cents: amount }),
+    \\    });
+    \\    const j = await r.json();
+    \\    if (j.ok) {
+    \\      delete inp.dataset.dirty;
+    \\      bmsg.hidden = false; bmsg.className = "bmsg good";
+    \\      bmsg.textContent = "bid accepted \u2014 paddle \u{2116} " + roman(me.paddle_no);
+    \\    } else {
+    \\      bmsg.hidden = false; bmsg.className = "bmsg bad";
+    \\      bmsg.textContent = j.reason || "the floor declined";
+    \\      if (j.reason && j.reason.indexOf("at least") !== -1) delete inp.dataset.dirty;
+    \\    }
+    \\  } catch {
+    \\    bmsg.hidden = false; bmsg.className = "bmsg bad";
+    \\    bmsg.textContent = "the floor is unreachable \u2014 try again";
+    \\  }
+    \\  btn.disabled = false;
+    \\}
+
     \\let es = null, pollTimer = null;
     \\function connect() {
     \\  es = new EventSource("/api/stream");
@@ -584,6 +1140,9 @@ const board_html =
     \\}
     \\reconcile();
     \\connect();
+    \\loadMe();
+    \\document.getElementById("deskform").addEventListener("submit", deskSubmit);
+    \\document.getElementById("deskclose").onclick = () => { document.getElementById("desk").hidden = true; };
     \\</script>
     \\</body>
     \\</html>
@@ -657,6 +1216,11 @@ pub fn run(io: Io, arena: std.mem.Allocator, args: []const []const u8) !void {
         else => return err,
     };
     try server.registerMethod(.{ .method_id = model.method_settle, .require_write = true, .run = settleRun });
+    web.sessions = std.StringHashMap(WebSession).init(std.heap.page_allocator);
+    web.client = zom.Client.connect(std.heap.page_allocator, "127.0.0.1", wire_port, token) catch {
+        std.debug.print("cannot open loopback bid client on {d}\n", .{wire_port});
+        return;
+    };
     if (do_seed) seedDemoLots() catch |err| std.debug.print("seed skipped ({s})\n", .{@errorName(err)});
 
     // 3) HTTP live board reading the embedded database.
