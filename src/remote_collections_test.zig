@@ -2,11 +2,11 @@
 //! and change subscription with long-poll push semantics.
 
 const std = @import("std");
-const jom = @import("root.zig");
-const Ref = jom.Ref;
+const zom = @import("root.zig");
+const Ref = zom.Ref;
 
 const Customer = struct {
-    pub const jom = .{
+    pub const zom = .{
         .class_id = 9201,
         .layout_version = 1,
         .property_ids = .{ .name = 1, .credit_limit = 2 },
@@ -16,7 +16,7 @@ const Customer = struct {
 };
 
 const Order = struct {
-    pub const jom = .{
+    pub const zom = .{
         .class_id = 9202,
         .layout_version = 1,
         .property_ids = .{ .order_number = 1, .amount = 2, .customer = 3 },
@@ -39,17 +39,17 @@ const token = [16]u8{ 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7 };
 const Env = struct {
     path: [:0]u8,
     tmp: std.testing.TmpDir,
-    db: *jom.Database,
-    server: *jom.Server,
+    db: *zom.Database,
+    server: *zom.Server,
 
     fn init() !Env {
         const tmp = std.testing.tmpDir(.{});
         const path = try std.fmt.allocPrintSentinel(std.testing.allocator, ".zig-cache/tmp/{s}/t.db", .{tmp.sub_path}, 0);
-        const db = try jom.Database.open(std.testing.allocator, path, .{ .event_log = .off });
+        const db = try zom.Database.open(std.testing.allocator, path, .{ .event_log = .off });
         errdefer db.close();
         try db.registerClass(Customer);
         try db.registerClass(Order);
-        const server = try jom.Server.start(std.testing.allocator, db, token);
+        const server = try zom.Server.start(std.testing.allocator, db, token);
         return .{ .path = path, .tmp = tmp, .db = db, .server = server };
     }
 
@@ -60,12 +60,12 @@ const Env = struct {
         self.tmp.cleanup();
     }
 
-    fn client(self: *Env) !*jom.Client {
-        return jom.Client.connect(std.testing.allocator, "127.0.0.1", self.server.port(), token);
+    fn client(self: *Env) !*zom.Client {
+        return zom.Client.connect(std.testing.allocator, "127.0.0.1", self.server.port(), token);
     }
 };
 
-fn expectCommittedSeq(result: jom.CommitResult) !u64 {
+fn expectCommittedSeq(result: zom.CommitResult) !u64 {
     return switch (result) {
         .committed => |c| c.commit_sequence,
         .conflict => return error.TestUnexpectedConflict,
@@ -74,7 +74,7 @@ fn expectCommittedSeq(result: jom.CommitResult) !u64 {
 
 fn keyBytes(k: i64) [8]u8 {
     var buf: [8]u8 = undefined;
-    _ = jom.encodeKey(i64, k, &buf);
+    _ = zom.encodeKey(i64, k, &buf);
     return buf;
 }
 
@@ -159,7 +159,7 @@ test "remote dict: keys as canonical bytes, ordered iteration, overwrite" {
         const entries = try tx.dictEntries(dict);
         try std.testing.expectEqual(@as(usize, 2), entries.len);
         var kb1: [8]u8 = undefined;
-        _ = jom.encodeKey(i64, 10, &kb1);
+        _ = zom.encodeKey(i64, 10, &kb1);
         try std.testing.expectEqualSlices(u8, &kb1, entries[0].key);
         try std.testing.expectEqual(o2, entries[0].member);
         _ = try tx.commit(null);
@@ -204,7 +204,7 @@ test "remote inverses and member-key dictionaries from payloads" {
         const entries = try tx.mkEntries(40, customer);
         try std.testing.expectEqual(@as(usize, 1), entries.len);
         var kb6: [8]u8 = undefined;
-        _ = jom.encodeKey(i64, 6, &kb6);
+        _ = zom.encodeKey(i64, 6, &kb6);
         try std.testing.expectEqualSlices(u8, &kb6, entries[0].key);
         try std.testing.expectEqual(order, entries[0].member);
         _ = try tx.commit(null);
@@ -256,7 +256,7 @@ test "subscription: long-poll delivers commits made by another client" {
     {
         const tx = try watcher.begin(.read_only);
         const r = try tx.read(serial);
-        const value = try jom.codec.decode(Customer, r.payload, a);
+        const value = try zom.codec.decode(Customer, r.payload, a);
         try std.testing.expectEqualStrings("v2", value.name);
         _ = try tx.commit(null);
     }
@@ -277,7 +277,7 @@ test "subscription: long-poll delivers commits made by another client" {
 fn encodeCustomer(alloc: std.mem.Allocator, name: []const u8, credit: i64) ![]const u8 {
     var value = Customer{ .name = name, .credit_limit = credit };
     var buf: std.ArrayList(u8) = .empty;
-    try jom.codec.encode(Customer, alloc, &value, &buf);
+    try zom.codec.encode(Customer, alloc, &value, &buf);
     return buf.items;
 }
 
@@ -294,6 +294,6 @@ fn encodeOrder(alloc: std.mem.Allocator, order_number: i64, amount: f64, custome
             null,
     };
     var buf: std.ArrayList(u8) = .empty;
-    try jom.codec.encode(Order, alloc, &value, &buf);
+    try zom.codec.encode(Order, alloc, &value, &buf);
     return buf.items;
 }

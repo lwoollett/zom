@@ -2,10 +2,10 @@
 //! with wire statistics, and registered server execution.
 
 const std = @import("std");
-const jom = @import("root.zig");
+const zom = @import("root.zig");
 
 const Customer = struct {
-    pub const jom = .{
+    pub const zom = .{
         .class_id = 9101,
         .layout_version = 1,
         .property_ids = .{ .name = 1, .credit_limit = 2 },
@@ -21,11 +21,11 @@ const token = [16]u8{ 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9 };
 fn encodeCustomer(alloc: std.mem.Allocator, name: []const u8, credit: i64) ![]const u8 {
     var value = Customer{ .name = name, .credit_limit = credit };
     var buf: std.ArrayList(u8) = .empty;
-    try jom.codec.encode(Customer, alloc, &value, &buf);
+    try zom.codec.encode(Customer, alloc, &value, &buf);
     return buf.items;
 }
 
-fn expectCommittedSeq(result: jom.CommitResult) !u64 {
+fn expectCommittedSeq(result: zom.CommitResult) !u64 {
     return switch (result) {
         .committed => |c| c.commit_sequence,
         .conflict => return error.TestUnexpectedConflict,
@@ -43,7 +43,7 @@ const Collector = struct {
     roots: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
     resync: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
 
-    fn callback(ctx: *anyopaque, n: jom.Notification) void {
+    fn callback(ctx: *anyopaque, n: zom.Notification) void {
         const self: *Collector = @ptrCast(@alignCast(ctx));
         switch (n.kind) {
             .object_changed => _ = self.changed.fetchAdd(1, .monotonic),
@@ -65,7 +65,7 @@ test "notifications: emitted after commit, not after rollback or conflict" {
     defer std.testing.allocator.free(path);
     defer tmp.cleanup();
 
-    const db = try jom.Database.open(std.testing.allocator, path, .{ .event_log = .off });
+    const db = try zom.Database.open(std.testing.allocator, path, .{ .event_log = .off });
     defer db.close();
 
     var collector = Collector{};
@@ -84,7 +84,7 @@ test "notifications: emitted after commit, not after rollback or conflict" {
     try std.testing.expectEqual(@as(u64, 0), collector.changed.load(.monotonic));
 
     // Committed changes notify.
-    var oid: jom.Oid = undefined;
+    var oid: zom.Oid = undefined;
     {
         var tx = try session.begin(.read_write);
         defer tx.deinit();
@@ -103,7 +103,7 @@ test "notifications: emitted after commit, not after rollback or conflict" {
     {
         var tx = try session.begin(.read_write);
         defer tx.deinit();
-        try tx.delete(jom.Ref(Customer).fromOid(oid));
+        try tx.delete(zom.Ref(Customer).fromOid(oid));
         _ = try expectCommittedSeq(try tx.commit());
     }
     try std.testing.expectEqual(@as(u64, 1), collector.deleted.load(.monotonic));
@@ -117,7 +117,7 @@ test "notifications: overflow produces a resynchronisation indication" {
     defer std.testing.allocator.free(path);
     defer tmp.cleanup();
 
-    const db = try jom.Database.open(std.testing.allocator, path, .{ .event_log = .off });
+    const db = try zom.Database.open(std.testing.allocator, path, .{ .event_log = .off });
     defer db.close();
 
     var collector = Collector{};
@@ -125,7 +125,7 @@ test "notifications: overflow produces a resynchronisation indication" {
 
     // Overflow the bounded queue without committing anything.
     var i: u64 = 0;
-    while (i < jom.notification_capacity + 5) : (i += 1) {
+    while (i < zom.notification_capacity + 5) : (i += 1) {
         db.notifications.enqueue(.{ .kind = .object_changed, .serial = i, .commit_sequence = 1 });
     }
     db.notifications.dispatch();
@@ -150,7 +150,7 @@ test "outbox: events persist with commits, drop on rollback, ack by consumer" {
 
     var first_topic: []u8 = undefined;
     {
-        const db = try jom.Database.open(std.testing.allocator, path, .{ .event_log = .off });
+        const db = try zom.Database.open(std.testing.allocator, path, .{ .event_log = .off });
         defer db.close();
         var session = db.session();
         defer session.deinit();
@@ -202,7 +202,7 @@ test "outbox: events persist with commits, drop on rollback, ack by consumer" {
     }
     // Events survive restart.
     {
-        const db = try jom.Database.open(std.testing.allocator, path, .{ .event_log = .off });
+        const db = try zom.Database.open(std.testing.allocator, path, .{ .event_log = .off });
         defer db.close();
         const events = try db.readOutbox(std.testing.allocator, null, 0, 16);
         defer db.freeOutboxEvents(std.testing.allocator, events);
@@ -216,7 +216,7 @@ test "outbox: events persist with commits, drop on rollback, ack by consumer" {
 // Remote: batched reads, wire statistics, registered server execution
 // ---------------------------------------------------------------------------
 
-fn seedCustomersMethod(tx: *jom.Transaction, input: []const u8, out_alloc: std.mem.Allocator) anyerror![]const u8 {
+fn seedCustomersMethod(tx: *zom.Transaction, input: []const u8, out_alloc: std.mem.Allocator) anyerror![]const u8 {
     if (input.len != 12) return error.CorruptionDetected;
     const count = std.mem.readInt(u32, input[0..4], .little);
     const credit = std.mem.readInt(i64, input[4..12], .little);
@@ -240,15 +240,15 @@ fn seedCustomersMethod(tx: *jom.Transaction, input: []const u8, out_alloc: std.m
 const Env = struct {
     path: [:0]u8,
     tmp: std.testing.TmpDir,
-    db: *jom.Database,
-    server: *jom.Server,
+    db: *zom.Database,
+    server: *zom.Server,
 
     fn init() !Env {
         const tmp = std.testing.tmpDir(.{});
         const path = try std.fmt.allocPrintSentinel(std.testing.allocator, ".zig-cache/tmp/{s}/t.db", .{tmp.sub_path}, 0);
-        const db = try jom.Database.open(std.testing.allocator, path, .{ .event_log = .off });
+        const db = try zom.Database.open(std.testing.allocator, path, .{ .event_log = .off });
         errdefer db.close();
-        const server = try jom.Server.start(std.testing.allocator, db, token);
+        const server = try zom.Server.start(std.testing.allocator, db, token);
         return .{ .path = path, .tmp = tmp, .db = db, .server = server };
     }
 
@@ -259,8 +259,8 @@ const Env = struct {
         self.tmp.cleanup();
     }
 
-    fn client(self: *Env) !*jom.Client {
-        return jom.Client.connect(std.testing.allocator, "127.0.0.1", self.server.port(), token);
+    fn client(self: *Env) !*zom.Client {
+        return zom.Client.connect(std.testing.allocator, "127.0.0.1", self.server.port(), token);
     }
 };
 
@@ -347,7 +347,7 @@ test "registered server execution: methods run in the caller's transaction" {
         const tx2 = try c.begin(.read_only);
         for (serials) |s| {
             const r = try tx2.read(s);
-            const value = try jom.codec.decode(Customer, r.payload, a);
+            const value = try zom.codec.decode(Customer, r.payload, a);
             try std.testing.expectEqual(@as(i64, 42), value.credit_limit);
             try std.testing.expectEqualStrings("seed-42", value.name);
         }

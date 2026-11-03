@@ -3,15 +3,15 @@
 //! online migration preparation.
 
 const std = @import("std");
-const jom = @import("root.zig");
-const Ref = jom.Ref;
+const zom = @import("root.zig");
+const Ref = zom.Ref;
 
 // ---------------------------------------------------------------------------
 // Model
 // ---------------------------------------------------------------------------
 
 const Queue = struct {
-    pub const jom = .{
+    pub const zom = .{
         .class_id = 9301,
         .layout_version = 1,
         .property_ids = .{ .name = 1 },
@@ -20,7 +20,7 @@ const Queue = struct {
 };
 
 const Ticket = struct {
-    pub const jom = .{
+    pub const zom = .{
         .class_id = 9302,
         .layout_version = 1,
         .property_ids = .{ .label = 1, .status = 2, .queue = 3 },
@@ -40,7 +40,7 @@ const Ticket = struct {
 };
 
 const Item = struct {
-    pub const jom = .{
+    pub const zom = .{
         .class_id = 9303,
         .layout_version = 1,
         .property_ids = .{ .a = 1 },
@@ -49,7 +49,7 @@ const Item = struct {
 };
 
 const Plain = struct {
-    pub const jom = .{
+    pub const zom = .{
         .class_id = 9304,
         .layout_version = 1,
         .property_ids = .{ .v = 1 },
@@ -58,7 +58,7 @@ const Plain = struct {
 };
 
 const Item2V1 = struct {
-    pub const jom = .{
+    pub const zom = .{
         .class_id = 9305,
         .layout_version = 1,
         .property_ids = .{ .a = 1 },
@@ -67,7 +67,7 @@ const Item2V1 = struct {
 };
 
 const Item2V2 = struct {
-    pub const jom = .{
+    pub const zom = .{
         .class_id = 9305,
         .layout_version = 2,
         .property_ids = .{ .a = 1, .b = 2 },
@@ -91,12 +91,12 @@ const TestDb = struct {
         self.tmp.cleanup();
     }
 
-    fn open(self: *TestDb) !*jom.Database {
-        return jom.Database.open(std.testing.allocator, self.path, .{ .event_log = .off });
+    fn open(self: *TestDb) !*zom.Database {
+        return zom.Database.open(std.testing.allocator, self.path, .{ .event_log = .off });
     }
 
     /// Opens with relationship classes registered.
-    fn openRegistered(self: *TestDb) !*jom.Database {
+    fn openRegistered(self: *TestDb) !*zom.Database {
         const db = try self.open();
         errdefer db.close();
         try db.registerClass(Queue);
@@ -105,7 +105,7 @@ const TestDb = struct {
     }
 };
 
-fn expectCommitted(result: jom.CommitResult) !u64 {
+fn expectCommitted(result: zom.CommitResult) !u64 {
     return switch (result) {
         .committed => |c| c.commit_sequence,
         .conflict => |c| blk: {
@@ -128,9 +128,9 @@ test "conditional inverse: membership follows the declared predicate" {
     var session = db.session();
     defer session.deinit();
 
-    var q_oid: jom.Oid = undefined;
-    var open_oid: jom.Oid = undefined;
-    var closed_oid: jom.Oid = undefined;
+    var q_oid: zom.Oid = undefined;
+    var open_oid: zom.Oid = undefined;
+    var closed_oid: zom.Oid = undefined;
     {
         var tx = try session.begin(.read_write);
         defer tx.deinit();
@@ -190,8 +190,8 @@ test "conditional inverse: concurrent condition change conflicts" {
     var session = db.session();
     defer session.deinit();
 
-    var q_oid: jom.Oid = undefined;
-    var t_oid: jom.Oid = undefined;
+    var q_oid: zom.Oid = undefined;
+    var t_oid: zom.Oid = undefined;
     {
         var tx = try session.begin(.read_write);
         defer tx.deinit();
@@ -216,7 +216,7 @@ test "conditional inverse: concurrent condition change conflicts" {
         _ = try tx_y.create(Queue, .{ .name = "y" });
         const result = try tx_y.commit();
         switch (result) {
-            .conflict => |c| try std.testing.expectEqual(jom.ConflictKind.edition_mismatch, c.kind),
+            .conflict => |c| try std.testing.expectEqual(zom.ConflictKind.edition_mismatch, c.kind),
             .committed => return error.TestExpectedConflict,
         }
     }
@@ -230,8 +230,8 @@ test "dynamic properties: set/get, kinds, persistence, references" {
     var tdb = try TestDb.init();
     defer tdb.deinit();
 
-    var item_oid: jom.Oid = undefined;
-    var target_oid: jom.Oid = undefined;
+    var item_oid: zom.Oid = undefined;
+    var target_oid: zom.Oid = undefined;
     {
         const db = try tdb.open();
         defer db.close();
@@ -324,7 +324,7 @@ test "immutable objects: freeze rejects mutation; thaw is explicit" {
     var tdb = try TestDb.init();
     defer tdb.deinit();
 
-    var p_oid: jom.Oid = undefined;
+    var p_oid: zom.Oid = undefined;
     {
         const db = try tdb.open();
         defer db.close();
@@ -377,7 +377,7 @@ test "fine-grained: unrelated dictionary keys do not conflict" {
     var session = db.session();
     defer session.deinit();
 
-    var dict_oid: jom.Oid = undefined;
+    var dict_oid: zom.Oid = undefined;
     {
         var tx = try session.begin(.read_write);
         defer tx.deinit();
@@ -391,13 +391,13 @@ test "fine-grained: unrelated dictionary keys do not conflict" {
         // Y reads key 1; X writes key 2; both commit (per-entry deps).
         var tx_y = try session.begin(.read_write);
         defer tx_y.deinit();
-        const got = try tx_y.dictGet(jom.DictRef(Plain, i64).fromOid(dict_oid), @as(i64, 1));
+        const got = try tx_y.dictGet(zom.DictRef(Plain, i64).fromOid(dict_oid), @as(i64, 1));
         try std.testing.expect(got != null);
 
         var tx_x = try session.begin(.read_write);
         defer tx_x.deinit();
         const p2 = try tx_x.create(Plain, .{ .v = 2 });
-        try tx_x.dictPut(jom.DictRef(Plain, i64).fromOid(dict_oid), @as(i64, 2), p2);
+        try tx_x.dictPut(zom.DictRef(Plain, i64).fromOid(dict_oid), @as(i64, 2), p2);
         _ = try expectCommitted(try tx_x.commit());
 
         _ = try tx_y.create(Plain, .{ .v = 3 });
@@ -407,7 +407,7 @@ test "fine-grained: unrelated dictionary keys do not conflict" {
         // Same key: the second commit conflicts per-entry.
         var tx_y = try session.begin(.read_write);
         defer tx_y.deinit();
-        const d = jom.DictRef(Plain, i64).fromOid(dict_oid);
+        const d = zom.DictRef(Plain, i64).fromOid(dict_oid);
         _ = try tx_y.dictGet(d, @as(i64, 1));
 
         var tx_x = try session.begin(.read_write);
@@ -419,7 +419,7 @@ test "fine-grained: unrelated dictionary keys do not conflict" {
         _ = try tx_y.create(Plain, .{ .v = 5 });
         const result = try tx_y.commit();
         switch (result) {
-            .conflict => |c| try std.testing.expectEqual(jom.ConflictKind.entry_conflict, c.kind),
+            .conflict => |c| try std.testing.expectEqual(zom.ConflictKind.entry_conflict, c.kind),
             .committed => return error.TestExpectedConflict,
         }
     }
@@ -434,8 +434,8 @@ test "fine-grained: set membership of unrelated members does not conflict" {
     var session = db.session();
     defer session.deinit();
 
-    var set_oid: jom.Oid = undefined;
-    var m1: jom.Oid = undefined;
+    var set_oid: zom.Oid = undefined;
+    var m1: zom.Oid = undefined;
     {
         var tx = try session.begin(.read_write);
         defer tx.deinit();
@@ -450,12 +450,12 @@ test "fine-grained: set membership of unrelated members does not conflict" {
         // Y checks member m1; X adds an unrelated member; both commit.
         var tx_y = try session.begin(.read_write);
         defer tx_y.deinit();
-        try std.testing.expect(try tx_y.setContains(jom.SetRef(Plain).fromOid(set_oid), Ref(Plain).fromOid(m1)));
+        try std.testing.expect(try tx_y.setContains(zom.SetRef(Plain).fromOid(set_oid), Ref(Plain).fromOid(m1)));
 
         var tx_x = try session.begin(.read_write);
         defer tx_x.deinit();
         const b = try tx_x.create(Plain, .{ .v = 2 });
-        try tx_x.setAdd(jom.SetRef(Plain).fromOid(set_oid), b);
+        try tx_x.setAdd(zom.SetRef(Plain).fromOid(set_oid), b);
         _ = try expectCommitted(try tx_x.commit());
 
         _ = try tx_y.create(Plain, .{ .v = 3 });
@@ -468,14 +468,14 @@ test "fine-grained: set membership of unrelated members does not conflict" {
 // ---------------------------------------------------------------------------
 
 fn migrateItem2(alloc: std.mem.Allocator, old_payload: []const u8) anyerror![]const u8 {
-    const old = try jom.codec.decode(Item2V1, old_payload, alloc);
+    const old = try zom.codec.decode(Item2V1, old_payload, alloc);
     const value = Item2V2{ .a = old.a, .b = old.a * 10 };
     var buf: std.ArrayList(u8) = .empty;
-    try jom.codec.encode(Item2V2, alloc, &value, &buf);
+    try zom.codec.encode(Item2V2, alloc, &value, &buf);
     return buf.items;
 }
 
-const item2_plan = jom.MigrationPlan{
+const item2_plan = zom.MigrationPlan{
     .new_epoch = 2,
     .steps = &.{.{ .class_id = 9305, .new_layout_version = 2, .transform = migrateItem2 }},
 };
@@ -489,7 +489,7 @@ test "online migration: shadow while online, activate atomically" {
     var session = db.session();
     defer session.deinit();
 
-    var ids: [3]jom.Oid = undefined;
+    var ids: [3]zom.Oid = undefined;
     {
         var tx = try session.begin(.read_write);
         defer tx.deinit();

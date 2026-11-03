@@ -1,22 +1,22 @@
-//! remote-monitor — a live terminal dashboard connected to a jom authority.
+//! remote-monitor — a live terminal dashboard connected to a zom authority.
 //!
 //! `zig build run-monitor` spawns an authority with seeded demo data, then
 //! this client subscribes to the change stream and renders a live-updating
-//! dashboard. Open a kanban-web instance (or any jom client) against the
+//! dashboard. Open a kanban-web instance (or any zom client) against the
 //! same database and watch the monitor update in real time.
 //!
-//! Demonstrates (remote mode): jom.Client connection, session
+//! Demonstrates (remote mode): zom.Client connection, session
 //! authentication, change subscription with long-poll, remote reads with
 //! edition-certificate caching, and the notification fan-out.
 
 const std = @import("std");
 const Io = std.Io;
-const jom = @import("jom");
-// Class metadata (`pub const jom`) shadows the module name inside field types.
-const Ref = jom.Ref;
+const zom = @import("zom");
+// Class metadata (`pub const zom`) shadows the module name inside field types.
+const Ref = zom.Ref;
 
 const Customer = struct {
-    pub const jom = .{
+    pub const zom = .{
         .class_id = 22001,
         .layout_version = 1,
         .property_ids = .{ .name = 1, .credit_limit = 2 },
@@ -26,7 +26,7 @@ const Customer = struct {
 };
 
 const Order = struct {
-    pub const jom = .{
+    pub const zom = .{
         .class_id = 22002,
         .layout_version = 1,
         .property_ids = .{ .order_number = 1, .amount = 2, .customer = 3 },
@@ -46,7 +46,7 @@ const Order = struct {
 
 const token = [16]u8{ 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3 };
 
-var client: *jom.Client = undefined;
+var client: *zom.Client = undefined;
 
 pub fn main(init: std.process.Init) !void {
     const io = init.io;
@@ -57,22 +57,22 @@ pub fn main(init: std.process.Init) !void {
     const out = &fw.interface;
 
     // Spin up an authority with seed data for the demo.
-    const db_path = "/tmp/jom-monitor.db";
+    const db_path = "/tmp/zom-monitor.db";
     std.Io.Dir.cwd().deleteFile(io, db_path) catch {};
 
-    const db = try jom.Database.open(std.heap.page_allocator, try std.fmt.allocPrintSentinel(arena, "{s}", .{db_path}, 0), .{});
+    const db = try zom.Database.open(std.heap.page_allocator, try std.fmt.allocPrintSentinel(arena, "{s}", .{db_path}, 0), .{});
     defer db.close();
     try db.registerClass(Customer);
     try db.registerClass(Order);
 
-    const server = try jom.Server.start(std.heap.page_allocator, db, token);
+    const server = try zom.Server.start(std.heap.page_allocator, db, token);
     defer server.stop();
 
     try seedDemoData(db, arena);
     try out.print("authority on :{d} (db: {s})\n", .{ server.port(), db_path });
 
     // Connect and subscribe.
-    client = try jom.Client.connect(std.heap.page_allocator, "127.0.0.1", server.port(), token);
+    client = try zom.Client.connect(std.heap.page_allocator, "127.0.0.1", server.port(), token);
     defer client.close();
     const start = try client.subscribeChanges();
     try out.print("subscribed from sequence {d}\n", .{start});
@@ -83,7 +83,7 @@ pub fn main(init: std.process.Init) !void {
         var committed: std.atomic.Value(u64) = std.atomic.Value(u64).init(0);
     };
     db.notifications.subscribe(.{ .ctx = undefined, .callback = struct {
-        fn cb(_: *anyopaque, n: jom.Notification) void {
+        fn cb(_: *anyopaque, n: zom.Notification) void {
             if (n.kind == .object_changed) _ = Counters.changed.fetchAdd(1, .monotonic);
         }
     }.cb }) catch {};
@@ -119,7 +119,7 @@ pub fn main(init: std.process.Init) !void {
     try out.flush();
 }
 
-fn seedDemoData(db: *jom.Database, arena: std.mem.Allocator) !void {
+fn seedDemoData(db: *zom.Database, arena: std.mem.Allocator) !void {
     var session = db.session();
     defer session.deinit();
     var tx = try session.begin(.read_write);
@@ -128,7 +128,7 @@ fn seedDemoData(db: *jom.Database, arena: std.mem.Allocator) !void {
     const acme = try tx.create(Customer, .{ .name = "Acme Corp", .credit_limit = 50000 });
     const globex = try tx.create(Customer, .{ .name = "Globex", .credit_limit = 25000 });
 
-    const orders = [_]struct { num: i64, amt: f64, cust: jom.Ref(Customer) }{
+    const orders = [_]struct { num: i64, amt: f64, cust: zom.Ref(Customer) }{
         .{ .num = 1001, .amt = 1200.00, .cust = acme },
         .{ .num = 1002, .amt = 340.50, .cust = acme },
         .{ .num = 1003, .amt = 8900.00, .cust = acme },
@@ -148,7 +148,7 @@ fn seedDemoData(db: *jom.Database, arena: std.mem.Allocator) !void {
 fn simulateActivity(arena: std.mem.Allocator) !void {
     // A remote writer commits through a second connection; the monitor
     // sees it via the change stream on the next long-poll.
-    const writer = jom.Client.connect(std.heap.page_allocator, "127.0.0.1", authority_port, token) catch return;
+    const writer = zom.Client.connect(std.heap.page_allocator, "127.0.0.1", authority_port, token) catch return;
     defer writer.close();
     const tx = writer.begin(.read_write) catch return;
     defer _ = tx.abort() catch {};
@@ -183,7 +183,7 @@ fn drawDashboard(out: *Io.Writer, arena: std.mem.Allocator) !void {
     const info = client.stats;
     try out.print(
         \\┌─────────────────────────────────────────────────────────┐
-        \\│  jom remote monitor — live change stream                │
+        \\│  zom remote monitor — live change stream                │
         \\├─────────────────────────────────────────────────────────┤
         \\│  round_trips: {d:>6}    bytes_sent: {d:>8}    bytes_recv: {d:>8} │
         \\│  last_change: {d:>6}    coherent: {s:>5}                    │
@@ -212,7 +212,7 @@ fn drawDashboard(out: *Io.Writer, arena: std.mem.Allocator) !void {
     for (entries) |e| {
         if (!e.present) continue;
         // Decode the name property from the payload (prop id 1 = string).
-        const value = jom.codec.decode(Customer, e.payload, arena) catch continue;
+        const value = zom.codec.decode(Customer, e.payload, arena) catch continue;
         total += value.credit_limit;
         try out.print("    {s:<16} credit_limit: {d:>8}\n", .{ value.name, value.credit_limit });
     }

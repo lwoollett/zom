@@ -3,13 +3,13 @@
 
 const std = @import("std");
 const Io = std.Io;
-const jom = @import("jom");
-// Local alias: class structs declare their own `jom` metadata decl, which
+const zom = @import("zom");
+// Local alias: class structs declare their own `zom` metadata decl, which
 // would shadow the module name inside field types.
-const Ref = jom.Ref;
+const Ref = zom.Ref;
 
 const Customer = struct {
-    pub const jom = .{
+    pub const zom = .{
         .class_id = 1,
         .layout_version = 1,
         .property_ids = .{ .name = 1, .credit_limit = 2 },
@@ -19,7 +19,7 @@ const Customer = struct {
 };
 
 const Order = struct {
-    pub const jom = .{
+    pub const zom = .{
         .class_id = 2,
         .layout_version = 1,
         .property_ids = .{ .order_number = 1, .amount = 2, .customer = 3 },
@@ -32,13 +32,13 @@ const Order = struct {
 pub fn main(init: std.process.Init) !void {
     const arena: std.mem.Allocator = init.arena.allocator();
 
-    // Events are logged to /tmp/jom-demo.db.events.log by default
+    // Events are logged to /tmp/zom-demo.db.events.log by default
     // (Database.open options: .{ .event_log = .off } to disable).
-    const path = try std.fmt.allocPrintSentinel(arena, "/tmp/jom-demo.db", .{}, 0);
+    const path = try std.fmt.allocPrintSentinel(arena, "/tmp/zom-demo.db", .{}, 0);
 
-    var dict_oid: jom.Oid = undefined;
+    var dict_oid: zom.Oid = undefined;
     {
-        const db = try jom.Database.open(arena, path, .{});
+        const db = try zom.Database.open(arena, path, .{});
         defer db.close();
         var session = db.session();
         defer session.deinit();
@@ -64,7 +64,7 @@ pub fn main(init: std.process.Init) !void {
         }
     }
     {
-        const db = try jom.Database.open(arena, path, .{});
+        const db = try zom.Database.open(arena, path, .{});
         defer db.close();
         var session = db.session();
         defer session.deinit();
@@ -77,7 +77,7 @@ pub fn main(init: std.process.Init) !void {
             try tx.get(customer, .credit_limit),
         });
 
-        const orders = jom.DictRef(Order, i64).fromOid(dict_oid);
+        const orders = zom.DictRef(Order, i64).fromOid(dict_oid);
         std.debug.print("orders by number ({d} entries):\n", .{try tx.dictCount(orders)});
         var it = try tx.dictIter(orders);
         while (it.next()) |entry| {

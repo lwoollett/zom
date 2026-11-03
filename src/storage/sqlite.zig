@@ -86,7 +86,7 @@ pub const Conn = struct {
     }
 
     fn logErr(self: Conn) void {
-        std.log.scoped(.jom_sqlite).err("sqlite error: {s}", .{self.errmsg()});
+        std.log.scoped(.zom_sqlite).err("sqlite error: {s}", .{self.errmsg()});
     }
 
     pub fn errmsg(self: Conn) []const u8 {

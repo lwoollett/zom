@@ -4,11 +4,11 @@
 //! dangling-reference rejection.
 
 const std = @import("std");
-const jom = @import("root.zig");
-const Ref = jom.Ref;
+const zom = @import("root.zig");
+const Ref = zom.Ref;
 
 const Customer = struct {
-    pub const jom = .{
+    pub const zom = .{
         .class_id = 7001,
         .layout_version = 1,
         .property_ids = .{ .name = 1, .credit_limit = 2 },
@@ -18,7 +18,7 @@ const Customer = struct {
 };
 
 const Order = struct {
-    pub const jom = .{
+    pub const zom = .{
         .class_id = 7002,
         .layout_version = 1,
         .property_ids = .{ .order_number = 1, .amount = 2, .customer = 3 },
@@ -32,7 +32,7 @@ const Order = struct {
 };
 
 const Part = struct {
-    pub const jom = .{
+    pub const zom = .{
         .class_id = 7003,
         .layout_version = 1,
         .property_ids = .{ .label = 1, .assembly = 2 },
@@ -45,7 +45,7 @@ const Part = struct {
 };
 
 const Node = struct {
-    pub const jom = .{
+    pub const zom = .{
         .class_id = 7005,
         .layout_version = 1,
         .property_ids = .{ .label = 1, .parent = 2 },
@@ -58,7 +58,7 @@ const Node = struct {
 };
 
 const Invoice = struct {
-    pub const jom = .{
+    pub const zom = .{
         .class_id = 7004,
         .layout_version = 1,
         .property_ids = .{ .number = 1, .customer = 2 },
@@ -91,8 +91,8 @@ const TestDb = struct {
     }
 
     /// Opens with all relationship classes registered.
-    fn open(self: *TestDb) !*jom.Database {
-        const db = try jom.Database.open(std.testing.allocator, self.path, .{ .event_log = .off });
+    fn open(self: *TestDb) !*zom.Database {
+        const db = try zom.Database.open(std.testing.allocator, self.path, .{ .event_log = .off });
         errdefer db.close();
         try db.registerClass(Customer);
         try db.registerClass(Order);
@@ -103,7 +103,7 @@ const TestDb = struct {
     }
 };
 
-fn expectCommitted(result: jom.CommitResult) !u64 {
+fn expectCommitted(result: zom.CommitResult) !u64 {
     return switch (result) {
         .committed => |info| info.commit_sequence,
         .conflict => |c| blk: {
@@ -117,8 +117,8 @@ test "T-11 assign child to parent: both endpoints agree after commit" {
     var tdb = try TestDb.init();
     defer tdb.deinit();
 
-    var c_oid: jom.Oid = undefined;
-    var o_oid: jom.Oid = undefined;
+    var c_oid: zom.Oid = undefined;
+    var o_oid: zom.Oid = undefined;
     {
         const db = try tdb.open();
         defer db.close();
@@ -167,9 +167,9 @@ test "T-12 reparent multiple times: only final inverse membership remains" {
     var session = db.session();
     defer session.deinit();
 
-    var a_oid: jom.Oid = undefined;
-    var b_oid: jom.Oid = undefined;
-    var o_oid: jom.Oid = undefined;
+    var a_oid: zom.Oid = undefined;
+    var b_oid: zom.Oid = undefined;
+    var o_oid: zom.Oid = undefined;
     {
         var tx = try session.begin(.read_write);
         defer tx.deinit();
@@ -216,9 +216,9 @@ test "T-16 abort after inverse maintenance: no relationship side effects persist
     var session = db.session();
     defer session.deinit();
 
-    var a_oid: jom.Oid = undefined;
-    var b_oid: jom.Oid = undefined;
-    var o_oid: jom.Oid = undefined;
+    var a_oid: zom.Oid = undefined;
+    var b_oid: zom.Oid = undefined;
+    var o_oid: zom.Oid = undefined;
     {
         var tx = try session.begin(.read_write);
         defer tx.deinit();
@@ -256,9 +256,9 @@ test "inverse read conflicts with concurrent reference change" {
     var session = db.session();
     defer session.deinit();
 
-    var a_oid: jom.Oid = undefined;
-    var b_oid: jom.Oid = undefined;
-    var o_oid: jom.Oid = undefined;
+    var a_oid: zom.Oid = undefined;
+    var b_oid: zom.Oid = undefined;
+    var o_oid: zom.Oid = undefined;
     {
         var tx = try session.begin(.read_write);
         defer tx.deinit();
@@ -285,7 +285,7 @@ test "inverse read conflicts with concurrent reference change" {
         _ = try tx_y.create(Customer, .{ .name = "Y", .credit_limit = 0 });
         const result = try tx_y.commit();
         switch (result) {
-            .conflict => |c| try std.testing.expectEqual(jom.ConflictKind.reference_conflict, c.kind),
+            .conflict => |c| try std.testing.expectEqual(zom.ConflictKind.reference_conflict, c.kind),
             .committed => return error.TestExpectedConflict,
         }
     }
@@ -300,8 +300,8 @@ test "nullify: deleting the target clears optional references" {
     var session = db.session();
     defer session.deinit();
 
-    var c_oid: jom.Oid = undefined;
-    var o_oid: jom.Oid = undefined;
+    var c_oid: zom.Oid = undefined;
+    var o_oid: zom.Oid = undefined;
     {
         var tx = try session.begin(.read_write);
         defer tx.deinit();
@@ -335,7 +335,7 @@ test "T-19 restrict: deleting a referenced target is rejected" {
     var session = db.session();
     defer session.deinit();
 
-    var c_oid: jom.Oid = undefined;
+    var c_oid: zom.Oid = undefined;
     {
         var tx = try session.begin(.read_write);
         defer tx.deinit();
@@ -367,9 +367,9 @@ test "T-17 cascade: deleting the owner deletes children atomically" {
     var session = db.session();
     defer session.deinit();
 
-    var asm_oid: jom.Oid = undefined;
-    var p1_oid: jom.Oid = undefined;
-    var p2_oid: jom.Oid = undefined;
+    var asm_oid: zom.Oid = undefined;
+    var p1_oid: zom.Oid = undefined;
+    var p2_oid: zom.Oid = undefined;
     {
         var tx = try session.begin(.read_write);
         defer tx.deinit();
@@ -405,8 +405,8 @@ test "cascade is atomic: a mid-cascade failure leaves nothing deleted" {
     var session = db.session();
     defer session.deinit();
 
-    var asm_oid: jom.Oid = undefined;
-    var p1_oid: jom.Oid = undefined;
+    var asm_oid: zom.Oid = undefined;
+    var p1_oid: zom.Oid = undefined;
     {
         var tx = try session.begin(.read_write);
         defer tx.deinit();
@@ -443,8 +443,8 @@ test "T-18 ownership cycle is rejected" {
     var session = db.session();
     defer session.deinit();
 
-    var x_oid: jom.Oid = undefined;
-    var y_oid: jom.Oid = undefined;
+    var x_oid: zom.Oid = undefined;
+    var y_oid: zom.Oid = undefined;
     {
         var tx = try session.begin(.read_write);
         defer tx.deinit();
@@ -495,7 +495,7 @@ test "one-to-one: a second reference to the same target is rejected at commit" {
     var session = db.session();
     defer session.deinit();
 
-    var c_oid: jom.Oid = undefined;
+    var c_oid: zom.Oid = undefined;
     {
         var tx = try session.begin(.read_write);
         defer tx.deinit();
@@ -510,7 +510,7 @@ test "one-to-one: a second reference to the same target is rejected at commit" {
         _ = try tx.create(Invoice, .{ .number = 2, .customer = Ref(Customer).fromOid(c_oid) });
         const result = try tx.commit();
         switch (result) {
-            .conflict => |cf| try std.testing.expectEqual(jom.ConflictKind.duplicate_key, cf.kind),
+            .conflict => |cf| try std.testing.expectEqual(zom.ConflictKind.duplicate_key, cf.kind),
             .committed => return error.TestExpectedConflict,
         }
     }
@@ -545,9 +545,9 @@ test "cascade limit is enforced" {
     var session = db.session();
     defer session.deinit();
 
-    var asm_oid: jom.Oid = undefined;
-    var p1_oid: jom.Oid = undefined;
-    var p2_oid: jom.Oid = undefined;
+    var asm_oid: zom.Oid = undefined;
+    var p1_oid: zom.Oid = undefined;
+    var p2_oid: zom.Oid = undefined;
     {
         // Default limits allow building the ownership graph.
         var tx = try session.begin(.read_write);

@@ -3,11 +3,11 @@
 //! (T-28), and consistent backup/restore (T-29).
 
 const std = @import("std");
-const jom = @import("root.zig");
-const Ref = jom.Ref;
+const zom = @import("root.zig");
+const Ref = zom.Ref;
 
 const Customer = struct {
-    pub const jom = .{
+    pub const zom = .{
         .class_id = 8001,
         .layout_version = 1,
         .property_ids = .{ .name = 1, .credit_limit = 2 },
@@ -17,7 +17,7 @@ const Customer = struct {
 };
 
 const Order = struct {
-    pub const jom = .{
+    pub const zom = .{
         .class_id = 8002,
         .layout_version = 1,
         .property_ids = .{ .order_number = 1, .amount = 2, .customer = 3 },
@@ -36,7 +36,7 @@ const Order = struct {
 };
 
 const ItemV1 = struct {
-    pub const jom = .{
+    pub const zom = .{
         .class_id = 8003,
         .layout_version = 1,
         .property_ids = .{ .a = 1 },
@@ -45,7 +45,7 @@ const ItemV1 = struct {
 };
 
 const ItemV2 = struct {
-    pub const jom = .{
+    pub const zom = .{
         .class_id = 8003,
         .layout_version = 2,
         .property_ids = .{ .a = 1, .b = 2 },
@@ -74,8 +74,8 @@ const TestDb = struct {
         self.tmp.cleanup();
     }
 
-    fn open(self: *TestDb) !*jom.Database {
-        const db = try jom.Database.open(std.testing.allocator, self.path, .{ .event_log = .off });
+    fn open(self: *TestDb) !*zom.Database {
+        const db = try zom.Database.open(std.testing.allocator, self.path, .{ .event_log = .off });
         errdefer db.close();
         try db.registerClass(Customer);
         try db.registerClass(Order);
@@ -83,7 +83,7 @@ const TestDb = struct {
     }
 };
 
-fn expectCommitted(result: jom.CommitResult) !u64 {
+fn expectCommitted(result: zom.CommitResult) !u64 {
     return switch (result) {
         .committed => |info| info.commit_sequence,
         .conflict => |c| blk: {
@@ -106,8 +106,8 @@ test "T-13 change indexed member key: old entry gone, new key resolves" {
     var session = db.session();
     defer session.deinit();
 
-    var c_oid: jom.Oid = undefined;
-    var o_oid: jom.Oid = undefined;
+    var c_oid: zom.Oid = undefined;
+    var o_oid: zom.Oid = undefined;
     {
         var tx = try session.begin(.read_write);
         defer tx.deinit();
@@ -160,7 +160,7 @@ test "member-key uniqueness: duplicate final keys rejected, swap-in-txn allowed"
     var session = db.session();
     defer session.deinit();
 
-    var c_oid: jom.Oid = undefined;
+    var c_oid: zom.Oid = undefined;
     {
         var tx = try session.begin(.read_write);
         defer tx.deinit();
@@ -177,7 +177,7 @@ test "member-key uniqueness: duplicate final keys rejected, swap-in-txn allowed"
         _ = try tx.create(Order, .{ .order_number = 7, .amount = 2, .customer = c });
         const result = try tx.commit();
         switch (result) {
-            .conflict => |cf| try std.testing.expectEqual(jom.ConflictKind.duplicate_key, cf.kind),
+            .conflict => |cf| try std.testing.expectEqual(zom.ConflictKind.duplicate_key, cf.kind),
             .committed => return error.TestExpectedConflict,
         }
     }
@@ -203,8 +203,8 @@ test "member-key read conflicts with concurrent rekey" {
     var session = db.session();
     defer session.deinit();
 
-    var c_oid: jom.Oid = undefined;
-    var o_oid: jom.Oid = undefined;
+    var c_oid: zom.Oid = undefined;
+    var o_oid: zom.Oid = undefined;
     {
         var tx = try session.begin(.read_write);
         defer tx.deinit();
@@ -302,11 +302,11 @@ test "inspection reports database state" {
 // ---------------------------------------------------------------------------
 
 fn migrateItemV1toV2(alloc: std.mem.Allocator, old_payload: []const u8) anyerror![]const u8 {
-    const jom_codec = @import("root.zig").codec;
-    const old = try jom_codec.decode(ItemV1, old_payload, alloc);
+    const zom_codec = @import("root.zig").codec;
+    const old = try zom_codec.decode(ItemV1, old_payload, alloc);
     const new_value = ItemV2{ .a = old.a, .b = old.a * 10 };
     var buf: std.ArrayList(u8) = .empty;
-    try jom_codec.encode(ItemV2, alloc, &new_value, &buf);
+    try zom_codec.encode(ItemV2, alloc, &new_value, &buf);
     return buf.items;
 }
 
@@ -314,12 +314,12 @@ test "T-27 migration: transform + epoch bump, crash leaves old schema" {
     var tdb = try TestDb.init();
     defer tdb.deinit();
 
-    const db = try jom.Database.open(std.testing.allocator, tdb.path, .{ .event_log = .off });
+    const db = try zom.Database.open(std.testing.allocator, tdb.path, .{ .event_log = .off });
     defer db.close();
     var session = db.session();
     defer session.deinit();
 
-    var item_oid: jom.Oid = undefined;
+    var item_oid: zom.Oid = undefined;
     {
         var tx = try session.begin(.read_write);
         defer tx.deinit();
@@ -398,7 +398,7 @@ test "T-28 certifier: healthy database passes, corruption is detected" {
     {
         // Corrupt a derived dictionary entry out-of-band: the certifier
         // must detect the malformed (non-int-width) key.
-        var raw = try jom.sqlite.Conn.open(tdb.path);
+        var raw = try zom.sqlite.Conn.open(tdb.path);
         defer raw.close();
         try raw.exec("UPDATE collection_entries SET key = X'0102' WHERE collection_serial = (SELECT max(serial) FROM collections);");
 
@@ -415,7 +415,7 @@ test "T-28 certifier: healthy database passes, corruption is detected" {
     }
     {
         // Remove an authoritative edge row: payload agreement breaks.
-        var raw = try jom.sqlite.Conn.open(tdb.path);
+        var raw = try zom.sqlite.Conn.open(tdb.path);
         defer raw.close();
         try raw.exec("DELETE FROM reference_edges WHERE to_serial = (SELECT max(serial) FROM objects WHERE class_id = 8001);");
 
@@ -432,7 +432,7 @@ test "T-28 certifier: healthy database passes, corruption is detected" {
     }
     {
         // Fabricate an edge to a nonexistent target: dangling reference.
-        var raw = try jom.sqlite.Conn.open(tdb.path);
+        var raw = try zom.sqlite.Conn.open(tdb.path);
         defer raw.close();
         try raw.exec(
             \\INSERT INTO reference_edges(from_serial, property_id, to_serial, relationship_id)
@@ -467,8 +467,8 @@ test "T-29 backup under an open snapshot, restore yields coherent database" {
     );
     defer std.testing.allocator.free(backup_path);
 
-    var first_oid: jom.Oid = undefined;
-    var second_oid: jom.Oid = undefined;
+    var first_oid: zom.Oid = undefined;
+    var second_oid: zom.Oid = undefined;
     {
         const db = try tdb.open();
         defer db.close();
@@ -504,7 +504,7 @@ test "T-29 backup under an open snapshot, restore yields coherent database" {
         var buf: [1 << 20]u8 = undefined;
         const bytes = try cwd.readFile(io, backup_path, &buf);
 
-        const db_copy = try jom.Database.open(std.testing.allocator, tdb.path, .{ .event_log = .off });
+        const db_copy = try zom.Database.open(std.testing.allocator, tdb.path, .{ .event_log = .off });
         db_copy.close();
 
         cwd.deleteFile(io, tdb.path) catch {};
@@ -532,8 +532,8 @@ test "member-key index: rebuilt on restart, certifier verifies both directions" 
     var tdb = try TestDb.init();
     defer tdb.deinit();
 
-    var c_oid: jom.Oid = undefined;
-    var o_oid: jom.Oid = undefined;
+    var c_oid: zom.Oid = undefined;
+    var o_oid: zom.Oid = undefined;
     {
         const db = try tdb.open();
         defer db.close();
@@ -570,7 +570,7 @@ test "member-key index: rebuilt on restart, certifier verifies both directions" 
         // open) is detected by the certifier in both directions.
         const db = try tdb.open();
         defer db.close();
-        var raw = try jom.sqlite.Conn.open(tdb.path);
+        var raw = try zom.sqlite.Conn.open(tdb.path);
         defer raw.close();
         try raw.exec("DELETE FROM member_key_index;");
         var report = try db.certify(std.testing.allocator);

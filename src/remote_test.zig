@@ -7,10 +7,10 @@
 //! replay, and abandoned-transaction cleanup on disconnect.
 
 const std = @import("std");
-const jom = @import("root.zig");
+const zom = @import("root.zig");
 
 const Customer = struct {
-    pub const jom = .{
+    pub const zom = .{
         .class_id = 9001,
         .layout_version = 1,
         .property_ids = .{ .name = 1, .credit_limit = 2 },
@@ -27,12 +27,12 @@ const token = [16]u8{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16 };
 fn encodeCustomer(alloc: std.mem.Allocator, name: []const u8, credit: i64) ![]const u8 {
     var value = Customer{ .name = name, .credit_limit = credit };
     var buf: std.ArrayList(u8) = .empty;
-    try jom.codec.encode(Customer, alloc, &value, &buf);
+    try zom.codec.encode(Customer, alloc, &value, &buf);
     return buf.items;
 }
 
 fn decodeCustomer(alloc: std.mem.Allocator, payload: []const u8) !Customer {
-    return try jom.codec.decode(Customer, payload, alloc);
+    return try zom.codec.decode(Customer, payload, alloc);
 }
 
 // ---------------------------------------------------------------------------
@@ -48,7 +48,7 @@ const Backend = struct {
     readFn: *const fn (*anyopaque, u64, u64) anyerror!ReadResult,
     updateFn: *const fn (*anyopaque, u64, u64, []const u8) anyerror!void,
     deleteFn: *const fn (*anyopaque, u64, u64) anyerror!void,
-    commitFn: *const fn (*anyopaque, u64, ?jom.RequestKey) anyerror!jom.CommitResult,
+    commitFn: *const fn (*anyopaque, u64, ?zom.RequestKey) anyerror!zom.CommitResult,
     abortFn: *const fn (*anyopaque, u64) anyerror!void,
 
     fn begin(self: Backend, read_write: bool) !u64 {
@@ -66,7 +66,7 @@ const Backend = struct {
     fn delete(self: Backend, txn: u64, serial: u64) !void {
         return self.deleteFn(self.ctx, txn, serial);
     }
-    fn commit(self: Backend, txn: u64, key: ?jom.RequestKey) !jom.CommitResult {
+    fn commit(self: Backend, txn: u64, key: ?zom.RequestKey) !zom.CommitResult {
         return self.commitFn(self.ctx, txn, key);
     }
     fn abort(self: Backend, txn: u64) !void {
@@ -78,8 +78,8 @@ const Backend = struct {
 
 const EmbeddedCtx = struct {
     arena_state: std.heap.ArenaAllocator,
-    db: *jom.Database,
-    txns: std.AutoHashMapUnmanaged(u64, *jom.Transaction) = .empty,
+    db: *zom.Database,
+    txns: std.AutoHashMapUnmanaged(u64, *zom.Transaction) = .empty,
     next_txn: u64 = 1,
 
     fn backend(self: *EmbeddedCtx) Backend {
@@ -108,16 +108,16 @@ const EmbeddedCtx = struct {
 
     fn eBegin(ctx: *anyopaque, read_write: bool) anyerror!u64 {
         const self: *EmbeddedCtx = @ptrCast(@alignCast(ctx));
-        const tx = try std.testing.allocator.create(jom.Transaction);
+        const tx = try std.testing.allocator.create(zom.Transaction);
         errdefer std.testing.allocator.destroy(tx);
-        tx.* = try jom.Transaction.beginUnowned(self.db, if (read_write) .read_write else .read_only);
+        tx.* = try zom.Transaction.beginUnowned(self.db, if (read_write) .read_write else .read_only);
         const id = self.next_txn;
         self.next_txn += 1;
         try self.txns.put(self.arena_state.allocator(), id, tx);
         return id;
     }
 
-    fn txFor(self: *EmbeddedCtx, id: u64) !*jom.Transaction {
+    fn txFor(self: *EmbeddedCtx, id: u64) !*zom.Transaction {
         return self.txns.get(id) orelse error.TransactionClosed;
     }
 
@@ -142,7 +142,7 @@ const EmbeddedCtx = struct {
         try (try self.txFor(txn)).deleteBySerial(serial);
     }
 
-    fn eCommit(ctx: *anyopaque, txn: u64, key: ?jom.RequestKey) anyerror!jom.CommitResult {
+    fn eCommit(ctx: *anyopaque, txn: u64, key: ?zom.RequestKey) anyerror!zom.CommitResult {
         const self: *EmbeddedCtx = @ptrCast(@alignCast(ctx));
         const tx = try self.txFor(txn);
         if (key) |k| try tx.setRequestKey(k);
@@ -166,8 +166,8 @@ const EmbeddedCtx = struct {
 // Remote backend ------------------------------------------------------------
 
 const RemoteCtx = struct {
-    client: *jom.Client,
-    txns: std.AutoHashMapUnmanaged(u64, jom.Client.RemoteTxn) = .empty,
+    client: *zom.Client,
+    txns: std.AutoHashMapUnmanaged(u64, zom.Client.RemoteTxn) = .empty,
 
     fn backend(self: *RemoteCtx) Backend {
         return .{
@@ -193,7 +193,7 @@ const RemoteCtx = struct {
         return tx.txn_id;
     }
 
-    fn txFor(self: *RemoteCtx, id: u64) !jom.Client.RemoteTxn {
+    fn txFor(self: *RemoteCtx, id: u64) !zom.Client.RemoteTxn {
         return self.txns.get(id) orelse error.TransactionClosed;
     }
 
@@ -218,7 +218,7 @@ const RemoteCtx = struct {
         try (try self.txFor(txn)).delete(serial);
     }
 
-    fn rCommit(ctx: *anyopaque, txn: u64, key: ?jom.RequestKey) anyerror!jom.CommitResult {
+    fn rCommit(ctx: *anyopaque, txn: u64, key: ?zom.RequestKey) anyerror!zom.CommitResult {
         const self: *RemoteCtx = @ptrCast(@alignCast(ctx));
         const result = try (try self.txFor(txn)).commit(key);
         _ = self.txns.remove(txn);
@@ -236,7 +236,7 @@ const RemoteCtx = struct {
 // Semantic core: the SAME suite against both backends (P2 exit criterion)
 // ---------------------------------------------------------------------------
 
-fn expectCommittedSeq(result: jom.CommitResult) !u64 {
+fn expectCommittedSeq(result: zom.CommitResult) !u64 {
     return switch (result) {
         .committed => |c| c.commit_sequence,
         .conflict => |c| blk: {
@@ -294,7 +294,7 @@ fn semanticCore(b: Backend, arena: std.mem.Allocator) !void {
         try b.update(tx_b, serial, try encodeCustomer(arena, "B", 2));
         const result = try b.commit(tx_b, null);
         switch (result) {
-            .conflict => |c| try std.testing.expectEqual(jom.ConflictKind.edition_mismatch, c.kind),
+            .conflict => |c| try std.testing.expectEqual(zom.ConflictKind.edition_mismatch, c.kind),
             .committed => return error.TestExpectedConflict,
         }
     }
@@ -328,7 +328,7 @@ test "embedded runtime passes the remote semantic core" {
     defer std.testing.allocator.free(path);
     defer tmp.cleanup();
 
-    const db = try jom.Database.open(std.testing.allocator, path, .{ .event_log = .off });
+    const db = try zom.Database.open(std.testing.allocator, path, .{ .event_log = .off });
     defer db.close();
 
     var ctx = EmbeddedCtx{ .arena_state = std.heap.ArenaAllocator.init(std.testing.allocator), .db = db };
@@ -343,15 +343,15 @@ test "embedded runtime passes the remote semantic core" {
 const Env = struct {
     path: [:0]u8,
     tmp: std.testing.TmpDir,
-    db: *jom.Database,
-    server: *jom.Server,
+    db: *zom.Database,
+    server: *zom.Server,
 
     fn init() !Env {
         const tmp = std.testing.tmpDir(.{});
         const path = try std.fmt.allocPrintSentinel(std.testing.allocator, ".zig-cache/tmp/{s}/t.db", .{tmp.sub_path}, 0);
-        const db = try jom.Database.open(std.testing.allocator, path, .{ .event_log = .off });
+        const db = try zom.Database.open(std.testing.allocator, path, .{ .event_log = .off });
         errdefer db.close();
-        const server = try jom.Server.start(std.testing.allocator, db, token);
+        const server = try zom.Server.start(std.testing.allocator, db, token);
         return .{ .path = path, .tmp = tmp, .db = db, .server = server };
     }
 
@@ -362,8 +362,8 @@ const Env = struct {
         self.tmp.cleanup();
     }
 
-    fn client(self: *Env) !*jom.Client {
-        return jom.Client.connect(std.testing.allocator, "127.0.0.1", self.server.port(), token);
+    fn client(self: *Env) !*zom.Client {
+        return zom.Client.connect(std.testing.allocator, "127.0.0.1", self.server.port(), token);
     }
 };
 
@@ -388,7 +388,7 @@ test "authentication: wrong token is rejected" {
     bad[0] = bad[0] +% 1;
     try std.testing.expectError(
         error.PermissionDenied,
-        jom.Client.connect(std.testing.allocator, "127.0.0.1", env.server.port(), bad),
+        zom.Client.connect(std.testing.allocator, "127.0.0.1", env.server.port(), bad),
     );
 }
 
@@ -444,7 +444,7 @@ test "INV-13: lost commit response resolves via durable outcome" {
     const c = try env.client();
     defer c.close();
 
-    const key = jom.RequestKey{
+    const key = zom.RequestKey{
         .client_id = @splat(0xE1),
         .request_id = @splat(0x01),
         .request_seq = 1,

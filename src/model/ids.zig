@@ -40,7 +40,7 @@ pub fn Ref(comptime T: type) type {
         oid: Oid,
 
         /// Marker used by the codec to recognise reference-typed fields.
-        pub const jom_ref_target = T;
+        pub const zom_ref_target = T;
 
         const Self = @This();
 
@@ -64,14 +64,14 @@ pub const transient_serial_base: u64 = 1 << 63;
 
 /// Typed handle to a session-local transient object of class `T`.
 ///
-/// Deliberately does NOT carry a `jom_ref_target` marker, so it can never
+/// Deliberately does NOT carry a `zom_ref_target` marker, so it can never
 /// be passed where a persistent `Ref` is expected — the type system rejects
 /// persistent-to-transient references at compile time (T-05).
 pub fn TransientRef(comptime T: type) type {
     return struct {
         serial: u64,
 
-        pub const jom_transient_target = T;
+        pub const zom_transient_target = T;
     };
 }
 
@@ -79,5 +79,5 @@ pub fn TransientRef(comptime T: type) type {
 pub fn isRefType(comptime T: type) bool {
     const info = @typeInfo(T);
     if (info != .@"struct") return false;
-    return @hasDecl(T, "jom_ref_target") and @TypeOf(T.jom_ref_target) == type;
+    return @hasDecl(T, "zom_ref_target") and @TypeOf(T.zom_ref_target) == type;
 }

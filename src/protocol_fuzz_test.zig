@@ -5,8 +5,8 @@
 //! out-of-bounds access, fabricated values, or process death.
 
 const std = @import("std");
-const jom = @import("root.zig");
-const protocol = jom.protocol;
+const zom = @import("root.zig");
+const protocol = zom.protocol;
 
 fn expectRejects(bytes: []const u8) !void {
     var dec = protocol.Decoder.init(bytes);
@@ -111,7 +111,7 @@ test "protocol: random bytes never crash the decoders" {
 
 test "protocol: conflict code mapping covers every conflict kind" {
     // Every runtime ConflictKind must map to a wire code and back losslessly.
-    const kinds = [_]jom.ConflictKind{
+    const kinds = [_]zom.ConflictKind{
         .edition_mismatch,
         .absence_violated,
         .concurrent_delete,
@@ -138,15 +138,15 @@ test "server: garbage frames produce structured errors, not crashes" {
     defer std.testing.allocator.free(path);
     defer tmp.cleanup();
 
-    const db = try jom.Database.open(std.testing.allocator, path, .{ .event_log = .off });
+    const db = try zom.Database.open(std.testing.allocator, path, .{ .event_log = .off });
     defer db.close();
-    const server = try jom.Server.start(std.testing.allocator, db, @splat(9));
+    const server = try zom.Server.start(std.testing.allocator, db, @splat(9));
     defer server.stop();
 
     // A client that sends garbage: connect, send random bytes as frames,
     // and read whatever error frame comes back — the server must survive
     // and keep serving.
-    const conn = try jom.net.Conn.open("127.0.0.1", server.port());
+    const conn = try zom.net.Conn.open("127.0.0.1", server.port());
     defer conn.close();
 
     var prng = std.Random.DefaultPrng.init(0xBadF00d);
@@ -174,7 +174,7 @@ test "server: garbage frames produce structured errors, not crashes" {
     }
 
     // The authority still serves a normal client afterwards.
-    const c = try jom.Client.connect(std.testing.allocator, "127.0.0.1", server.port(), @splat(9));
+    const c = try zom.Client.connect(std.testing.allocator, "127.0.0.1", server.port(), @splat(9));
     defer c.close();
     const start = try c.subscribeChanges();
     try std.testing.expect(start >= 0);

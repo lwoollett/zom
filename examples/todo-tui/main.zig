@@ -1,4 +1,4 @@
-//! todo-tui — an interactive terminal task manager on the jom runtime.
+//! todo-tui — an interactive terminal task manager on the zom runtime.
 //!
 //! Demonstrates (embedded mode): typed classes, cascade deletion,
 //! member-key dictionaries, transactions, freeze, roots, and the event
@@ -6,15 +6,15 @@
 
 const std = @import("std");
 const Io = std.Io;
-const jom = @import("jom");
-const Ref = jom.Ref;
+const zom = @import("zom");
+const Ref = zom.Ref;
 
 // ---------------------------------------------------------------------------
 // Model: Project owns Tasks (cascade); tasks indexed by priority.
 // ---------------------------------------------------------------------------
 
 const Project = struct {
-    pub const jom = .{
+    pub const zom = .{
         .class_id = 20001,
         .layout_version = 1,
         .property_ids = .{ .name = 1, .created_ms = 2 },
@@ -24,7 +24,7 @@ const Project = struct {
 };
 
 const Task = struct {
-    pub const jom = .{
+    pub const zom = .{
         .class_id = 20002,
         .layout_version = 1,
         .property_ids = .{ .title = 1, .priority = 2, .done = 3, .project = 4 },
@@ -47,8 +47,8 @@ const App = struct {
     alloc: std.mem.Allocator,
     io: Io,
     out: *Io.Writer,
-    db: *jom.Database,
-    session: jom.Session,
+    db: *zom.Database,
+    session: zom.Session,
     db_path: [:0]const u8,
 };
 
@@ -58,7 +58,7 @@ pub fn main(init: std.process.Init) !void {
     const home = homeDir(arena) catch "/tmp";
     const db_path = try std.fmt.allocPrintSentinel(arena, "{s}/.todo-tui.db", .{home}, 0);
 
-    const db = try jom.Database.open(std.heap.page_allocator, db_path, .{});
+    const db = try zom.Database.open(std.heap.page_allocator, db_path, .{});
     defer db.close();
     try db.registerClass(Project);
     try db.registerClass(Task);
@@ -151,7 +151,7 @@ fn homeDir(alloc: std.mem.Allocator) ![]const u8 {
 fn printBanner(out: *Io.Writer, app: *App) !void {
     try out.print(
         \\╔══════════════════════════════════════════════╗
-        \\║  todo-tui — jom managed-object task manager  ║
+        \\║  todo-tui — zom managed-object task manager  ║
         \\╚══════════════════════════════════════════════╝
         \\
     , .{});
@@ -180,7 +180,7 @@ fn cmdNewProject(app: *App, name: []const u8) !void {
     if (name.len == 0) return app.out.print("usage: new <name>\n", .{});
     var tx = try app.session.begin(.read_write);
     defer tx.deinit();
-    const now: i64 = @intCast(@divTrunc(jom.monotonicNanos(), std.time.ns_per_ms));
+    const now: i64 = @intCast(@divTrunc(zom.monotonicNanos(), std.time.ns_per_ms));
     const p = try tx.create(Project, .{ .name = try tx_alloc(app, tx, name), .created_ms = now });
     try tx.setRoot("last-project", p);
     const seq = switch (try tx.commit()) {

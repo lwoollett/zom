@@ -1,22 +1,22 @@
-//! kanban-web — a single-binary web kanban board on the jom runtime.
+//! kanban-web — a single-binary web kanban board on the zom runtime.
 //!
 //! Run `zig build run-kanban` and open http://127.0.0.1:8787 — the binary
-//! serves the embedded HTML UI and a small JSON API backed by a jom
+//! serves the embedded HTML UI and a small JSON API backed by a zom
 //! database. Multiple browser tabs see each other's moves (refresh or
 //! poll). Demonstrates: persistent collections (dictionary per column),
 //! typed classes, transactions, and the change stream for live updates.
 
 const std = @import("std");
 const Io = std.Io;
-const jom = @import("jom");
-const Ref = jom.Ref;
+const zom = @import("zom");
+const Ref = zom.Ref;
 
 // ---------------------------------------------------------------------------
 // Model
 // ---------------------------------------------------------------------------
 
 const Card = struct {
-    pub const jom = .{
+    pub const zom = .{
         .class_id = 21001,
         .layout_version = 1,
         .property_ids = .{ .title = 1, .position = 2 },
@@ -31,9 +31,9 @@ const columns = [_][]const u8{ "todo", "doing", "done" };
 // Database state
 // ---------------------------------------------------------------------------
 
-var db: *jom.Database = undefined;
-var session: jom.Session = undefined;
-var dicts: [columns.len]jom.Oid = undefined;
+var db: *zom.Database = undefined;
+var session: zom.Session = undefined;
+var dicts: [columns.len]zom.Oid = undefined;
 var next_pos: i64 = 1;
 
 fn setupDatabase() !void {
@@ -60,10 +60,10 @@ fn columnIndex(name: []const u8) ?usize {
 
 // ---------------------------------------------------------------------------
 // Minimal HTTP server (blocking, thread per connection — same model as
-// jom.Server)
+// zom.Server)
 // ---------------------------------------------------------------------------
 
-const http = @import("jom").net;
+const http = @import("zom").net;
 
 fn handleRequest(conn: http.Conn, arena: std.mem.Allocator) !void {
     var buf: [8192]u8 = undefined;
@@ -226,7 +226,7 @@ fn boardJson(alloc: std.mem.Allocator) ![]const u8 {
         try out.appendSlice(alloc, col);
         try out.appendSlice(alloc, "\",\"cards\":[");
 
-        var it = try tx.dictIter(jom.DictRef(Card, []const u8).fromOid(dicts[ci]));
+        var it = try tx.dictIter(zom.DictRef(Card, []const u8).fromOid(dicts[ci]));
         var first = true;
         while (it.next()) |entry| {
             if (!first) try out.append(alloc, ',');
@@ -255,11 +255,11 @@ fn handleMove(conn: http.Conn, alloc: std.mem.Allocator, body: []const u8) !void
 
     // Find the card in any column, remove it, and add to the target.
     for (columns, 0..) |_, fi| {
-        const from = jom.DictRef(Card, []const u8).fromOid(dicts[fi]);
+        const from = zom.DictRef(Card, []const u8).fromOid(dicts[fi]);
         const found = try tx.dictGet(from, title);
         if (found) |card| {
             try tx.dictRemove(from, title);
-            try tx.dictPut(jom.DictRef(Card, []const u8).fromOid(dicts[to_idx]), title, card);
+            try tx.dictPut(zom.DictRef(Card, []const u8).fromOid(dicts[to_idx]), title, card);
             _ = tx.commit() catch {
                 return respondStatus(conn, 409, "conflict");
             };
@@ -279,7 +279,7 @@ fn handleAdd(conn: http.Conn, alloc: std.mem.Allocator, body: []const u8) !void 
 
     const card = try tx.create(Card, .{ .title = title, .position = next_pos });
     next_pos += 1;
-    try tx.dictPut(jom.DictRef(Card, []const u8).fromOid(dicts[col_idx]), title, card);
+    try tx.dictPut(zom.DictRef(Card, []const u8).fromOid(dicts[col_idx]), title, card);
     _ = tx.commit() catch {
         return respondStatus(conn, 409, "conflict");
     };
@@ -294,7 +294,7 @@ const ui_html =
     \\<!DOCTYPE html>
     \\<html>
     \\<head>
-    \\<title>jom kanban</title>
+    \\<title>zom kanban</title>
     \\<style>
     \\* { margin:0; padding:0; box-sizing:border-box; }
     \\body { font-family: -apple-system, sans-serif; background:#0f1117; color:#e0e0e0; min-height:100vh; padding:24px; }
@@ -316,7 +316,7 @@ const ui_html =
     \\</style>
     \\</head>
     \\<body>
-    \\<h1>kanban — powered by jom</h1>
+    \\<h1>kanban — powered by zom</h1>
     \\<p class="sub">persistent dictionaries · transactions · change stream · <code>zig build run-kanban</code></p>
     \\
     \\<div id="add-form">
@@ -384,10 +384,10 @@ pub fn main(init: std.process.Init) !void {
 
     const home = std.c.getenv("HOME");
     const home_slice = if (home) |h| std.mem.sliceTo(h, 0) else "/tmp";
-    const db_path = try std.fmt.allocPrintSentinel(std.heap.page_allocator, "{s}/.kanban-jom.db", .{home_slice}, 0);
+    const db_path = try std.fmt.allocPrintSentinel(std.heap.page_allocator, "{s}/.kanban-zom.db", .{home_slice}, 0);
     defer std.heap.page_allocator.free(db_path);
 
-    db = try jom.Database.open(std.heap.page_allocator, db_path, .{ .event_log = .default });
+    db = try zom.Database.open(std.heap.page_allocator, db_path, .{ .event_log = .default });
     defer db.close();
     session = db.session();
     defer session.deinit();
