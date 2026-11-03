@@ -19,30 +19,43 @@ PASSED = italic secondary. No pills, no capsules, no card borders.
 
 ## Type
 
-- Display/serif: `"Iowan Old Style", "Palatino Linotype", Palatino, Georgia, serif` — masthead, titles, big prices. System stack on purpose: the board ships inside a single offline binary; no web fonts.
+- Display/serif: `"Iowan Old Style", "Palatino Linotype", Palatino, Georgia, serif` — masthead, titles, big prices. System stack on purpose: the board ships inside a single offline binary; no web fonts. Lot numerals use oldstyle figures (`oldstyle-nums`), the catalog voice.
 - Mono (`"SF Mono", ui-monospace, Menlo, Consolas`): the money ledger and the live line only — measurement data.
 - Lot numbers are Roman numerals (`LOT I`, `LOT II` …) set large in the serif; terminals render the same numerals (`ui.toRoman`).
 
 ## Structure
 
-- Masthead: `HAMMER` letterspaced caps + italic tagline; right-aligned live line (`live · N changes` — N counts observed changed polls, honest client-side).
+- Masthead: `HAMMER` letterspaced caps + italic tagline; right-aligned live line (`live · N changes` — N counts changed renders, honest client-side).
 - Double rule: 3px + 1px ink lines — the catalog signature.
-- Entries, not cards: single column ≤920px; each lot is `LOT numeral | title + italic description + bid ledger | right-aligned price block`; hairline separators.
+- Entries, not cards: single column ≤920px; each lot is `LOT numeral | title + italic description + bid ledger | right-aligned price block`; hairline separators. Numerals hang right-aligned into the gutter, hugging the entry like a set catalog; the money amount (28px tabular lining) is the biggest number on the page.
 - Ledger rows: rank, ● (oxblood, current leader only), bidder, dotted leader, tabular amount. Winner keeps ● on SOLD.
 - Empty state names the cause and the exact console command.
 - Colophon: two small-caps truths (`hammer · a live zom auction house` / `board refreshes every 2 seconds`).
 
-## Motion (one authored moment)
+## Motion (each explains, none loops)
 
-On a poll whose data changed: each changed entry's title gets a single
-oxblood underline sweep (scaleX, 0.7s cubic-bezier(0.16,1,0.3,1)); the
-live dot blips once. No loops; `prefers-reduced-motion` collapses the
-sweep to a static underline. Connection loss: hollow dot + honest
-`connection lost — retrying`.
+Updates arrive by server-sent events (`/api/stream`, full state per
+commit, ≤250ms server-side poll; EventSource reconnects; 2s poll
+fallback while disconnected). On a changed render:
+
+- Changed entry: single oxblood underline sweep under the title
+  (scaleX, 0.7s cubic-bezier(0.16,1,0.3,1)); numeral turns oxblood and
+  back; the live dot blips once.
+- New top bid: that ledger row dries in — fresh-ink tint fading over
+  1.8s (color-only, so it survives reduced motion).
+- Outbid reorder: persisting ledger rows FLIP (translateY, 0.5s
+  expo-out) — the race is visible physics, not a jump-cut.
+- The hammer falls: `SOLD` lands as a set rubber stamp (scale 1.8→1,
+  rotate -7°→-2°, 0.55s) and stays set; a refresh mid-sale shows the
+  settled stamp.
+
+`prefers-reduced-motion` removes all spatial movement (sweep, stamp
+scale, FLIP) while keeping the ink tint and state colors legible.
+Connection loss: hollow dot + honest `connection lost — retrying`.
 
 ## Surfaces
 
 - `::selection` tinted oxblood; scrollbar colored from the palette.
-- `Cache-Control: no-store` — a live board is never heuristically cached.
+- `Cache-Control: no-store` — a live board is never heuristically cached; the stream endpoint speaks SSE with a 15s keepalive comment.
 - Responsive ≤700px: entries stack (numeral inline, price row left-aligned with status pushed right).
 - Terminals mirror the world: double-rule masthead (`ui.printMasthead`), Roman numerals, dotted leaders, ● leader marker.
