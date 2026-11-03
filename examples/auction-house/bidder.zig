@@ -53,11 +53,8 @@ pub fn run(io: Io, arena: std.mem.Allocator, args: []const []const u8) !void {
     const out = &fw.interface;
 
     const start = try client.subscribeChanges();
-    try out.print(
-        \\paddle — bidder console ({s})
-        \\  authority: {s}:{d}   change stream from seq {d}
-        \\
-    , .{ bidder_name, host, port, start });
+    try ui.printMasthead(out, "bidder console");
+    try out.print("  paddle: {s}   authority: {s}:{d}   change stream from seq {d}\n", .{ bidder_name, host, port, start });
 
     if (exec) |script| {
         var it = std.mem.splitScalar(u8, script, ';');
@@ -162,7 +159,7 @@ fn cmdBid(out: anytype, arena: std.mem.Allocator, arg: []const u8, auto_floor: b
 }
 
 fn cmdWatch(out: anytype, arena: std.mem.Allocator) !void {
-    try out.print("{s}watching the floor — every commit redraws (Ctrl-C to leave){s}\n", .{ ui.ansi.dim, ui.ansi.reset });
+    try out.print("{s}watching the saleroom — every commit redraws (Ctrl-C to leave){s}\n", .{ ui.ansi.dim, ui.ansi.reset });
     try out.flush();
     var round: u64 = 0;
     while (round < 1000) : (round += 1) {
@@ -172,23 +169,14 @@ fn cmdWatch(out: anytype, arena: std.mem.Allocator) !void {
         };
         if (batches.items.len > 0) {
             try out.print("\x1b[H\x1b[J", .{}); // home + clear
-            try out.print(
-                \\┌──────────────────────────────────────────────────────┐
-                \\│  live floor — {s}                       │
-                \\├──────────────────────────────────────────────────────┤
-                \\
-            , .{bidder_name});
+            try ui.printMasthead(out, "live floor");
+            try out.print("  watching as {s}\n\n", .{bidder_name});
             const tx = try client.begin(.read_only);
             defer _ = tx.commit(null) catch {};
             try ui.printLots(out, arena, tx, false);
             var n: usize = 0;
             for (batches.items) |b| n += b.changed_serials.len + b.deleted_serials.len;
-            try out.print(
-                \\├──────────────────────────────────────────────────────┤
-                \\│  change batches: {d}   objects touched: {d}
-                \\└──────────────────────────────────────────────────────┘
-                \\
-            , .{ batches.items.len, n });
+            try out.print("\n  {s}change batches: {d}   objects touched: {d}{s}\n", .{ ui.ansi.dim, batches.items.len, n, ui.ansi.reset });
             try out.flush();
         }
     }

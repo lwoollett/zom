@@ -153,7 +153,7 @@ fn handleHttp(conn: http.Conn, arena: std.mem.Allocator) !void {
 
 fn respond(conn: http.Conn, status: []const u8, content_type: []const u8, body: []const u8) !void {
     var hdr: [256]u8 = undefined;
-    const head = try std.fmt.bufPrint(&hdr, "HTTP/1.1 {s}\r\nContent-Type: {s}\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n", .{ status, content_type, body.len });
+    const head = try std.fmt.bufPrint(&hdr, "HTTP/1.1 {s}\r\nContent-Type: {s}\r\nContent-Length: {d}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n", .{ status, content_type, body.len });
     try conn.sendAll(head);
     try conn.sendAll(body);
 }
@@ -240,65 +240,198 @@ fn stateJson(alloc: std.mem.Allocator) ![]const u8 {
 
 const board_html =
     \\<!DOCTYPE html>
-    \\<html><head><title>zom auction house</title>
+    \\<html lang="en">
+    \\<head>
+    \\<meta charset="utf-8">
+    \\<meta name="viewport" content="width=device-width, initial-scale=1">
+    \\<title>hammer — the saleroom</title>
     \\<style>
-    \\* { margin:0; padding:0; box-sizing:border-box; }
-    \\body { font-family:-apple-system,'SF Mono',monospace; background:#0f1117; color:#e0e0e0; min-height:100vh; padding:24px; }
-    \\h1 { font-size:18px; color:#7aa2f7; margin-bottom:2px; letter-spacing:.5px; }
-    \\p.sub { color:#565f89; font-size:12px; margin-bottom:20px; }
-    \\#floor { display:flex; flex-wrap:wrap; gap:14px; }
-    \\.lot { background:#16161e; border:1px solid #1f2335; border-radius:10px; padding:14px; width:300px; }
-    \\.lot .head { display:flex; justify-content:space-between; margin-bottom:6px; }
-    \\.lot .no { color:#565f89; font-size:11px; }
-    \\.lot h2 { font-size:14px; color:#e0e0e0; }
-    \\.lot .desc { color:#565f89; font-size:11px; margin-bottom:8px; min-height:14px; }
-    \\.badge { font-size:10px; padding:2px 8px; border-radius:9px; letter-spacing:1px; font-weight:600; }
-    \\.open { background:rgba(0,195,179,.15); color:#00c3b3; }
-    \\.sold { background:rgba(152,195,121,.15); color:#98c379; }
-    \\.passed { background:rgba(224,172,104,.15); color:#e0ac68; }
-    \\.price { font-size:12px; color:#565f89; margin-bottom:6px; }
-    \\.price b { color:#e0af68; }
-    \\.bids { border-top:1px solid #1f2335; padding-top:6px; }
-    \\.bid { display:flex; justify-content:space-between; font-size:12px; padding:2px 0; color:#b0b0b0; }
-    \\.bid.top { color:#e0af68; }
-    \\.bid .who::before { content:'▸ '; color:#565f89; }
-    \\footer { margin-top:20px; color:#565f89; font-size:11px; }
-    \\#pulse { display:inline-block; width:7px; height:7px; border-radius:50%; background:#00c3b3; margin-right:6px; opacity:.3; transition:opacity .4s; }
-    \\</style></head><body>
-    \\<h1>hammer — live auction floor</h1>
-    \\<p class="sub">embedded zom · wire authority · change stream · <code>zom-auction-house serve</code></p>
-    \\<div id="floor"></div>
-    \\<footer><span id="pulse"></span><span id="meta"></span></footer>
-    \\<script>
-    \\let last = '';
-    \\const money = c => '$' + (c/100).toLocaleString('en-US', {minimumFractionDigits:2});
-    \\async function load() {
-    \\  const r = await fetch('/api/state');
-    \\  const state = await r.json();
-    \\  const el = document.getElementById('floor');
-    \\  el.innerHTML = '';
-    \\  for (const lot of state.lots) {
-    \\    const d = document.createElement('div'); d.className = 'lot';
-    \\    const cls = lot.status === 0 ? 'open' : lot.status === 1 ? 'sold' : 'passed';
-    \\    const label = lot.status === 0 ? 'OPEN' : lot.status === 1 ? 'SOLD' : 'PASSED';
-    \\    let h = '<div class="head"><span class="no">lot #' + lot.no + '</span><span class="badge ' + cls + '">' + label + '</span></div>';
-    \\    h += '<h2>' + lot.title + '</h2><div class="desc">' + lot.desc + '</div>';
-    \\    h += lot.status === 1
-    \\      ? '<div class="price">hammered at <b>' + money(lot.hammer) + '</b> (reserve ' + money(lot.reserve) + ')</div>'
-    \\      : '<div class="price">reserve ' + money(lot.reserve) + (lot.bids.length ? ' · top <b>' + money(lot.bids[0].amount) + '</b>' : '') + '</div>';
-    \\    h += '<div class="bids">';
-    \\    lot.bids.forEach((b, i) => h += '<div class="bid' + (i === 0 ? ' top' : '') + '"><span class="who">' + b.bidder + '</span><span>' + money(b.amount) + '</span></div>');
-    \\    if (!lot.bids.length) h += '<div class="bid"><span class="who" style="color:#565f89">no bids yet</span></div>';
-    \\    h += '</div>';
-    \\    d.innerHTML = h; el.appendChild(d);
-    \\  }
-    \\  const j = JSON.stringify(state);
-    \\  if (j !== last) { const p = document.getElementById('pulse'); p.style.opacity = 1; setTimeout(() => p.style.opacity = .3, 400); }
-    \\  last = j;
-    \\  document.getElementById('meta').textContent = state.lots.length + ' lots · ' + state.lots.reduce((n, l) => n + l.bids.length, 0) + ' top bids shown';
+    \\:root {
+    \\  --paper: #f6f1e5;
+    \\  --paper-deep: #efe8d6;
+    \\  --ink: #221d15;
+    \\  --ink-2: #6e6455;
+    \\  --hairline: #d8cfb8;
+    \\  --oxblood: #701f24;
+    \\  --serif: "Iowan Old Style", "Palatino Linotype", Palatino, Georgia, serif;
+    \\  --mono: "SF Mono", ui-monospace, Menlo, Consolas, monospace;
     \\}
-    \\load(); setInterval(load, 2000);
-    \\</script></body></html>
+    \\* { margin: 0; padding: 0; box-sizing: border-box; }
+    \\html { scrollbar-color: var(--hairline) var(--paper); }
+    \\body {
+    \\  background: var(--paper); color: var(--ink);
+    \\  font-family: var(--serif); font-size: 16px; line-height: 1.5;
+    \\  padding: clamp(20px, 4vw, 56px) clamp(18px, 5vw, 40px) 40px;
+    \\}
+    \\::selection { background: rgba(112, 31, 36, 0.16); }
+    \\.sheet { max-width: 920px; margin: 0 auto; }
+    \\
+    \\/* masthead */
+    \\.masthead { display: flex; justify-content: space-between; align-items: baseline; flex-wrap: wrap; gap: 4px 16px; }
+    \\.house { font-size: clamp(28px, 4.5vw, 40px); letter-spacing: 0.32em; font-weight: 600; }
+    \\.house .tag { display: block; font-size: 15px; font-style: italic; letter-spacing: 0.02em;
+    \\  font-weight: 400; color: var(--ink-2); margin-top: 2px; }
+    \\.liveline { font-family: var(--mono); font-size: 12px; color: var(--ink-2); white-space: nowrap; }
+    \\.liveline .dot { display: inline-block; width: 7px; height: 7px; border-radius: 50%;
+    \\  background: var(--oxblood); margin-right: 6px; vertical-align: 1px; }
+    \\.liveline.off .dot { background: transparent; box-shadow: inset 0 0 0 1.5px var(--ink-2); }
+    \\.liveline.blip .dot { animation: blip 0.5s cubic-bezier(0.16, 1, 0.3, 1); }
+    \\@keyframes blip { 0% { box-shadow: 0 0 0 0 rgba(112,31,36,0.35); }
+    \\  100% { box-shadow: 0 0 0 9px rgba(112,31,36,0); } }
+    \\.rule-double { margin-top: 14px; border-top: 3px solid var(--ink); height: 3px;
+    \\  border-bottom: 1px solid var(--ink); }
+    \\
+    \\/* catalog entries */
+    \\.lot { display: grid; grid-template-columns: 84px 1fr 208px; column-gap: 28px;
+    \\  padding: 30px 0 34px; border-bottom: 1px solid var(--hairline); }
+    \\.lotnum { padding-top: 6px; }
+    \\.lotnum .k { font-size: 11px; letter-spacing: 0.28em; color: var(--ink-2); }
+    \\.lotnum .n { font-size: 30px; line-height: 1.1; margin-top: 2px; transition: color 0.4s; }
+    \\.lot.changed .lotnum .n { color: var(--oxblood); }
+    \\.title-wrap { position: relative; }
+    \\.title { font-size: 21px; font-weight: 600; line-height: 1.3; }
+    \\.title::after { content: ""; position: absolute; left: 0; bottom: -4px; height: 2px; width: 100%;
+    \\  background: var(--oxblood); transform: scaleX(0); transform-origin: left; }
+    \\.lot.changed .title::after { animation: sweep 0.7s cubic-bezier(0.16, 1, 0.3, 1); }
+    \\@keyframes sweep { from { transform: scaleX(0); } to { transform: scaleX(1); } }
+    \\.desc { font-style: italic; color: var(--ink-2); font-size: 15px; margin-top: 3px; }
+    \\
+    \\/* bid ledger */
+    \\.ledger { margin-top: 16px; border-top: 1px solid var(--hairline); padding-top: 8px; }
+    \\.row { display: flex; align-items: baseline; gap: 8px; font-family: var(--mono);
+    \\  font-size: 13px; padding: 2.5px 0; color: var(--ink); }
+    \\.row .mark { width: 9px; color: var(--oxblood); flex: none; }
+    \\.row .rank { color: var(--ink-2); width: 14px; flex: none; text-align: right; }
+    \\.row .who { flex: none; max-width: 50%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    \\.row .leader { flex: 1; border-bottom: 1px dotted var(--hairline); transform: translateY(-3px); }
+    \\.row .amt { flex: none; font-variant-numeric: tabular-nums; }
+    \\.row.won .who, .row.won .amt { color: var(--oxblood); }
+    \\.nobids { font-family: var(--mono); font-size: 12px; color: var(--ink-2);
+    \\  font-style: normal; padding: 4px 0 1px; }
+    \\
+    \\/* price block */
+    \\.price { text-align: right; padding-top: 4px; }
+    \\.price .amount { font-size: 26px; font-variant-numeric: tabular-nums lining-nums; }
+    \\.price .label { font-size: 11px; letter-spacing: 0.22em; color: var(--ink-2); margin-top: 2px; }
+    \\.price .status { font-size: 12px; letter-spacing: 0.3em; margin-top: 12px; font-weight: 600; }
+    \\.status.open { color: var(--ink); }
+    \\.status.sold { color: var(--oxblood); }
+    \\.status.passed { color: var(--ink-2); font-style: italic; font-weight: 400; }
+    \\.lot.sold .price .amount { color: var(--oxblood); }
+    \\
+    \\/* states */
+    \\.empty { padding: 64px 0 40px; text-align: center; }
+    \\.empty .big { font-size: 24px; font-style: italic; }
+    \\.empty .how { margin-top: 14px; font-family: var(--mono); font-size: 12.5px; color: var(--ink-2); }
+    \\.empty .how code { color: var(--ink); }
+    \\.colophon { display: flex; justify-content: space-between; gap: 12px; flex-wrap: wrap;
+    \\  padding-top: 18px; font-size: 11px; letter-spacing: 0.14em; color: var(--ink-2); }
+    \\
+    \\@media (max-width: 700px) {
+    \\  .lot { grid-template-columns: 1fr; row-gap: 10px; }
+    \\  .lotnum { display: flex; align-items: baseline; gap: 10px; padding-top: 0; }
+    \\  .lotnum .n { font-size: 22px; margin-top: 0; }
+    \\  .price { text-align: left; display: flex; align-items: baseline; gap: 14px; }
+    \\  .price .status { margin-top: 0; margin-left: auto; }
+    \\}
+    \\@media (prefers-reduced-motion: reduce) {
+    \\  .lot.changed .title::after, .liveline.blip .dot { animation: none; }
+    \\  .lot.changed .title::after { transform: scaleX(1); }
+    \\}
+    \\</style>
+    \\</head>
+    \\<body>
+    \\<div class="sheet">
+    \\  <header class="masthead">
+    \\    <div class="house">HAMMER<span class="tag">the saleroom — live auction floor</span></div>
+    \\    <div class="liveline" id="live"><span class="dot"></span><span id="livetext">connecting</span></div>
+    \\  </header>
+    \\  <div class="rule-double"></div>
+    \\  <main id="floor"></main>
+    \\  <footer class="colophon">
+    \\    <span>hammer · a live zom auction house</span>
+    \\    <span>board refreshes every 2 seconds</span>
+    \\  </footer>
+    \\</div>
+    \\<script>
+    \\const money = c => "$" + (c / 100).toLocaleString("en-US", { minimumFractionDigits: 2 });
+    \\const roman = n => {
+    \\  const table = [[1000,"M"],[900,"CM"],[500,"D"],[400,"CD"],[100,"C"],[90,"XC"],
+    \\    [50,"L"],[40,"XL"],[10,"X"],[9,"IX"],[5,"V"],[4,"IV"],[1,"I"]];
+    \\  let out = "";
+    \\  for (const [v, s] of table) while (n >= v) { out += s; n -= v; }
+    \\  return out || "—";
+    \\};
+    \\let sig = {}; let changes = 0; let ever_seen = false;
+    \\const lotSig = l => [l.status, l.hammer, l.bids.map(b => b.serial + ":" + b.amount).join(",")].join("|");
+    \\async function load() {
+    \\  let state = null;
+    \\  try { state = await (await fetch("/api/state")).json(); }
+    \\  catch { live(false); return; }
+    \\  live(true);
+    \\  const el = document.getElementById("floor");
+    \\  const seen = ever_seen;
+    \\  if (!state.lots.length) {
+    \\    el.innerHTML = '<div class="empty"><div class="big">The saleroom is empty.</div>' +
+    \\      '<div class="how">consign the first lot from the auctioneer console:<br>' +
+    \\      '<code>zom-auction-house house</code> &nbsp;→&nbsp; <code>new Title | 120.00 | notes</code></div></div>';
+    \\    ever_seen = true; sig = {}; return;
+    \\  }
+    \\  let changed_any = false;
+    \\  let html = "";
+    \\  for (const lot of state.lots) {
+    \\    const s = lotSig(lot);
+    \\    const changed = seen && sig[lot.no] !== undefined && sig[lot.no] !== s;
+    \\    changed_any = changed_any || changed;
+    \\    sig[lot.no] = s;
+    \\    const cls = lot.status === 0 ? "open" : lot.status === 1 ? "sold" : "passed";
+    \\    const stat = lot.status === 0 ? "OPEN" : lot.status === 1 ? "SOLD" : "PASSED";
+    \\    let amount, label;
+    \\    if (lot.status === 1) { amount = lot.hammer; label = "hammer"; }
+    \\    else if (lot.bids.length) { amount = lot.bids[0].amount; label = "top bid"; }
+    \\    else { amount = lot.reserve; label = "reserve"; }
+    \\    let ledger = "";
+    \\    if (lot.bids.length) {
+    \\      ledger = '<div class="ledger">';
+    \\      lot.bids.forEach((b, i) => {
+    \\        const won = lot.status === 1 && i === 0;
+    \\        ledger += '<div class="row' + (won ? " won" : "") + '">' +
+    \\          '<span class="mark">' + (i === 0 ? "●" : "") + '</span>' +
+    \\          '<span class="rank">' + (i + 1) + '</span>' +
+    \\          '<span class="who">' + b.bidder + '</span><span class="leader"></span>' +
+    \\          '<span class="amt">' + money(b.amount) + "</span></div>";
+    \\      });
+    \\      ledger += "</div>";
+    \\    } else if (lot.status === 0) {
+    \\      ledger = '<div class="nobids">no bids yet — bidding opens at the reserve</div>';
+    \\    }
+    \\    html += '<section class="lot ' + cls + (changed ? " changed" : "") + '">' +
+    \\      '<div class="lotnum"><div class="k">LOT</div><div class="n">' + roman(lot.no) + "</div></div>" +
+    \\      '<div class="title-wrap"><div class="title">' + lot.title + "</div>" +
+    \\      (lot.desc ? '<div class="desc">' + lot.desc + "</div>" : "") + ledger + "</div>" +
+    \\      '<div class="price"><div class="amount">' + money(amount) + "</div>" +
+    \\      '<div class="label">' + label + "</div>" +
+    \\      '<div class="status ' + cls + '">' + stat + "</div></div></section>";
+    \\  }
+    \\  el.innerHTML = html;
+    \\  ever_seen = true;
+    \\  if (changed_any) { changes++; blip(); }
+    \\  document.getElementById("livetext").textContent = "live · " + changes + " change" + (changes === 1 ? "" : "s");
+    \\}
+    \\function live(ok) {
+    \\  const el = document.getElementById("live");
+    \\  el.classList.toggle("off", !ok);
+    \\  if (!ok) document.getElementById("livetext").textContent = "connection lost — retrying";
+    \\}
+    \\function blip() {
+    \\  const el = document.getElementById("live");
+    \\  el.classList.remove("blip"); void el.offsetWidth; el.classList.add("blip");
+    \\}
+    \\load();
+    \\setInterval(load, 2000);
+    \\</script>
+    \\</body>
+    \\</html>
 ;
 
 // ---------------------------------------------------------------------------

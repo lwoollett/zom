@@ -89,155 +89,154 @@ test "consign, bid, settle, tamper, cascade, restart — the full story" {
         const bob = try env.client();
         defer bob.close();
 
-    // --- consign two lots -----------------------------------------------
-    l1 = switch (try model.createLot(alice, a, "Hepplewhite sideboard", "1780", 120_000)) {
-        .created => |l| l,
-        .conflict_exhausted => return error.UnexpectedConflict,
-    };
-    l2 = switch (try model.createLot(alice, a, "Tang horse", "sancai", 450_000)) {
-        .created => |l| l,
-        .conflict_exhausted => return error.UnexpectedConflict,
-    };
-    try std.testing.expectEqual(@as(i64, 1), l1.lot.lot_no);
-    try std.testing.expectEqual(@as(i64, 2), l2.lot.lot_no);
+        // --- consign two lots -----------------------------------------------
+        l1 = switch (try model.createLot(alice, a, "Hepplewhite sideboard", "1780", 120_000)) {
+            .created => |l| l,
+            .conflict_exhausted => return error.UnexpectedConflict,
+        };
+        l2 = switch (try model.createLot(alice, a, "Tang horse", "sancai", 450_000)) {
+            .created => |l| l,
+            .conflict_exhausted => return error.UnexpectedConflict,
+        };
+        try std.testing.expectEqual(@as(i64, 1), l1.lot.lot_no);
+        try std.testing.expectEqual(@as(i64, 2), l2.lot.lot_no);
 
-    // Lot enumeration is ordered by lot_no.
-    {
-        const tx = try alice.begin(.read_only);
-        defer _ = tx.commit(null) catch {};
-        const lots = try model.listLots(tx, a);
-        try std.testing.expectEqual(@as(usize, 2), lots.len);
-        try std.testing.expectEqualStrings("Hepplewhite sideboard", lots[0].lot.title);
-    }
-
-    // --- bidding: floor rises, member-key order is highest-first ---------
-    switch (try model.placeBid(alice, a, "alice", 1, 120_000)) {
-        .accepted => {},
-        else => return error.UnexpectedBidOutcome,
-    }
-    switch (try model.placeBid(bob, a, "bob", 1, 150_000)) {
-        .accepted => {},
-        else => return error.UnexpectedBidOutcome,
-    }
-    // Under the minimum step: rejected.
-    switch (try model.placeBid(alice, a, "alice", 1, 150_050)) {
-        .rejected => {},
-        else => return error.ExpectedRejection,
-    }
-    {
-        const tx = try alice.begin(.read_only);
-        defer _ = tx.commit(null) catch {};
-        const bids = try model.topBids(tx, a, l1.serial, 10);
-        try std.testing.expectEqual(@as(usize, 2), bids.len);
-        try std.testing.expectEqual(@as(i64, 150_000), bids[0].bid.amount_cents); // highest first
-        try std.testing.expectEqualStrings("bob", bids[0].bid.bidder);
-        try std.testing.expectEqual(@as(i64, 120_000), bids[1].bid.amount_cents);
-    }
-
-    // --- bids are immutable from birth ------------------------------------
-    {
-        const tx = try alice.begin(.read_write);
-        defer _ = tx.abort() catch {};
-        const bids_tx = try alice.begin(.read_only);
-        defer _ = bids_tx.commit(null) catch {};
-        const bids = try model.topBids(bids_tx, a, l1.serial, 1);
-        const victim = bids[0].serial;
-        try std.testing.expectError(
-            error.ImmutableViolation,
-            attemptRewrite(tx, a, victim, model.Bid, struct {
-                fn f(b: *model.Bid) void {
-                    b.amount_cents = 1;
-                }
-            }.f),
-        );
-    }
-
-    // --- outbid race: loser detects the collection change and retries ----
-    {
-        // Both bidders open transactions over the same bid dictionary.
-        const tx_a = try alice.begin(.read_write);
-        const tx_b = try bob.begin(.read_write);
-        // Both read the floor (recording the collection dependency).
-        _ = try tx_a.mkEntries(model.rel_lot_bids, l1.serial);
-        _ = try tx_b.mkEntries(model.rel_lot_bids, l1.serial);
-
-        // Alice commits a bid; her transaction wins.
+        // Lot enumeration is ordered by lot_no.
         {
-            const value = model.Bid{
-                .bidder = "alice",
-                .amount_cents = 200_000,
-                .rank = -200_000,
-                .lot = model.refFor(model.Lot, alice.database_id, l1.serial),
-            };
-            const serial = try tx_a.create(model.bid_class_id, 1, try model.encodePayload(model.Bid, a, &value));
-            try tx_a.freeze(serial);
-            switch (try tx_a.commit(null)) {
-                .committed => {},
-                .conflict => return error.UnexpectedConflict,
+            const tx = try alice.begin(.read_only);
+            defer _ = tx.commit(null) catch {};
+            const lots = try model.listLots(tx, a);
+            try std.testing.expectEqual(@as(usize, 2), lots.len);
+            try std.testing.expectEqualStrings("Hepplewhite sideboard", lots[0].lot.title);
+        }
+
+        // --- bidding: floor rises, member-key order is highest-first ---------
+        switch (try model.placeBid(alice, a, "alice", 1, 120_000)) {
+            .accepted => {},
+            else => return error.UnexpectedBidOutcome,
+        }
+        switch (try model.placeBid(bob, a, "bob", 1, 150_000)) {
+            .accepted => {},
+            else => return error.UnexpectedBidOutcome,
+        }
+        // Under the minimum step: rejected.
+        switch (try model.placeBid(alice, a, "alice", 1, 150_050)) {
+            .rejected => {},
+            else => return error.ExpectedRejection,
+        }
+        {
+            const tx = try alice.begin(.read_only);
+            defer _ = tx.commit(null) catch {};
+            const bids = try model.topBids(tx, a, l1.serial, 10);
+            try std.testing.expectEqual(@as(usize, 2), bids.len);
+            try std.testing.expectEqual(@as(i64, 150_000), bids[0].bid.amount_cents); // highest first
+            try std.testing.expectEqualStrings("bob", bids[0].bid.bidder);
+            try std.testing.expectEqual(@as(i64, 120_000), bids[1].bid.amount_cents);
+        }
+
+        // --- bids are immutable from birth ------------------------------------
+        {
+            const tx = try alice.begin(.read_write);
+            defer _ = tx.abort() catch {};
+            const bids_tx = try alice.begin(.read_only);
+            defer _ = bids_tx.commit(null) catch {};
+            const bids = try model.topBids(bids_tx, a, l1.serial, 1);
+            const victim = bids[0].serial;
+            try std.testing.expectError(
+                error.ImmutableViolation,
+                attemptRewrite(tx, a, victim, model.Bid, struct {
+                    fn f(b: *model.Bid) void {
+                        b.amount_cents = 1;
+                    }
+                }.f),
+            );
+        }
+
+        // --- outbid race: loser detects the collection change and retries ----
+        {
+            // Both bidders open transactions over the same bid dictionary.
+            const tx_a = try alice.begin(.read_write);
+            const tx_b = try bob.begin(.read_write);
+            // Both read the floor (recording the collection dependency).
+            _ = try tx_a.mkEntries(model.rel_lot_bids, l1.serial);
+            _ = try tx_b.mkEntries(model.rel_lot_bids, l1.serial);
+
+            // Alice commits a bid; her transaction wins.
+            {
+                const value = model.Bid{
+                    .bidder = "alice",
+                    .amount_cents = 200_000,
+                    .rank = -200_000,
+                    .lot = model.refFor(model.Lot, alice.database_id, l1.serial),
+                };
+                const serial = try tx_a.create(model.bid_class_id, 1, try model.encodePayload(model.Bid, a, &value));
+                try tx_a.freeze(serial);
+                switch (try tx_a.commit(null)) {
+                    .committed => {},
+                    .conflict => return error.UnexpectedConflict,
+                }
+            }
+            // Bob commits his bid against the stale dictionary: conflict.
+            {
+                const value = model.Bid{
+                    .bidder = "bob",
+                    .amount_cents = 210_000,
+                    .rank = -210_000,
+                    .lot = model.refFor(model.Lot, bob.database_id, l1.serial),
+                };
+                const serial = try tx_b.create(model.bid_class_id, 1, try model.encodePayload(model.Bid, a, &value));
+                try tx_b.freeze(serial);
+                switch (try tx_b.commit(null)) {
+                    .conflict => {}, // detected: the dictionary changed underneath
+                    .committed => return error.RaceNotDetected,
+                }
+                // A conflicted commit is already rolled back and closed; no
+                // abort needed (or allowed) after it.
+            }
+            // The public API re-reads fresh state and lands on top (the race
+            // itself was proven by tx_b's conflict above).
+            switch (try model.placeBid(bob, a, "bob", 1, 250_000)) {
+                .accepted => |acc| try std.testing.expect(acc.attempts >= 1),
+                else => return error.RetryFailed,
             }
         }
-        // Bob commits his bid against the stale dictionary: conflict.
+
+        // --- settle lot 1 (sold) via the authority method ---------------------
+        settle = try model.settleLot(alice, l1.serial);
+        try std.testing.expectEqual(@as(u8, 1), settle.status);
+        try std.testing.expectEqual(@as(i64, 250_000), settle.hammer_cents);
+        try std.testing.expect(settle.winner_serial != 0);
+        try std.testing.expectEqual(@as(u32, 4), settle.bid_count);
+
         {
-            const value = model.Bid{
-                .bidder = "bob",
-                .amount_cents = 210_000,
-                .rank = -210_000,
-                .lot = model.refFor(model.Lot, bob.database_id, l1.serial),
-            };
-            const serial = try tx_b.create(model.bid_class_id, 1, try model.encodePayload(model.Bid, a, &value));
-            try tx_b.freeze(serial);
-            switch (try tx_b.commit(null)) {
-                .conflict => {}, // detected: the dictionary changed underneath
-                .committed => return error.RaceNotDetected,
-            }
-            // A conflicted commit is already rolled back and closed; no
-            // abort needed (or allowed) after it.
+            const tx = try alice.begin(.read_only);
+            defer _ = tx.commit(null) catch {};
+            const lots = try model.listLots(tx, a);
+            try std.testing.expectEqual(model.status_sold, lots[0].lot.status);
+            try std.testing.expectEqual(@as(i64, 250_000), lots[0].lot.hammer_cents);
         }
-        // The public API re-reads fresh state and lands on top (the race
-        // itself was proven by tx_b's conflict above).
-        switch (try model.placeBid(bob, a, "bob", 1, 250_000)) {
-            .accepted => |acc| try std.testing.expect(acc.attempts >= 1),
-            else => return error.RetryFailed,
+
+        // Double settle is rejected (lot no longer open).
+        try std.testing.expectError(error.LotNotOpen, model.settleLot(alice, l1.serial));
+
+        // --- tamper with the settled lot: immutable ---------------------------
+        {
+            const tx = try alice.begin(.read_write);
+            defer _ = tx.abort() catch {};
+            try std.testing.expectError(
+                error.ImmutableViolation,
+                attemptRewrite(tx, a, l1.serial, model.Lot, struct {
+                    fn f(l: *model.Lot) void {
+                        l.title = "FAKE";
+                    }
+                }.f),
+            );
         }
-    }
 
-    // --- settle lot 1 (sold) via the authority method ---------------------
-    settle = try model.settleLot(alice, l1.serial);
-    try std.testing.expectEqual(@as(u8, 1), settle.status);
-    try std.testing.expectEqual(@as(i64, 250_000), settle.hammer_cents);
-    try std.testing.expect(settle.winner_serial != 0);
-    try std.testing.expectEqual(@as(u32, 4), settle.bid_count);
-
-    {
-        const tx = try alice.begin(.read_only);
-        defer _ = tx.commit(null) catch {};
-        const lots = try model.listLots(tx, a);
-        try std.testing.expectEqual(model.status_sold, lots[0].lot.status);
-        try std.testing.expectEqual(@as(i64, 250_000), lots[0].lot.hammer_cents);
-    }
-
-    // Double settle is rejected (lot no longer open).
-    try std.testing.expectError(error.LotNotOpen, model.settleLot(alice, l1.serial));
-
-    // --- tamper with the settled lot: immutable ---------------------------
-    {
-        const tx = try alice.begin(.read_write);
-        defer _ = tx.abort() catch {};
-        try std.testing.expectError(
-            error.ImmutableViolation,
-            attemptRewrite(tx, a, l1.serial, model.Lot, struct {
-                fn f(l: *model.Lot) void {
-                    l.title = "FAKE";
-                }
-            }.f),
-        );
-    }
-
-    // --- settle lot 2 with no bids: passed in ------------------------------
-    const settle2 = try model.settleLot(alice, l2.serial);
-    try std.testing.expectEqual(@as(u8, 2), settle2.status);
-    try std.testing.expectEqual(@as(u64, 0), settle2.winner_serial);
-
+        // --- settle lot 2 with no bids: passed in ------------------------------
+        const settle2 = try model.settleLot(alice, l2.serial);
+        try std.testing.expectEqual(@as(u8, 2), settle2.status);
+        try std.testing.expectEqual(@as(u64, 0), settle2.winner_serial);
     }
 
     // --- restart persistence: frozen audit trail survives ------------------

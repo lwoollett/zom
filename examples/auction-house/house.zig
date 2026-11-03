@@ -50,11 +50,8 @@ pub fn run(io: Io, arena: std.mem.Allocator, args: []const []const u8) !void {
     var fw: Io.File.Writer = .init(.stdout(), io, &stdout_buffer);
     const out = &fw.interface;
 
-    try out.print(
-        \\hammer — auctioneer console
-        \\  authority: {s}:{d}   (type 'help')
-        \\
-    , .{ host, port });
+    try ui.printMasthead(out, "auctioneer console");
+    try out.print("  authority: {s}:{d}   (type 'help')\n", .{ host, port });
 
     if (exec) |script| {
         var it = std.mem.splitScalar(u8, script, ';');
