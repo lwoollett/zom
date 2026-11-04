@@ -150,8 +150,20 @@ fn nowMs() i64 {
 }
 
 fn randomBytes(buf: []u8) void {
-    const arc4random_buf = @extern(*const fn (?*anyopaque, usize) callconv(.c) void, .{ .name = "arc4random_buf" });
-    arc4random_buf(buf.ptr, buf.len);
+    const builtin = @import("builtin");
+    if (builtin.os.tag == .macos) {
+        const arc4random_buf = @extern(*const fn (?*anyopaque, usize) callconv(.c) void, .{ .name = "arc4random_buf" });
+        arc4random_buf(buf.ptr, buf.len);
+    } else {
+        // glibc: getrandom(buf, len, 0) — present since 2.25.
+        const getrandom = @extern(*const fn (?*anyopaque, usize, c_uint) callconv(.c) isize, .{ .name = "getrandom" });
+        var filled: usize = 0;
+        while (filled < buf.len) {
+            const n = getrandom(buf.ptr + filled, buf.len - filled, 0);
+            if (n <= 0) unreachable;
+            filled += @intCast(n);
+        }
+    }
 }
 
 /// Mint a session; returns the cookie token. Names are intentionally
