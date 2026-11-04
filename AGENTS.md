@@ -36,6 +36,9 @@ loudly.
   never reuse a committed transaction — both are latent crashes.
 - Remote tests: close all clients before `server.stop()` (stop waits for
   connection threads to drain).
+- A crashed test binary hangs `zig build test`'s listen-mode runner
+  forever — bisect with `zig build test -Dtest-filter=<substring>` or run
+  the cached binary directly (`.zig-cache/o/*/test`).
 
 ## Hard design rules (regressions are bugs)
 
@@ -81,6 +84,14 @@ loudly.
    chain while recording edge-version deps on every node.
 10. Performance work **must not** remove read dependencies or skip
     relationship validation to improve numbers.
+11. **Inheritance (single)**: base-typed reads resolve through the
+    registered hierarchy, but a base-typed WRITE on a subclass instance
+    must go through the payload-splice path (`codec.encodePropertyParts`
+    + `codec.replaceProperty`) — decoding as the base class and
+    re-encoding silently drops subclass properties. Inherited
+    relationships are implicit (the ancestor owns the id; subclass
+    instances join its dictionaries); redeclaring one is a compile
+    error. `updateRaw` requires the object's OWN class exactly.
 
 ## Extension procedure (per capability)
 

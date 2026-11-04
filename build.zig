@@ -1,5 +1,9 @@
 const std = @import("std");
 
+// Outlives build() so the Compile step can serialize it at config-exit
+// (a stack temporary `&.{filter}` dangles and corrupts the config).
+var test_filter_storage: [1][]const u8 = undefined;
+
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
@@ -86,6 +90,20 @@ pub fn build(b: *std.Build) void {
     const run_mod_tests = b.addRunArtifact(mod_tests);
     const exe_tests = b.addTest(.{ .root_module = exe.root_module });
     const run_exe_tests = b.addRunArtifact(exe_tests);
+
+    // -Dtest-filter=<substring>: run only matching tests. Useful because a
+    // crashed test binary hangs `zig build test`'s listen-mode runner; with
+    // a filter you can bisect quickly (or run the cached binary directly:
+    // .zig-cache/o/*/test).
+    if (b.option([]const u8, "test-filter", "Run only tests whose name contains this substring")) |f| {
+        if (f.len > 0) {
+            test_filter_storage[0] = b.dupe(f);
+            const filters: []const []const u8 = &test_filter_storage;
+            mod_tests.filters = filters;
+            exe_tests.filters = filters;
+            auction_tests.filters = filters;
+        }
+    }
 
     const test_step = b.step("test", "Run tests");
     test_step.dependOn(&run_mod_tests.step);

@@ -529,3 +529,107 @@ test "disconnect: abandoned transactions never commit" {
         _ = try tx.commit(null);
     }
 }
+
+// ---------------------------------------------------------------------------
+// Wire-level conflict diagnostics: rel/owner/key ride the protocol.
+// ---------------------------------------------------------------------------
+
+const Shop = struct {
+    pub const zom = .{
+        .class_id = 9051,
+        .layout_version = 1,
+        .property_ids = .{ .name = 1 },
+    };
+    name: []const u8,
+};
+
+const Sku = struct {
+    pub const zom = .{
+        .class_id = 9052,
+        .layout_version = 1,
+        .property_ids = .{ .code = 1, .shop = 2 },
+        .relationships = .{
+            .shop = .{
+                .id = 51,
+                .cardinality = .one_to_many,
+                .on_delete = .nullify,
+                .member_key = .{ .field = .code, .unique = true },
+            },
+        },
+    };
+    code: i64,
+    shop: ?ShopRef = null,
+};
+
+const shop_class_id = 9051;
+const sku_class_id = 9052;
+const shop_rel_id = 51;
+const ShopRef = zom.Ref(Shop);
+
+fn encodeSku(alloc: std.mem.Allocator, code: i64, shop: ShopRef) ![]const u8 {
+    var value = Sku{ .code = code, .shop = shop };
+    var buf: std.ArrayList(u8) = .empty;
+    try zom.codec.encode(Sku, alloc, &value, &buf);
+    return buf.items;
+}
+
+test "wire conflict carries rel/owner/key diagnostics; mk reads see staged state" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    var env = try Env.init();
+    defer env.deinit();
+    try env.db.registerClass(Shop);
+    try env.db.registerClass(Sku);
+    const c = try env.client();
+    defer c.close();
+
+    var shop_serial: u64 = 0;
+    {
+        const tx = try c.begin(.read_write);
+        var value = Shop{ .name = "Main" };
+        var buf: std.ArrayList(u8) = .empty;
+        try zom.codec.encode(Shop, a, &value, &buf);
+        shop_serial = try tx.create(shop_class_id, 1, buf.items);
+        switch (try tx.commit(null)) {
+            .committed => {},
+            .conflict => return error.TestUnexpectedConflict,
+        }
+    }
+    const shop = zom.Ref(Shop).fromOid(.{ .database_id = c.database_id, .serial = shop_serial });
+
+    // Two same-key members under one owner: the conflict value names the
+    // relationship, the owner, and the duplicated key — over the wire.
+    {
+        const tx = try c.begin(.read_write);
+        _ = try tx.create(sku_class_id, 1, try encodeSku(a, 7, shop));
+        _ = try tx.create(sku_class_id, 1, try encodeSku(a, 7, shop));
+        // Bind-then-switch: `switch (tx.commit(null) catch {})` is a
+        // compile error (void operand); the error must be handled first.
+        const result = tx.commit(null) catch |err| return err;
+        switch (result) {
+            .conflict => |cf| {
+                try std.testing.expectEqual(zom.ConflictKind.duplicate_key, cf.kind);
+                try std.testing.expectEqual(@as(u32, shop_rel_id), cf.rel_id);
+                try std.testing.expectEqual(shop_serial, cf.owner_serial);
+                try std.testing.expect(cf.key != null);
+            },
+            .committed => return error.TestExpectedConflict,
+        }
+    }
+    // The conflicted transaction rolled back and closed; a fresh one
+    // creates a member and sees it through mkEntries in the SAME txn
+    // (read-your-writes over the wire; the server merges staged state).
+    {
+        const tx = try c.begin(.read_write);
+        const sku_serial = try tx.create(sku_class_id, 1, try encodeSku(a, 8, shop));
+        const entries = try tx.mkEntries(shop_rel_id, shop_serial);
+        try std.testing.expectEqual(@as(usize, 1), entries.len);
+        try std.testing.expectEqual(sku_serial, entries[0].member);
+        switch (try tx.commit(null)) {
+            .committed => {},
+            .conflict => return error.TestUnexpectedConflict,
+        }
+    }
+}

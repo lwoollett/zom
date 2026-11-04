@@ -49,6 +49,50 @@ pub fn encode(
     }
 }
 
+/// Encode one field value as (tag, value bytes) for `replaceProperty` —
+/// used by the polymorphic typed-set path to update base-class fields on
+/// subclass instances without decoding as the base class (which would
+/// drop subclass properties). Byte-identical (id aside) to what `encode`
+/// writes for the same value — `replaceProperty` adds the id and,
+/// for strings, the length prefix.
+pub const PropertyParts = struct { tag: Tag, value: []const u8 };
+
+pub fn encodePropertyParts(comptime FT: type, value: FT, alloc: std.mem.Allocator) error{OutOfMemory}!PropertyParts {
+    if (comptime @typeInfo(FT) == .optional) {
+        const Child = @typeInfo(FT).optional.child;
+        if (value) |child| return encodePropertyParts(Child, child, alloc);
+        return .{ .tag = .null, .value = &.{} };
+    }
+    if (FT == bool) {
+        return .{ .tag = .boolean, .value = try alloc.dupe(u8, &[_]u8{@intFromBool(value)}) };
+    }
+    if (FT == i64 or FT == i32 or FT == i16) {
+        var raw: [8]u8 = undefined;
+        std.mem.writeInt(u64, &raw, @bitCast(@as(i64, value)), .little);
+        return .{ .tag = .int_signed, .value = try alloc.dupe(u8, &raw) };
+    }
+    if (FT == u64 or FT == u32 or FT == u16) {
+        var raw: [8]u8 = undefined;
+        std.mem.writeInt(u64, &raw, @as(u64, value), .little);
+        return .{ .tag = .int_unsigned, .value = try alloc.dupe(u8, &raw) };
+    }
+    if (FT == f64) {
+        var raw: [8]u8 = undefined;
+        std.mem.writeInt(u64, &raw, @bitCast(value), .little);
+        return .{ .tag = .float, .value = try alloc.dupe(u8, &raw) };
+    }
+    if (FT == []const u8) {
+        return .{ .tag = .string, .value = value };
+    }
+    if (comptime ids.isRefType(FT)) {
+        var raw: [24]u8 = undefined;
+        @memcpy(raw[0..16], &value.oid.database_id);
+        std.mem.writeInt(u64, raw[16..24], value.oid.serial, .little);
+        return .{ .tag = .reference, .value = try alloc.dupe(u8, &raw) };
+    }
+    comptime unreachable;
+}
+
 fn encodeValue(comptime FT: type, v: FT, alloc: std.mem.Allocator, out: *std.ArrayList(u8)) error{OutOfMemory}!void {
     if (FT == bool) {
         try appendTag(out, alloc, .boolean);
@@ -250,7 +294,7 @@ pub fn replaceProperty(
             // Emit the replacement in place.
             std.mem.writeInt(u32, &header, property_id, .little);
             try out.appendSlice(alloc, &header);
-            try out.append(alloc, @intFromEnum(tag));
+            try out.append(alloc, @backingInt(tag));
             if (tag == .string) {
                 var lb: [4]u8 = undefined;
                 std.mem.writeInt(u32, &lb, @intCast(value.len), .little);
@@ -265,7 +309,7 @@ pub fn replaceProperty(
             // Keep ascending order: insert before this property.
             std.mem.writeInt(u32, &header, property_id, .little);
             try out.appendSlice(alloc, &header);
-            try out.append(alloc, @intFromEnum(tag));
+            try out.append(alloc, @backingInt(tag));
             if (tag == .string) {
                 var lb: [4]u8 = undefined;
                 std.mem.writeInt(u32, &lb, @intCast(value.len), .little);
@@ -276,13 +320,13 @@ pub fn replaceProperty(
         }
         std.mem.writeInt(u32, &header, pid, .little);
         try out.appendSlice(alloc, &header);
-        try out.append(alloc, @intFromEnum(tg));
+        try out.append(alloc, @backingInt(tg));
         try out.appendSlice(alloc, val);
     }
     if (!inserted) {
         std.mem.writeInt(u32, &header, property_id, .little);
         try out.appendSlice(alloc, &header);
-        try out.append(alloc, @intFromEnum(tag));
+        try out.append(alloc, @backingInt(tag));
         if (tag == .string) {
             var lb: [4]u8 = undefined;
             std.mem.writeInt(u32, &lb, @intCast(value.len), .little);
@@ -384,4 +428,76 @@ test "canonical encoding is deterministic and round-trips" {
     try std.testing.expectEqual(@as(i64, -42), back.credit_limit);
     try std.testing.expect(back.main_order != null);
     try std.testing.expect(back.main_order.?.oid.eql(oid));
+}
+
+test "encodePropertyParts + replaceProperty are byte-identical to encode" {
+    // Two encoders exist for one value (whole-payload encode vs the
+    // property-splice path used by polymorphic base-class writes): they
+    // must produce identical bytes for ALL values.
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    const T = struct {
+        pub const zom = .{ .class_id = 77, .layout_version = 1, .property_ids = .{ .num = 1, .label = 2, .note = 3 } };
+        num: i64,
+        label: []const u8,
+        note: ?[]const u8 = null,
+    };
+
+    const cases = [_]T{
+        .{ .num = -42, .label = "rex", .note = "a" },
+        .{ .num = 0, .label = "", .note = null },
+        .{ .num = std.math.maxInt(i64), .label = "long label with spaces", .note = "" },
+    };
+    for (cases) |case| {
+        // Replace `num` in a payload whose num differs: result must equal
+        // a direct encode of the same value.
+        const starter = T{ .num = 12345, .label = case.label, .note = case.note };
+        var start_buf: std.ArrayList(u8) = .empty;
+        try encode(T, a, &starter, &start_buf);
+
+        const parts = try encodePropertyParts(i64, case.num, a);
+        const got = try replaceProperty(a, start_buf.items, 1, parts.tag, parts.value);
+
+        var want: std.ArrayList(u8) = .empty;
+        try encode(T, a, &case, &want);
+        try std.testing.expectEqualSlices(u8, want.items, got);
+
+        // Same for a string property and an optional-null property.
+        const sparts = try encodePropertyParts([]const u8, case.label, a);
+        const sgot = try replaceProperty(a, start_buf.items, 2, sparts.tag, sparts.value);
+        var swant: std.ArrayList(u8) = .empty;
+        try encode(T, a, &T{ .num = starter.num, .label = case.label, .note = case.note }, &swant);
+        try std.testing.expectEqualSlices(u8, swant.items, sgot);
+
+        const FT = @FieldType(T, "note");
+        const nparts = try encodePropertyParts(FT, case.note, a);
+        const ngot = try replaceProperty(a, start_buf.items, 3, nparts.tag, nparts.value);
+        var nwant: std.ArrayList(u8) = .empty;
+        try encode(T, a, &T{ .num = starter.num, .label = starter.label, .note = case.note }, &nwant);
+        try std.testing.expectEqualSlices(u8, nwant.items, ngot);
+    }
+
+    // Insertion keeps ascending id order: adding id 1 to a payload that
+    // only holds ids 2 and 3 places it first.
+    const OnlyHigh = struct {
+        pub const zom = .{ .class_id = 78, .layout_version = 1, .property_ids = .{ .label = 2, .note = 3 } };
+        label: []const u8,
+        note: ?[]const u8 = null,
+    };
+    var high_buf: std.ArrayList(u8) = .empty;
+    try encode(OnlyHigh, a, &.{ .label = "x", .note = null }, &high_buf);
+    const iparts = try encodePropertyParts(i64, @as(i64, 5), a);
+    const igot = try replaceProperty(a, high_buf.items, 1, iparts.tag, iparts.value);
+
+    const Full = struct {
+        pub const zom = .{ .class_id = 79, .layout_version = 1, .property_ids = .{ .num = 1, .label = 2, .note = 3 } };
+        num: i64,
+        label: []const u8,
+        note: ?[]const u8 = null,
+    };
+    var full_want: std.ArrayList(u8) = .empty;
+    try encode(Full, a, &.{ .num = 5, .label = "x", .note = null }, &full_want);
+    try std.testing.expectEqualSlices(u8, full_want.items, igot);
 }

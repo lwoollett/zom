@@ -151,6 +151,123 @@ test "T-13 change indexed member key: old entry gone, new key resolves" {
     }
 }
 
+test "member-key read-your-writes: staged create visible to mkGet/mkIter/mkIterRaw" {
+    // INV-04 makes uncommitted changes invisible to OTHER transactions;
+    // the WRITING transaction must see its own staged final state in
+    // member-key dictionaries too (same overlay semantics as tx.get).
+    var tdb = try TestDb.init();
+    defer tdb.deinit();
+
+    const db = try tdb.open();
+    defer db.close();
+    var session = db.session();
+    defer session.deinit();
+
+    var c_oid: zom.Oid = undefined;
+    var o_oid: zom.Oid = undefined;
+    {
+        var tx = try session.begin(.read_write);
+        defer tx.deinit();
+        const c = try tx.create(Customer, .{ .name = "Acme", .credit_limit = 1 });
+        const o = try tx.create(Order, .{ .order_number = 11, .amount = 1, .customer = c });
+        c_oid = c.oid;
+        o_oid = o.oid;
+
+        // A member created earlier in THIS transaction resolves.
+        const got = try tx.mkGet(c, Order, .customer, @as(i64, 11));
+        try std.testing.expect(got != null);
+        try std.testing.expect(got.?.oid.eql(o.oid));
+        try std.testing.expectEqual(@as(u64, 1), try tx.mkCount(c, Order, .customer));
+        var it = try tx.mkIter(c, Order, .customer);
+        const e = it.next().?;
+        try std.testing.expectEqual(@as(i64, 11), e.key);
+        try std.testing.expect(e.member.oid.eql(o.oid));
+        try std.testing.expect(it.next() == null);
+
+        // The raw face sees the same staged state (wire mkEntries path).
+        const raw = try tx.mkIterRaw(c_oid.serial, 30, tx.arena());
+        try std.testing.expectEqual(@as(usize, 1), raw.len);
+        try std.testing.expectEqual(o_oid.serial, raw[0].member);
+
+        _ = try expectCommitted(try tx.commit());
+    }
+    {
+        // Post-commit state matches the in-transaction view.
+        var tx = try session.begin(.read_only);
+        defer tx.deinit();
+        const c = Ref(Customer).fromOid(c_oid);
+        const got = try tx.mkGet(c, Order, .customer, @as(i64, 11));
+        try std.testing.expect(got != null);
+        try std.testing.expect(got.?.oid.eql(o_oid));
+    }
+}
+
+test "member-key read-your-writes: staged rekey, delete, and owner delete" {
+    var tdb = try TestDb.init();
+    defer tdb.deinit();
+
+    const db = try tdb.open();
+    defer db.close();
+    var session = db.session();
+    defer session.deinit();
+
+    var c_oid: zom.Oid = undefined;
+    var o11_oid: zom.Oid = undefined;
+    {
+        var tx = try session.begin(.read_write);
+        defer tx.deinit();
+        const c = try tx.create(Customer, .{ .name = "Acme", .credit_limit = 1 });
+        const o = try tx.create(Order, .{ .order_number = 11, .amount = 1, .customer = c });
+        c_oid = c.oid;
+        o11_oid = o.oid;
+        _ = try expectCommitted(try tx.commit());
+    }
+    {
+        var tx = try session.begin(.read_write);
+        defer tx.deinit();
+        const c = Ref(Customer).fromOid(c_oid);
+        const o11 = Ref(Order).fromOid(o11_oid);
+
+        // Staged rekey of the committed member: old key gone NOW.
+        try tx.set(o11, .order_number, @as(i64, 12));
+        try std.testing.expect((try tx.mkGet(c, Order, .customer, @as(i64, 11))) == null);
+        const got12 = try tx.mkGet(c, Order, .customer, @as(i64, 12));
+        try std.testing.expect(got12 != null);
+        try std.testing.expect(got12.?.oid.eql(o11_oid));
+
+        // Staged create + staged delete of it: net invisible.
+        const o2 = try tx.create(Order, .{ .order_number = 2, .amount = 1, .customer = c });
+        const got2 = try tx.mkGet(c, Order, .customer, @as(i64, 2));
+        try std.testing.expect(got2 != null);
+        try tx.delete(o2);
+        try std.testing.expect((try tx.mkGet(c, Order, .customer, @as(i64, 2))) == null);
+
+        // Deleted committed member vanishes from the merged view.
+        const o3 = try tx.create(Order, .{ .order_number = 3, .amount = 1, .customer = c });
+        try tx.delete(o3);
+
+        try std.testing.expectEqual(@as(u64, 1), try tx.mkCount(c, Order, .customer));
+        _ = try expectCommitted(try tx.commit());
+    }
+    {
+        // Final committed state: exactly the rekeyed member.
+        var tx = try session.begin(.read_only);
+        defer tx.deinit();
+        const c = Ref(Customer).fromOid(c_oid);
+        try std.testing.expectEqual(@as(u64, 1), try tx.mkCount(c, Order, .customer));
+        try std.testing.expect((try tx.mkGet(c, Order, .customer, @as(i64, 12))) != null);
+    }
+    {
+        // A deleted owner has no staged entries (commit purges its rows).
+        var tx = try session.begin(.read_write);
+        defer tx.deinit();
+        try tx.delete(Ref(Customer).fromOid(c_oid));
+        var it = try tx.mkIter(Ref(Customer).fromOid(c_oid), Order, .customer);
+        try std.testing.expect(it.next() == null);
+        _ = try expectCommitted(try tx.commit());
+    }
+}
+
 test "member-key uniqueness: duplicate final keys rejected, swap-in-txn allowed" {
     var tdb = try TestDb.init();
     defer tdb.deinit();
@@ -177,7 +294,15 @@ test "member-key uniqueness: duplicate final keys rejected, swap-in-txn allowed"
         _ = try tx.create(Order, .{ .order_number = 7, .amount = 2, .customer = c });
         const result = try tx.commit();
         switch (result) {
-            .conflict => |cf| try std.testing.expectEqual(zom.ConflictKind.duplicate_key, cf.kind),
+            .conflict => |cf| {
+                try std.testing.expectEqual(zom.ConflictKind.duplicate_key, cf.kind);
+                // Dedicated diagnostic fields name the relationship, owner,
+                // and duplicated key directly (the legacy serial/expected/
+                // found triple encodes them positionally).
+                try std.testing.expectEqual(@as(u32, 30), cf.rel_id);
+                try std.testing.expectEqual(c_oid.serial, cf.owner_serial);
+                try std.testing.expect(cf.key != null);
+            },
             .committed => return error.TestExpectedConflict,
         }
     }

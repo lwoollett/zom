@@ -1,11 +1,13 @@
 //! Persistent collections: sets and dictionaries as first-class managed
-//! objects (spec.md "Persistent collections", P0 subset).
+//! objects (spec.md "Persistent collections").
 //!
 //! Semantics implemented here:
 //!   - collections are managed objects with their own OIDs and a monotonic
 //!     revision (their last modifying commit sequence);
-//!   - transaction reads record a dependency on the collection revision
-//!     (coarse-grained per spec P0/P1);
+//!   - transaction reads record a dependency on the collection revision;
+//!     dictionary point reads additionally record fine-grained per-entry
+//!     dependencies (spec P3) so concurrent single-entry changes conflict
+//!     only when the touched entry changed;
 //!   - writes stage overlay deltas; the committed effect is
 //!     `snapshot ⊖ removes ⊕ adds`, independent of the order in which
 //!     setters were called;

@@ -21,6 +21,7 @@ pub const Error = error{
     InvalidRelationshipDeclaration,
     NotFound,
     ClassMismatch,
+    ParentNotRegistered,
     OutOfMemory,
     CorruptionDetected,
 };
@@ -73,6 +74,11 @@ pub const Edge = struct {
 pub const ClassVTable = struct {
     class_id: u64,
     layout_version: u32,
+    /// Declared parent class (0 for roots); the registry carries the
+    /// same link for hierarchy checks (spec.md "Inheritance").
+    parent_class_id: u64 = 0,
+    /// All relationships reachable from this class: inherited from the
+    /// parent chain (same ids, declared by the ancestor) plus own.
     rels: []const RelationshipDesc,
     /// Extract all reference edges from a canonical payload.
     edges_of: *const fn (payload: []const u8, alloc: std.mem.Allocator) Error![]const Edge,
@@ -107,6 +113,8 @@ pub const DynamicPropertyDesc = struct {
 pub const Registry = struct {
     alloc: std.mem.Allocator,
     by_class: std.AutoHashMapUnmanaged(u64, *const ClassVTable) = .empty,
+    /// class_id -> declared parent class_id (spec.md "Inheritance").
+    parent_of: std.AutoHashMapUnmanaged(u64, u64) = .empty,
     dynamic: std.ArrayList(*DynamicPropertyDesc) = .empty,
     dynamic_by_class: std.AutoHashMapUnmanaged(u64, std.ArrayList(*DynamicPropertyDesc)) = .empty,
     by_rel_id: std.AutoHashMapUnmanaged(u32, *const RelationshipDesc) = .empty,
@@ -133,6 +141,7 @@ pub const Registry = struct {
         for (self.allocated.items) |vt| self.alloc.destroy(vt);
         self.allocated.deinit(self.alloc);
         self.by_class.deinit(self.alloc);
+        self.parent_of.deinit(self.alloc);
         self.by_rel_id.deinit(self.alloc);
         self.rel_owner.deinit(self.alloc);
         self.rel_list.deinit(self.alloc);
@@ -141,8 +150,30 @@ pub const Registry = struct {
     pub fn registerClass(self: *Registry, comptime T: type) Error!void {
         const vt = comptime classVTable(T);
         if (self.by_class.contains(vt.class_id)) return error.DuplicateClassId;
+        if (vt.parent_class_id != 0) {
+            // The parent must be registered first: hierarchy checks and
+            // inherited relationship ids resolve through it.
+            if (self.by_class.get(vt.parent_class_id) == null) return error.ParentNotRegistered;
+        }
+        try self.parent_of.put(self.alloc, vt.class_id, vt.parent_class_id);
         for (vt.rels) |rel| {
-            if (self.by_rel_id.contains(rel.id)) return error.DuplicateRelationshipId;
+            // Inherited relationship ids are already registered by the
+            // ancestor (verbatim descriptors); only NEW ids register here.
+            if (self.by_rel_id.contains(rel.id)) {
+                const existing = self.by_rel_id.get(rel.id).?;
+                if (existing.source_class_id != rel.source_class_id or
+                    existing.property_id != rel.property_id)
+                {
+                    return error.DuplicateRelationshipId;
+                }
+                continue;
+            }
+            // A same-id rel from an unrelated class is a collision.
+            if (self.rel_owner.contains(rel.id) and
+                self.rel_owner.get(rel.id).?.class_id != vt.parent_class_id)
+            {
+                return error.DuplicateRelationshipId;
+            }
         }
         const stored = self.alloc.create(ClassVTable) catch return error.OutOfMemory;
         stored.* = vt;
@@ -152,6 +183,7 @@ pub const Registry = struct {
         };
         self.by_class.put(self.alloc, vt.class_id, stored) catch return error.OutOfMemory;
         for (stored.rels) |*rel| {
+            if (self.by_rel_id.contains(rel.id)) continue; // inherited: ancestor owns it
             self.by_rel_id.put(self.alloc, rel.id, rel) catch return error.OutOfMemory;
             self.rel_owner.put(self.alloc, rel.id, stored) catch return error.OutOfMemory;
             self.rel_list.append(self.alloc, rel) catch return error.OutOfMemory;
@@ -160,6 +192,26 @@ pub const Registry = struct {
 
     pub fn classFor(self: *const Registry, class_id: u64) ?*const ClassVTable {
         return self.by_class.get(class_id);
+    }
+
+    /// Declared parent class id, or null for roots / unknown classes.
+    pub fn parentClassIdOf(self: *const Registry, class_id: u64) ?u64 {
+        return self.parent_of.get(class_id);
+    }
+
+    /// True when `class_id` is `ancestor_id` or one of its subclasses
+    /// (spec.md "Inheritance": casting checks the registered class
+    /// hierarchy). Unknown classes match nothing but themselves.
+    pub fn isSubclassOf(self: *const Registry, class_id: u64, ancestor_id: u64) bool {
+        if (class_id == ancestor_id) return true;
+        var current = class_id;
+        var hops: usize = 0;
+        while (hops < 256) : (hops += 1) {
+            const parent = self.parent_of.get(current) orelse return false;
+            if (parent == ancestor_id) return true;
+            current = parent;
+        }
+        return false;
     }
 
     /// Define (or redefine) a dynamic property descriptor. Applications
@@ -209,19 +261,23 @@ pub const Registry = struct {
     }
 };
 
-/// Comptime relationship id of `T.field_sel` (used for typed inverse reads).
+/// Comptime relationship id of `T.field_sel` (used for typed inverse
+/// reads). Walks the inheritance chain: a relationship declared by an
+/// ancestor resolves through its ancestor declaration with the same id.
 pub fn relIdOf(comptime T: type, comptime field_sel: anytype) u32 {
     const field_name = comptime schema.fieldName(field_sel);
-    const j = T.zom;
-    if (!@hasField(@TypeOf(j), "relationships")) {
-        @compileError(@typeName(T) ++ " declares no relationships");
+    if (@hasDecl(T, "zom")) {
+        const j = T.zom;
+        if (@hasField(@TypeOf(j), "relationships")) {
+            const rels = j.relationships;
+            if (@hasField(@TypeOf(rels), field_name)) {
+                const rel = @field(rels, field_name);
+                return @as(u32, @intCast(rel.id));
+            }
+        }
     }
-    const rels = j.relationships;
-    if (!@hasField(@TypeOf(rels), field_name)) {
-        @compileError(@typeName(T) ++ " has no relationship \"" ++ field_name ++ "\"");
-    }
-    const rel = @field(rels, field_name);
-    return rel.id;
+    if (schema.parentTypeOf(T)) |P| return relIdOf(P, field_sel);
+    @compileError(@typeName(T) ++ " has no relationship \"" ++ field_name ++ "\"");
 }
 
 /// Build the runtime vtable for a class with relationship declarations.
@@ -233,7 +289,8 @@ pub fn relIdOf(comptime T: type, comptime field_sel: anytype) u32 {
 ///   },
 /// The target class is the referenced type of the field; `on_delete =
 /// .cascade` marks ownership.
-pub fn classVTable(comptime T: type) ClassVTable {
+/// Relationship descriptors DECLARED by `T` itself (no inherited rels).
+pub fn ownRelDescs(comptime T: type) []const RelationshipDesc {
     comptime {
         const def = schema.classDefOf(T);
         const j = T.zom;
@@ -355,11 +412,50 @@ pub fn classVTable(comptime T: type) ClassVTable {
             const frozen = out;
             break :build &frozen;
         } else &.{};
+        return rels_info;
+    }
+}
 
+/// All relationship descriptors reachable from `T`: inherited from the
+/// parent chain (verbatim — the declaring ancestor owns the id) plus
+/// own. A subclass redeclaring an inherited relationship name or id is
+/// a compile error (inherited relationships are implicit).
+pub fn mergedRelDescs(comptime T: type) []const RelationshipDesc {
+    comptime {
+        const own = ownRelDescs(T);
+        const parent_opt = schema.parentTypeOf(T);
+        if (parent_opt == null) return own;
+        const inherited = mergedRelDescs(parent_opt.?);
+        for (own) |orel| {
+            for (inherited) |irel| {
+                if (std.mem.eql(u8, orel.name, irel.name)) {
+                    @compileError("relationship \"" ++ orel.name ++ "\" of " ++ @typeName(T) ++
+                        " is inherited from " ++ @typeName(parent_opt.?) ++
+                        "; inherited relationships are implicit — remove the redeclaration");
+                }
+                if (orel.id == irel.id) {
+                    @compileError("relationship id " ++ std.fmt.comptimePrint("{d}", .{orel.id}) ++
+                        " of " ++ @typeName(T) ++ " collides with inherited relationship \"" ++
+                        irel.name ++ "\"");
+                }
+            }
+        }
+        var all: [inherited.len + own.len]RelationshipDesc = undefined;
+        @memcpy(all[0..inherited.len], inherited);
+        @memcpy(all[inherited.len..], own);
+        const frozen = all;
+        return &frozen;
+    }
+}
+
+pub fn classVTable(comptime T: type) ClassVTable {
+    comptime {
+        const def = schema.classDefOf(T);
         return .{
             .class_id = def.class_id,
             .layout_version = def.layout_version,
-            .rels = rels_info,
+            .parent_class_id = def.parent_class_id,
+            .rels = mergedRelDescs(T),
             .edges_of = edgesOfFn(T),
             .null_edge = nullEdgeFn(T),
             .key_of = keyOfFn(T),
@@ -379,33 +475,25 @@ fn refTargetOf(comptime FT: type) ?type {
 fn edgesOfFn(comptime T: type) *const fn ([]const u8, std.mem.Allocator) Error![]const Edge {
     return struct {
         fn edgesOf(payload: []const u8, alloc: std.mem.Allocator) Error![]const Edge {
-            const def = comptime schema.classDefOf(T);
-            const j = T.zom;
-            const has_rels = comptime @hasField(@TypeOf(j), "relationships");
+            // Merged set: inherited relationships (same ids as the
+            // declaring ancestor) plus own — subclass payloads emit
+            // inherited edges too.
+            const rels = comptime mergedRelDescs(T);
             const value = try codec.decode(T, payload, alloc);
             var out: std.ArrayList(Edge) = .empty;
-            if (has_rels) {
-                const rels = j.relationships;
-                const R = @TypeOf(rels);
-                const rfields = comptime @typeInfo(R).@"struct".field_names;
-                inline for (rfields) |rname| {
-                    const field_ref = @field(value, rname);
-                    const FT = @FieldType(T, rname);
-                    const maybe: ?ids.Oid = if (@typeInfo(FT) == .optional)
-                        (if (field_ref) |r| r.oid else null)
-                    else
-                        field_ref.oid;
-                    if (maybe) |oid| {
-                        var pid: u32 = 0;
-                        for (def.props) |p| {
-                            if (std.mem.eql(u8, p.name, rname)) pid = p.id;
-                        }
-                        out.append(alloc, .{
-                            .property_id = pid,
-                            .relationship_id = @as(u32, @intCast(@field(rels, rname).id)),
-                            .to_serial = oid.serial,
-                        }) catch return error.OutOfMemory;
-                    }
+            inline for (rels) |rel| {
+                const field_ref = @field(value, rel.name);
+                const FT = @FieldType(T, rel.name);
+                const maybe: ?ids.Oid = if (@typeInfo(FT) == .optional)
+                    (if (field_ref) |r| r.oid else null)
+                else
+                    field_ref.oid;
+                if (maybe) |oid| {
+                    out.append(alloc, .{
+                        .property_id = rel.property_id,
+                        .relationship_id = rel.id,
+                        .to_serial = oid.serial,
+                    }) catch return error.OutOfMemory;
                 }
             }
             return out.items;

@@ -51,6 +51,34 @@ pub fn Ref(comptime T: type) type {
         pub fn fromOid(oid: Oid) Self {
             return .{ .oid = oid };
         }
+
+        /// Compile-time checked upcast to a parent class ref (spec.md
+        /// "Inheritance", single inheritance): zero-cost — the hierarchy
+        /// is proven at compile time; runtime checks still apply on
+        /// resolution. The mirror of `Transaction.cast` (runtime-checked
+        /// downcast).
+        pub fn upcast(self: Self, comptime Parent: type) Ref(Parent) {
+            comptime {
+                const schema = @import("schema.zig");
+                if (T != Parent) {
+                    var current = T;
+                    var found = false;
+                    var hops: usize = 0;
+                    while (hops < 256) : (hops += 1) {
+                        const P = schema.parentTypeOf(current) orelse break;
+                        if (P == Parent) {
+                            found = true;
+                            break;
+                        }
+                        current = P;
+                    }
+                    if (!found) {
+                        @compileError(@typeName(T) ++ " is not a subclass of " ++ @typeName(Parent));
+                    }
+                }
+            }
+            return Ref(Parent).fromOid(self.oid);
+        }
     };
 }
 
