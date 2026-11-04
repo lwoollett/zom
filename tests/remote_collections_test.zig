@@ -94,8 +94,8 @@ test "remote set: membership with overlay, persistence, deletion" {
     {
         const tx = try c.begin(.read_write);
         set = try tx.createSet(9202);
-        m1 = try tx.create(9202, 1, try encodeOrder(a, 1, 1, null));
-        m2 = try tx.create(9202, 1, try encodeOrder(a, 2, 2, null));
+        m1 = (try tx.create(9202, 1, try encodeOrder(a, 1, 1, null))).serial;
+        m2 = (try tx.create(9202, 1, try encodeOrder(a, 2, 2, null))).serial;
         try tx.setAdd(set, m1);
         try tx.setAdd(set, m2);
         try tx.setRemove(set, m2);
@@ -139,8 +139,8 @@ test "remote dict: keys as canonical bytes, ordered iteration, overwrite" {
     {
         const tx = try c.begin(.read_write);
         dict = try tx.createDict(9202, 1, true); // int_signed keys, unique
-        o1 = try tx.create(9202, 1, try encodeOrder(a, 10, 1, null));
-        o2 = try tx.create(9202, 1, try encodeOrder(a, 20, 2, null));
+        o1 = (try tx.create(9202, 1, try encodeOrder(a, 10, 1, null))).serial;
+        o2 = (try tx.create(9202, 1, try encodeOrder(a, 20, 2, null))).serial;
         try tx.dictPut(dict, &keyBytes(20), o2);
         try tx.dictPut(dict, &keyBytes(10), o1);
         // Unique overwrite: key 10 now maps to o2.
@@ -180,8 +180,8 @@ test "remote inverses and member-key dictionaries from payloads" {
     var order: u64 = 0;
     {
         const tx = try c.begin(.read_write);
-        customer = try tx.create(9201, 1, try encodeCustomer(a, "Acme", 1));
-        order = try tx.create(9202, 1, try encodeOrder(a, 5, 1, customer));
+        customer = (try tx.create(9201, 1, try encodeCustomer(a, "Acme", 1))).serial;
+        order = (try tx.create(9202, 1, try encodeOrder(a, 5, 1, customer))).serial;
         _ = try expectCommittedSeq(try tx.commit(null));
     }
     {
@@ -227,7 +227,7 @@ test "subscription: long-poll delivers commits made by another client" {
     var serial: u64 = 0;
     {
         const tx = try watcher.begin(.read_write);
-        serial = try tx.create(9201, 1, try encodeCustomer(a, "v1", 1));
+        serial = (try tx.create(9201, 1, try encodeCustomer(a, "v1", 1))).serial;
         _ = try expectCommittedSeq(try tx.commit(null));
     }
 

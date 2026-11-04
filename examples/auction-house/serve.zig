@@ -120,21 +120,18 @@ fn seedDemoLots() !void {
     defer tx.deinit();
     const house = (try tx.getRoot(model.House, "house")) orelse return error.NoHouse;
     const house_name = try tx.get(house, .name);
-    var next = try tx.get(house, .next_lot_no);
+    defer _ = house_name;
     for (items) |it| {
         const lot = model.Lot{
             .title = it.t,
             .description = it.d,
             .reserve_cents = it.r,
-            .lot_no = next,
+            .lot_no = 0, // assign-me: numbered per house by the authority
             .created_ms = now,
             .house = house,
         };
         _ = try tx.create(model.Lot, lot);
-        next += 1;
     }
-    try tx.set(house, .next_lot_no, next);
-    _ = house_name;
     switch (try tx.commit()) {
         .committed => {},
         .conflict => return error.Conflict,

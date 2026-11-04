@@ -586,3 +586,87 @@ test "T-25 invalidation with an active reader: returned values remain unchanged"
     try std.testing.expectEqualStrings("v1", first);
     try std.testing.expectEqualStrings("v1", second);
 }
+
+// ---- zomorbdemo issues pass: field widths + collection handles ----------
+
+const Gadget = struct {
+    pub const zom = .{
+        .class_id = 9501,
+        .layout_version = 1,
+        .property_ids = .{ .suit = 1, .delta = 2, .ratio = 3, .holder_serial = 4 },
+    };
+    suit: u8 = 0,
+    delta: i8 = 0,
+    ratio: f32 = 0,
+    holder_serial: i64 = 0,
+};
+
+test "u8/i8/f32 fields round trip and survive restart" {
+    var tdb = try TestDb.init();
+    defer tdb.deinit();
+
+    var g_oid: zom.Oid = undefined;
+    {
+        const db = try tdb.open();
+        defer db.close();
+        var session = db.session();
+        defer session.deinit();
+        var tx = try session.begin(.read_write);
+        defer tx.deinit();
+        const g = try tx.create(Gadget, .{ .suit = 200, .delta = -100, .ratio = 0.25 });
+        g_oid = g.oid;
+        try std.testing.expectEqual(@as(u8, 200), try tx.get(g, .suit));
+        try std.testing.expectEqual(@as(i8, -100), try tx.get(g, .delta));
+        try std.testing.expectEqual(@as(f32, 0.25), try tx.get(g, .ratio));
+        // f32 exactness through the widened f64 canonical encoding.
+        try tx.set(g, .ratio, @as(f32, 3.14159));
+        _ = try expectCommitted(try tx.commit());
+    }
+    {
+        const db = try tdb.open();
+        defer db.close();
+        var session = db.session();
+        defer session.deinit();
+        var tx = try session.begin(.read_only);
+        defer tx.deinit();
+        const g = zom.Ref(Gadget).fromOid(g_oid);
+        try std.testing.expectEqual(@as(u8, 200), try tx.get(g, .suit));
+        try std.testing.expectEqual(@as(i8, -100), try tx.get(g, .delta));
+        try std.testing.expectEqual(@as(f32, 3.14159), try tx.get(g, .ratio));
+    }
+}
+
+test "collectionFromSerial reconstructs typed handles without internals" {
+    var tdb = try TestDb.init();
+    defer tdb.deinit();
+    const db = try tdb.open();
+    defer db.close();
+    var session = db.session();
+    defer session.deinit();
+
+    var seq_serial: i64 = 0;
+    var g_oid: zom.Oid = undefined;
+    {
+        var tx = try session.begin(.read_write);
+        defer tx.deinit();
+        const seq = try tx.createSeq(Gadget);
+        const g = try tx.create(Gadget, .{});
+        g_oid = g.oid;
+        try tx.seqAppend(seq, g);
+        // The consumer-side persistence pattern: store the serial as an
+        // i64 property, reconstruct via collectionFromSerial — no
+        // tx.db.db_id reach-ins.
+        try tx.set(g, .holder_serial, @as(i64, @intCast(seq.oid.serial)));
+        seq_serial = @intCast(seq.oid.serial);
+        _ = try expectCommitted(try tx.commit());
+    }
+    {
+        var tx = try session.begin(.read_only);
+        defer tx.deinit();
+        const g = zom.Ref(Gadget).fromOid(g_oid);
+        const stored: i64 = try tx.get(g, .holder_serial);
+        const seq = tx.collectionFromSerial(zom.SeqRef(Gadget), @intCast(stored));
+        try std.testing.expectEqual(@as(u64, 1), try tx.seqCount(seq));
+        try std.testing.expectEqual(seq_serial, stored);
+    }
+}

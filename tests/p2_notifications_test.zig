@@ -228,7 +228,7 @@ fn seedCustomersMethod(tx: *zom.Transaction, input: []const u8, out_alloc: std.m
         var payload: std.ArrayList(u8) = .empty;
         const value = Customer{ .name = try out_alloc.dupe(u8, name), .credit_limit = credit };
         try @import("zom").codec.encode(Customer, out_alloc, &value, &payload);
-        s.* = try tx.createRaw(class_id, layout, payload.items);
+        s.* = (try tx.createRaw(class_id, layout, payload.items)).serial;
     }
     const packed_out = try out_alloc.alloc(u8, count * 8);
     for (serials, 0..) |s, i| {
@@ -277,7 +277,7 @@ test "batched reads: one round trip, certificates on repeat" {
     {
         const tx = try c.begin(.read_write);
         for (0..3) |i| {
-            serials[i] = try tx.create(class_id, layout, try encodeCustomer(arena_state.allocator(), "b", @intCast(i)));
+            serials[i] = (try tx.create(class_id, layout, try encodeCustomer(arena_state.allocator(), "b", @intCast(i)))).serial;
         }
         _ = try expectCommittedSeq(try tx.commit(null));
     }

@@ -15,9 +15,8 @@ const Ref = zom.Ref;
 
 const Project = struct {
     pub const zom = .{
-        .class_id = 20001,
+        .auto_ids = true, // ids derived from names (T-31); stable per name
         .layout_version = 1,
-        .property_ids = .{ .name = 1, .created_ms = 2 },
     };
     name: []const u8,
     created_ms: i64,
@@ -25,12 +24,10 @@ const Project = struct {
 
 const Task = struct {
     pub const zom = .{
-        .class_id = 20002,
+        .auto_ids = true, // ids derived from names (T-31); stable per name
         .layout_version = 1,
-        .property_ids = .{ .title = 1, .priority = 2, .done = 3, .project = 4 },
         .relationships = .{
             .project = .{
-                .id = 100,
                 .cardinality = .one_to_many,
                 .on_delete = .cascade,
                 .member_key = .{ .field = .priority, .unique = false },

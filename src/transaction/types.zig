@@ -31,6 +31,22 @@ pub const Error = error{
     StorageError,
     OutOfMemory,
     CorruptionDetected,
+    AutoIdScopeRequired,
+    AutoIdImmutable,
+};
+
+/// One auto-increment value assigned into a create payload (spec
+/// "Auto-increment properties"). Surfaced through `createRaw` results and
+/// the remote `create_object` response so remote clients get
+/// read-your-writes on assigned values without a follow-up read.
+pub const AssignedProp = struct { property_id: u32, value: u64 };
+
+/// Result of a raw create: the allocated serial plus any auto-increment
+/// values assigned into the staged payload (`assigned` is empty for
+/// classes without auto properties).
+pub const RawCreateResult = struct {
+    serial: u64,
+    assigned: []const AssignedProp = &.{},
 };
 
 pub const ConflictKind = enum {

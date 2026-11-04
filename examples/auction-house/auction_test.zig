@@ -169,7 +169,7 @@ test "consign, bid, settle, tamper, cascade, restart — the full story" {
                     .rank = -200_000,
                     .lot = model.refFor(model.Lot, alice.database_id, l1.serial),
                 };
-                const serial = try tx_a.create(model.bid_class_id, 1, try model.encodePayload(model.Bid, a, &value));
+                const serial = (try tx_a.create(model.bid_class_id, 1, try model.encodePayload(model.Bid, a, &value))).serial;
                 try tx_a.freeze(serial);
                 switch (try tx_a.commit(null)) {
                     .committed => {},
@@ -184,7 +184,7 @@ test "consign, bid, settle, tamper, cascade, restart — the full story" {
                     .rank = -210_000,
                     .lot = model.refFor(model.Lot, bob.database_id, l1.serial),
                 };
-                const serial = try tx_b.create(model.bid_class_id, 1, try model.encodePayload(model.Bid, a, &value));
+                const serial = (try tx_b.create(model.bid_class_id, 1, try model.encodePayload(model.Bid, a, &value))).serial;
                 try tx_b.freeze(serial);
                 switch (try tx_b.commit(null)) {
                     .conflict => {}, // detected: the dictionary changed underneath

@@ -8,7 +8,11 @@
 
 const std = @import("std");
 
-pub const protocol_version: u32 = 1;
+/// 2: `create_object` responses carry assigned auto-increment
+/// (property_id, value) pairs after the serial (spec "Auto-increment
+/// properties"); new error categories auto_id_scope_required /
+/// auto_id_immutable.
+pub const protocol_version: u32 = 2;
 pub const max_frame_len: u32 = 1 << 20;
 
 pub const Op = enum(u16) {
@@ -78,6 +82,8 @@ pub const ErrorCode = enum(u16) {
     out_of_memory = 23,
     not_connected = 24,
     immutable_violation = 25,
+    auto_id_scope_required = 26,
+    auto_id_immutable = 27,
 };
 
 /// Map an embedded-runtime error to its wire category.
@@ -100,6 +106,8 @@ pub fn codeFor(err: anyerror) ErrorCode {
         error.CascadeLimitExceeded => .cascade_limit_exceeded,
         error.OwnershipCycle => .ownership_cycle,
         error.LifetimeViolation => .lifetime_violation,
+        error.AutoIdScopeRequired => .auto_id_scope_required,
+        error.AutoIdImmutable => .auto_id_immutable,
         error.ImmutableViolation => .immutable_violation,
         error.DuplicateKey => .duplicate_key,
         error.CorruptionDetected => .corruption_detected,
@@ -133,6 +141,8 @@ pub fn errorFor(code: ErrorCode) anyerror {
         .cascade_limit_exceeded => error.CascadeLimitExceeded,
         .ownership_cycle => error.OwnershipCycle,
         .lifetime_violation => error.LifetimeViolation,
+        .auto_id_scope_required => error.AutoIdScopeRequired,
+        .auto_id_immutable => error.AutoIdImmutable,
         .immutable_violation => error.ImmutableViolation,
         .duplicate_key => error.DuplicateKey,
         .permission_denied => error.PermissionDenied,

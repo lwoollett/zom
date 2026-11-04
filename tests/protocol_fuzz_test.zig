@@ -109,6 +109,20 @@ test "protocol: random bytes never crash the decoders" {
     }
 }
 
+test "protocol: auto-id error codes round trip" {
+    // The dedicated categories must survive the wire in both directions
+    // (spec "Auto-increment properties") — never folded into
+    // storage_error.
+    const pairs = .{
+        .{ error.AutoIdScopeRequired, protocol.ErrorCode.auto_id_scope_required },
+        .{ error.AutoIdImmutable, protocol.ErrorCode.auto_id_immutable },
+    };
+    inline for (pairs) |p| {
+        try std.testing.expectEqual(p[1], protocol.codeFor(p[0]));
+        try std.testing.expectEqual(p[0], protocol.errorFor(p[1]));
+    }
+}
+
 test "protocol: conflict code mapping covers every conflict kind" {
     // Every runtime ConflictKind must map to a wire code and back losslessly.
     const kinds = [_]zom.ConflictKind{

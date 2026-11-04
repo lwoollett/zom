@@ -154,6 +154,32 @@ pub fn requireMutable(flags: u32) Error!void {
     if (flags & types.flag_immutable != 0) return error.ImmutableViolation;
 }
 
+/// Strip staged collection-delta ADDs whose member is an object created
+/// and deleted within this transaction (spec "Collection members":
+/// deleting a member removes its maintained memberships). Without this,
+/// the never-persisted member's staged adds commit as dangling entries.
+/// Membership cleanup at the mutation site — the ordered op log is
+/// otherwise untouched (no coalescing).
+pub fn purgeStagedMemberAdds(tx: *Transaction, serial: u64) void {
+    var it = tx.collection_deltas.iterator();
+    while (it.next()) |e| {
+        const ops = &e.value_ptr.ops;
+        var i: usize = 0;
+        while (i < ops.items.len) {
+            switch (ops.items[i]) {
+                .add => |entry| {
+                    if (entry.member == serial) {
+                        _ = ops.orderedRemove(i);
+                        continue;
+                    }
+                },
+                .remove => {},
+            }
+            i += 1;
+        }
+    }
+}
+
 pub fn readMetaU64(conn: sqlite.Conn, key: []const u8) Error!?u64 {
     var stmt = try conn.prepare("SELECT value FROM meta WHERE key = ?;");
     defer stmt.finalize();

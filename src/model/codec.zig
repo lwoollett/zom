@@ -66,19 +66,20 @@ pub fn encodePropertyParts(comptime FT: type, value: FT, alloc: std.mem.Allocato
     if (FT == bool) {
         return .{ .tag = .boolean, .value = try alloc.dupe(u8, &[_]u8{@intFromBool(value)}) };
     }
-    if (FT == i64 or FT == i32 or FT == i16) {
+    if (FT == i64 or FT == i32 or FT == i16 or FT == i8) {
         var raw: [8]u8 = undefined;
         std.mem.writeInt(u64, &raw, @bitCast(@as(i64, value)), .little);
         return .{ .tag = .int_signed, .value = try alloc.dupe(u8, &raw) };
     }
-    if (FT == u64 or FT == u32 or FT == u16) {
+    if (FT == u64 or FT == u32 or FT == u16 or FT == u8) {
         var raw: [8]u8 = undefined;
         std.mem.writeInt(u64, &raw, @as(u64, value), .little);
         return .{ .tag = .int_unsigned, .value = try alloc.dupe(u8, &raw) };
     }
-    if (FT == f64) {
+    if (FT == f64 or FT == f32) {
+        // f32 widens to f64 (exact) — one canonical float tag/width.
         var raw: [8]u8 = undefined;
-        std.mem.writeInt(u64, &raw, @bitCast(value), .little);
+        std.mem.writeInt(u64, &raw, @bitCast(@as(f64, value)), .little);
         return .{ .tag = .float, .value = try alloc.dupe(u8, &raw) };
     }
     if (FT == []const u8) {
@@ -97,20 +98,21 @@ fn encodeValue(comptime FT: type, v: FT, alloc: std.mem.Allocator, out: *std.Arr
     if (FT == bool) {
         try appendTag(out, alloc, .boolean);
         try append(out, alloc, &[1]u8{@intFromBool(v)});
-    } else if (FT == i64 or FT == i32 or FT == i16) {
+    } else if (FT == i64 or FT == i32 or FT == i16 or FT == i8) {
         try appendTag(out, alloc, .int_signed);
         var b: [8]u8 = undefined;
         std.mem.writeInt(u64, &b, @bitCast(@as(i64, v)), .little);
         try append(out, alloc, &b);
-    } else if (FT == u64 or FT == u32 or FT == u16) {
+    } else if (FT == u64 or FT == u32 or FT == u16 or FT == u8) {
         try appendTag(out, alloc, .int_unsigned);
         var b: [8]u8 = undefined;
         std.mem.writeInt(u64, &b, @as(u64, v), .little);
         try append(out, alloc, &b);
-    } else if (FT == f64) {
+    } else if (FT == f64 or FT == f32) {
+        // f32 widens to f64 (exact) — one canonical float tag/width.
         try appendTag(out, alloc, .float);
         var b: [8]u8 = undefined;
-        std.mem.writeInt(u64, &b, @bitCast(v), .little);
+        std.mem.writeInt(u64, &b, @bitCast(@as(f64, v)), .little);
         try append(out, alloc, &b);
     } else if (FT == []const u8) {
         try appendTag(out, alloc, .string);
@@ -199,18 +201,19 @@ fn decodeValue(comptime FT: type, tag: Tag, cur: *Cursor, alloc: std.mem.Allocat
             return b != 0;
         },
         .int_signed => {
-            if (FT != i64 and FT != i32 and FT != i16) return error.CorruptionDetected;
+            if (FT != i64 and FT != i32 and FT != i16 and FT != i8) return error.CorruptionDetected;
             const raw = try cur.takeI64();
             return @intCast(raw);
         },
         .int_unsigned => {
-            if (FT != u64 and FT != u32 and FT != u16) return error.CorruptionDetected;
+            if (FT != u64 and FT != u32 and FT != u16 and FT != u8) return error.CorruptionDetected;
             const raw = try cur.takeU64();
             return @intCast(raw);
         },
         .float => {
-            if (FT != f64) return error.CorruptionDetected;
-            return @bitCast(try cur.takeU64());
+            if (FT != f64 and FT != f32) return error.CorruptionDetected;
+            const wide: f64 = @bitCast(try cur.takeU64());
+            return if (FT == f32) @as(FT, @floatCast(wide)) else wide;
         },
         .string => {
             if (FT != []const u8) return error.CorruptionDetected;

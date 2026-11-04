@@ -434,6 +434,61 @@ test "cascade is atomic: a mid-cascade failure leaves nothing deleted" {
     }
 }
 
+test "cascade refuses frozen children; authority thaw unlocks (zom_issues #10)" {
+    var tdb = try TestDb.init();
+    defer tdb.deinit();
+
+    const db = try tdb.open();
+    defer db.close();
+    var session = db.session();
+    defer session.deinit();
+
+    var asm_oid: zom.Oid = undefined;
+    var p1_oid: zom.Oid = undefined;
+    {
+        var tx = try session.begin(.read_write);
+        defer tx.deinit();
+        const assembly = try tx.create(Customer, .{ .name = "Assembly", .credit_limit = 0 });
+        const p1 = try tx.create(Part, .{ .label = "frozen-child", .assembly = assembly });
+        asm_oid = assembly.oid;
+        p1_oid = p1.oid;
+        // Freeze-at-create pattern: the child is frozen history from
+        // its first commit onward.
+        try tx.freeze(p1);
+        _ = try expectCommitted(try tx.commit());
+    }
+    {
+        // Deleting the owner would cascade into the frozen child: the
+        // check is uniform with tx.delete / nullify — deterministic
+        // ImmutableViolation at mutation time, nothing deleted.
+        var tx = try session.begin(.read_write);
+        defer tx.deinit();
+        try tx.delete(Ref(Customer).fromOid(asm_oid));
+        try std.testing.expectError(error.ImmutableViolation, tx.commit());
+    }
+    {
+        var tx = try session.begin(.read_only);
+        defer tx.deinit();
+        try std.testing.expectEqualStrings("frozen-child", try tx.get(Ref(Part).fromOid(p1_oid), .label));
+        try std.testing.expectEqualStrings("Assembly", try tx.get(Ref(Customer).fromOid(asm_oid), .name));
+    }
+    {
+        // The sanctioned way to destroy frozen history: explicit
+        // authority thaw, then the cascade proceeds.
+        try db.thaw(p1_oid.serial);
+        var tx = try session.begin(.read_write);
+        defer tx.deinit();
+        try tx.delete(Ref(Customer).fromOid(asm_oid));
+        _ = try expectCommitted(try tx.commit());
+    }
+    {
+        var tx = try session.begin(.read_only);
+        defer tx.deinit();
+        try std.testing.expectError(error.NotFound, tx.get(Ref(Part).fromOid(p1_oid), .label));
+        try std.testing.expectError(error.NotFound, tx.get(Ref(Customer).fromOid(asm_oid), .name));
+    }
+}
+
 test "T-18 ownership cycle is rejected" {
     var tdb = try TestDb.init();
     defer tdb.deinit();

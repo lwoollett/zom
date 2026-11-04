@@ -4,6 +4,8 @@
 
 comptime {
     _ = @import("integration_test.zig");
+    _ = @import("auto_id_test.zig");
+    _ = @import("auto_increment_test.zig");
     _ = @import("collections_test.zig");
     _ = @import("p0_completion_test.zig");
     _ = @import("generative_test.zig");
@@ -11,6 +13,7 @@ comptime {
     _ = @import("inheritance_test.zig");
     _ = @import("p1_completion_test.zig");
     _ = @import("remote_test.zig");
+    _ = @import("remote_auto_id_test.zig");
     _ = @import("p2_notifications_test.zig");
     _ = @import("remote_collections_test.zig");
     _ = @import("p3_test.zig");

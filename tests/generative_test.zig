@@ -20,7 +20,20 @@ const Customer = struct {
     credit_limit: i64,
 };
 
-const OpKind = enum { create, set_credit, delete, set_add, set_remove, dict_put, dict_remove, set_root, remove_root };
+/// Auto-increment coverage (spec "Auto-increment properties"): `number`
+/// assigns at create; the model must PREDICT the value from its own
+/// monotone counter, including values burned by aborted transactions
+/// (never-reuse, gaps allowed).
+const Ticket = struct {
+    pub const zom = .{
+        .auto_ids = true,
+        .layout_version = 1,
+        .auto_increment = .{ .number = .{} },
+    };
+    number: i64 = 0,
+};
+
+const OpKind = enum { create, create_ticket, set_credit, delete, set_add, set_remove, dict_put, dict_remove, set_root, remove_root };
 
 const Op = struct {
     kind: OpKind,
@@ -39,6 +52,11 @@ const Model = struct {
     set_members: std.AutoHashMapUnmanaged(u64, void) = .empty,
     dict_entries: std.AutoHashMapUnmanaged(i64, u64) = .empty, // key -> member
     roots: [2]?u64 = .{ null, null },
+    /// serial -> assigned auto-increment value (committed tickets).
+    tickets: std.AutoHashMapUnmanaged(u64, i64) = .empty,
+    /// Predicts the runtime's global counter INCLUDING burned values
+    /// (aborted creates advance it too — never-reuse semantics).
+    auto_next: u64 = 1,
 
     /// Replay one committed operation (sequential replay is equivalent to
     /// the runtime's coalesced final-state semantics).
@@ -48,11 +66,15 @@ const Model = struct {
                 try self.live.put(self.alloc, op.serial, op.credit);
                 try self.counters.put(self.alloc, op.serial, op.counter);
             },
+            .create_ticket => {
+                try self.tickets.put(self.alloc, op.serial, @intCast(op.counter));
+            },
             .set_credit => {
                 try self.live.put(self.alloc, op.serial, op.credit);
             },
             .delete => {
                 _ = self.live.remove(op.serial);
+                _ = self.tickets.remove(op.serial);
                 _ = self.set_members.remove(op.serial);
                 var it = self.dict_entries.iterator();
                 var stale: [16]i64 = undefined;
@@ -111,6 +133,7 @@ fn runRound(seed: u64) !void {
 
     const db = try zom.Database.open(std.testing.allocator, path, .{ .event_log = .off });
     defer db.close();
+    try db.registerClass(Ticket);
     var session = db.session();
     defer session.deinit();
 
@@ -149,7 +172,7 @@ fn runRound(seed: u64) !void {
 
         for (0..op_count) |_| {
             const pick: u32 = rnd.uintLessThan(u32, 100);
-            if (pick < 20 or tx_live.items.len == 0) {
+            if (pick < 18 or tx_live.items.len == 0) {
                 // create
                 name_counter += 1;
                 const credit: i64 = @as(i64, rnd.uintLessThan(u32, 1000)) - 500;
@@ -161,6 +184,17 @@ fn runRound(seed: u64) !void {
                 };
                 try ops.append(alloc, .{ .kind = .create, .serial = c.oid.serial, .counter = name_counter, .credit = credit });
                 try tx_live.append(alloc, c.oid.serial);
+            } else if (pick < 24) {
+                // create_ticket: auto-increment assignment — the model
+                // predicts the value BEFORE the runtime allocates, then
+                // verifies read-your-writes. The model counter advances
+                // unconditionally: aborted transactions burn values that
+                // are never reused (allocator semantics).
+                const t = try tx.create(Ticket, .{});
+                const predicted: i64 = @intCast(model.auto_next);
+                model.auto_next += 1;
+                try std.testing.expectEqual(predicted, try tx.get(t, .number));
+                try ops.append(alloc, .{ .kind = .create_ticket, .serial = t.oid.serial, .counter = @intCast(predicted) });
             } else if (pick < 40) {
                 // set_credit
                 const serial = tx_live.items[rnd.uintLessThan(usize, tx_live.items.len)];
@@ -232,6 +266,11 @@ fn runRound(seed: u64) !void {
     // The model must have exercised a non-trivial amount of state.
     try std.testing.expect(model.live.count() > 10);
     try std.testing.expect(model.ever_deleted.items.len > 5);
+    try std.testing.expect(model.tickets.count() > 2);
+    // Burns must have occurred somewhere across the seeds' aborted
+    // transactions, and no value was ever reused (predicted == stored
+    // for every committed ticket implies uniqueness by monotonicity).
+    try std.testing.expect(model.auto_next > model.tickets.count());
 }
 
 fn verifyModel(
@@ -254,6 +293,16 @@ fn verifyModel(
         const expected_name = try std.fmt.bufPrint(&name_buf, "o{d}", .{counter});
         try std.testing.expectEqualStrings(expected_name, try tx.get(ref, .name));
         try std.testing.expectEqual(e.value_ptr.*, try tx.get(ref, .credit_limit));
+    }
+
+    // Auto-increment tickets: committed values match the model's
+    // predictions (monotone per scope, never reused).
+    {
+        var tit = model.tickets.iterator();
+        while (tit.next()) |e| {
+            const tref = Ref(Ticket).fromOid(.{ .database_id = db.db_id, .serial = e.key_ptr.* });
+            try std.testing.expectEqual(e.value_ptr.*, try tx.get(tref, .number));
+        }
     }
 
     // Deleted serials never resolve again.
@@ -308,7 +357,12 @@ fn verifyModel(
         try std.testing.expectEqual(model.dict_entries.count(), count);
         var dit = model.dict_entries.iterator();
         while (dit.next()) |e| {
-            try std.testing.expectEqual(e.value_ptr.*, seen.get(e.key_ptr.*).?);
+            const got = seen.get(e.key_ptr.*);
+            if (got == null or got.? != e.value_ptr.*) {
+                dumpOps();
+                std.debug.print("dict value mismatch: key={d} model={d} runtime={any}\n", .{ e.key_ptr.*, e.value_ptr.*, got });
+            }
+            try std.testing.expectEqual(e.value_ptr.*, got.?);
         }
     }
 

@@ -111,6 +111,13 @@ pub fn initOrRecover(db: *Database) Error!void {
             \\  changed_collections BLOB NOT NULL,
             \\  roots_changed INTEGER NOT NULL
             \\);
+            \\CREATE TABLE auto_id_counters(
+            \\  class_id INTEGER NOT NULL,
+            \\  property_id INTEGER NOT NULL,
+            \\  owner_serial INTEGER NOT NULL,
+            \\  reserved_upto INTEGER NOT NULL,
+            \\  PRIMARY KEY (class_id, property_id, owner_serial)
+            \\) WITHOUT ROWID;
         );
         errdefer db.writer.exec("ROLLBACK;") catch {};
 
@@ -230,6 +237,13 @@ pub fn initOrRecover(db: *Database) Error!void {
         \\  changed_collections BLOB NOT NULL,
         \\  roots_changed INTEGER NOT NULL
         \\);
+        \\CREATE TABLE IF NOT EXISTS auto_id_counters(
+        \\  class_id INTEGER NOT NULL,
+        \\  property_id INTEGER NOT NULL,
+        \\  owner_serial INTEGER NOT NULL,
+        \\  reserved_upto INTEGER NOT NULL,
+        \\  PRIMARY KEY (class_id, property_id, owner_serial)
+        \\) WITHOUT ROWID;
     );
     try migrateOutcomesRequestSeq(db);
     if (try metaU64(db, "root_revision") == null) {

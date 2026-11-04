@@ -44,7 +44,7 @@ test "embedded: freeze then updateRaw rejects" {
     {
         var tx = try session.begin(.read_write);
         defer tx.deinit();
-        serial = try tx.createRaw(class_id, layout, try encodePlain(a, 7));
+        serial = (try tx.createRaw(class_id, layout, try encodePlain(a, 7))).serial;
         _ = try expectCommitted(try tx.commit());
     }
     {
@@ -84,7 +84,7 @@ test "remote parity: freeze/thaw over the wire" {
     var serial: u64 = 0;
     {
         const tx = try c.begin(.read_write);
-        serial = try tx.create(class_id, layout, try encodePlain(a, 7));
+        serial = (try tx.create(class_id, layout, try encodePlain(a, 7))).serial;
         _ = try expectCommitted(try tx.commit(null));
     }
     // Freeze through a transaction.
@@ -140,7 +140,7 @@ test "remote parity: dynamic properties over the wire" {
     var serial: u64 = 0;
     {
         const tx = try c.begin(.read_write);
-        serial = try tx.create(class_id, layout, try encodePlain(a, 1));
+        serial = (try tx.create(class_id, layout, try encodePlain(a, 1))).serial;
         try tx.setDynamic(serial, 90, .{ .int = 1234 });
         try tx.setDynamic(serial, 91, .{ .text = "wire-note" });
         _ = try expectCommitted(try tx.commit(null));

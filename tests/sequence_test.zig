@@ -42,9 +42,9 @@ test "sequence: append, ordered iteration, persistence" {
         const a = try tx.create(Note, .{ .text = "a" });
         const b = try tx.create(Note, .{ .text = "b" });
         const c = try tx.create(Note, .{ .text = "c" });
-        try std.testing.expectEqual(@as(u64, 0), try tx.seqAppend(seq, a));
-        try std.testing.expectEqual(@as(u64, 1), try tx.seqAppend(seq, b));
-        try std.testing.expectEqual(@as(u64, 2), try tx.seqAppend(seq, c));
+        try tx.seqAppend(seq, a);
+        try tx.seqAppend(seq, b);
+        try tx.seqAppend(seq, c);
         // Read-your-writes within the transaction.
         try std.testing.expectEqual(@as(u64, 3), try tx.seqCount(seq));
         _ = try expectCommitted(try tx.commit());

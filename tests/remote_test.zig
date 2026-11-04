@@ -123,7 +123,7 @@ const EmbeddedCtx = struct {
 
     fn eCreate(ctx: *anyopaque, txn: u64, payload: []const u8) anyerror!u64 {
         const self: *EmbeddedCtx = @ptrCast(@alignCast(ctx));
-        return try (try self.txFor(txn)).createRaw(class_id, layout, payload);
+        return (try (try self.txFor(txn)).createRaw(class_id, layout, payload)).serial;
     }
 
     fn eRead(ctx: *anyopaque, txn: u64, serial: u64) anyerror!ReadResult {
@@ -199,7 +199,7 @@ const RemoteCtx = struct {
 
     fn rCreate(ctx: *anyopaque, txn: u64, payload: []const u8) anyerror!u64 {
         const self: *RemoteCtx = @ptrCast(@alignCast(ctx));
-        return try (try self.txFor(txn)).create(class_id, layout, payload);
+        return (try (try self.txFor(txn)).create(class_id, layout, payload)).serial;
     }
 
     fn rRead(ctx: *anyopaque, txn: u64, serial: u64) anyerror!ReadResult {
@@ -408,7 +408,7 @@ test "cache correctness: reads through transactions always see fresh values" {
     var serial: u64 = 0;
     {
         const tx = try a.begin(.read_write);
-        serial = try tx.create(class_id, layout, try encodeCustomer(a_alloc, "v1", 1));
+        serial = (try tx.create(class_id, layout, try encodeCustomer(a_alloc, "v1", 1))).serial;
         const r = try tx.read(serial);
         try std.testing.expectEqualStrings("v1", (try decodeCustomer(a_alloc, r.payload)).name);
         _ = try expectCommittedSeq(try tx.commit(null));
@@ -455,7 +455,7 @@ test "INV-13: lost commit response resolves via durable outcome" {
     var serial: u64 = 0;
     {
         const tx = try c.begin(.read_write);
-        serial = try tx.create(class_id, layout, try encodeCustomer(arena_state.allocator(), "Kept", 5));
+        serial = (try tx.create(class_id, layout, try encodeCustomer(arena_state.allocator(), "Kept", 5))).serial;
         try std.testing.expectError(error.OutcomeUnknown, tx.commit(key));
     }
     env.db.fault_point = .none;
@@ -516,7 +516,7 @@ test "disconnect: abandoned transactions never commit" {
         const c = try env.client();
         serial = blk: {
             const tx = try c.begin(.read_write);
-            break :blk try tx.create(class_id, layout, try encodeCustomer(arena_state.allocator(), "Ghost", 0));
+            break :blk (try tx.create(class_id, layout, try encodeCustomer(arena_state.allocator(), "Ghost", 0))).serial;
         };
         c.close();
     }
@@ -591,7 +591,7 @@ test "wire conflict carries rel/owner/key diagnostics; mk reads see staged state
         var value = Shop{ .name = "Main" };
         var buf: std.ArrayList(u8) = .empty;
         try zom.codec.encode(Shop, a, &value, &buf);
-        shop_serial = try tx.create(shop_class_id, 1, buf.items);
+        shop_serial = (try tx.create(shop_class_id, 1, buf.items)).serial;
         switch (try tx.commit(null)) {
             .committed => {},
             .conflict => return error.TestUnexpectedConflict,
@@ -623,7 +623,7 @@ test "wire conflict carries rel/owner/key diagnostics; mk reads see staged state
     // (read-your-writes over the wire; the server merges staged state).
     {
         const tx = try c.begin(.read_write);
-        const sku_serial = try tx.create(sku_class_id, 1, try encodeSku(a, 8, shop));
+        const sku_serial = (try tx.create(sku_class_id, 1, try encodeSku(a, 8, shop))).serial;
         const entries = try tx.mkEntries(shop_rel_id, shop_serial);
         try std.testing.expectEqual(@as(usize, 1), entries.len);
         try std.testing.expectEqual(sku_serial, entries[0].member);
@@ -654,7 +654,7 @@ test "T-25 invalidation with an active reader: returned values remain unchanged"
     var serial: u64 = 0;
     {
         const tx = try wr.begin(.read_write);
-        serial = try tx.create(class_id, layout, try encodeCustomer(a, "v1", 1));
+        serial = (try tx.create(class_id, layout, try encodeCustomer(a, "v1", 1))).serial;
         _ = try expectCommittedSeq(try tx.commit(null));
     }
     const v1_bytes = try encodeCustomer(a, "v1", 1);
