@@ -44,6 +44,20 @@ PASSED = italic secondary. No pills, no capsules, no card borders.
   — paddle № II`, `bid must be at least…`, `the room is too fast —
   try again`. Input fields take plain typeable numbers (no separators);
   displays always use grouped money.
+- The rostrum: house sign-in is the same desk in a third mode (house
+  passphrase only; when signed in it becomes the consignment desk with
+  title/description/reserve ledger-lines and the collected-paddles
+  list). House controls are quiet text actions in the price column —
+  `bring the hammer down` on open lots, `thaw · reopen for edits` on
+  closed ones. The pace: a mono countdown under each price (`closes
+  4:32`, oxblood `going once — 0:22` / `going twice — 0:07` inside the
+  final 30s, `calling it…` at zero); soft closes push the countdown
+  back out. Countdowns tick client-side against a per-push server
+  offset.
+- Windows live in zom (`Window` class, unique member key `lot_no`,
+  monotonic-ms clock domain); the closer thread reuses the settle
+  method via the loopback client, so scheduled and manual closes are
+  indistinguishable downstream.
 
 ## Motion (each explains, none loops)
 

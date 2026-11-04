@@ -331,6 +331,72 @@ test "paddles: register, uniqueness, numbering, lookup" {
     try std.testing.expectEqualStrings("carol", users[2].user.name);
 }
 
+test "hammer decision: schedule, soft close, and the fall" {
+    const now: i64 = 1_000_000;
+    const closes: i64 = now + 10_000;
+    const S = model.soft_close_ms;
+
+    // Not due yet — nothing happens, however fresh the bid.
+    {
+        const d = model.hammerDecision(now, closes, now);
+        try std.testing.expect(!d.close);
+        try std.testing.expect(d.new_closes_ms == null);
+    }
+    // Due, no bid ever placed — the hammer falls.
+    {
+        const d = model.hammerDecision(closes + 1, closes, 0);
+        try std.testing.expect(d.close);
+        try std.testing.expect(d.new_closes_ms == null);
+    }
+    // Due, but the top bid landed inside the final soft-close span —
+    // the hammer is pushed to bid + 30s.
+    {
+        const bid_at = closes - 5_000;
+        const d = model.hammerDecision(closes + 1, closes, bid_at);
+        try std.testing.expect(!d.close);
+        try std.testing.expectEqual(bid_at + S, d.new_closes_ms.?);
+    }
+    // Due, but the top bid is older than the span — the hammer falls.
+    {
+        const bid_at = closes - S; // exactly at the boundary, not inside
+        const d = model.hammerDecision(closes + 1, closes, bid_at);
+        try std.testing.expect(d.close);
+    }
+    // After an extension, the same bid no longer protects: the window
+    // is due again and the bid now sits exactly at the boundary.
+    {
+        const bid_at = closes - 5_000;
+        const extended = bid_at + S; // what noteExtend persisted
+        const d = model.hammerDecision(extended + 1, extended, bid_at);
+        try std.testing.expect(d.close);
+    }
+}
+
+test "lot windows: create, adjust, and locate" {
+    var env = try Env.init(.default);
+    defer env.deinit();
+
+    try model.setWindow(env.db, 1, 111);
+    try model.setWindow(env.db, 2, 222);
+    // adjusting is an update, not a duplicate
+    try model.setWindow(env.db, 1, 333);
+
+    {
+        var session = env.db.session();
+        defer session.deinit();
+        var tx = try session.begin(.read_only);
+        defer tx.deinit();
+        const w1 = (try model.windowForLot(&tx, 1)).?;
+        try std.testing.expectEqual(@as(i64, 333), w1.closes_ms);
+        const w2 = (try model.windowForLot(&tx, 2)).?;
+        try std.testing.expectEqual(@as(i64, 222), w2.closes_ms);
+        try std.testing.expect((try model.windowForLot(&tx, 7)) == null);
+    }
+    const list = try model.listWindows(env.db, std.testing.allocator);
+    defer std.testing.allocator.free(list);
+    try std.testing.expectEqual(@as(usize, 2), list.len); // one per lot, no dupes
+}
+
 test "money formatting round trip" {
     var buf: [24]u8 = undefined;
     try std.testing.expectEqualStrings("$1,234.56", model.fmtMoney(&buf, 123_456));

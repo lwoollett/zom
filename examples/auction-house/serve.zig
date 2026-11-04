@@ -36,7 +36,10 @@ const WebSession = struct {
     name: []const u8,
     paddle_no: i64,
     expires_ms: i64,
+    is_house: bool = false,
 };
+var house_pass: []const u8 = "rostrum";
+var default_window_secs: i64 = 180;
 const session_ttl_ms: i64 = 12 * 60 * 60 * 1000;
 const cookie_name = "hammer";
 
@@ -171,6 +174,28 @@ fn setSession(serial: u64, name: []const u8, paddle_no: i64) ![64]u8 {
         .name = try web.sessions.allocator.dupe(u8, name),
         .paddle_no = paddle_no,
         .expires_ms = nowMs() + session_ttl_ms,
+    });
+    return hex;
+}
+
+fn setHouseSession() ![64]u8 {
+    var raw: [32]u8 = undefined;
+    randomBytes(&raw);
+    var hex: [64]u8 = undefined;
+    const hc = "0123456789abcdef";
+    for (raw, 0..) |b, i| {
+        hex[i * 2] = hc[b >> 4];
+        hex[i * 2 + 1] = hc[b & 15];
+    }
+    web.mutex.lock();
+    defer web.mutex.unlock();
+    const key = try web.sessions.allocator.dupe(u8, &hex);
+    try web.sessions.put(key, .{
+        .serial = 0,
+        .name = "the rostrum",
+        .paddle_no = 0,
+        .expires_ms = nowMs() + session_ttl_ms,
+        .is_house = true,
     });
     return hex;
 }
@@ -338,6 +363,44 @@ fn handleHttp(conn: http.Conn, arena: std.mem.Allocator) !void {
         try respondCookie(conn, "200 OK", "application/json", "{\"ok\":true}", cookieHeader(&cbuf, "", true));
         return;
     }
+    if (std.mem.eql(u8, method, "POST") and std.mem.eql(u8, path, "/api/auth/house")) {
+        try handleHouseLogin(conn, arena, body);
+        return;
+    }
+    if (std.mem.eql(u8, method, "POST") and std.mem.eql(u8, path, "/api/house/consign")) {
+        try handleConsign(conn, arena, req, body);
+        return;
+    }
+    if (std.mem.eql(u8, method, "POST") and std.mem.eql(u8, path, "/api/house/close")) {
+        try handleHouseClose(conn, arena, req, body);
+        return;
+    }
+    if (std.mem.eql(u8, method, "POST") and std.mem.eql(u8, path, "/api/house/thaw")) {
+        try handleHouseThaw(conn, arena, req, body);
+        return;
+    }
+    if (std.mem.eql(u8, method, "GET") and std.mem.eql(u8, path, "/api/paddles")) {
+        if (!requireHouse(conn, req)) return;
+        const tx = blk: {
+            web.mutex.lock();
+            defer web.mutex.unlock();
+            break :blk web.client.begin(.read_only) catch {
+                try respond(conn, "500 Internal Server Error", "application/json", "{\"ok\":false}");
+                return;
+            };
+        };
+        defer _ = tx.commit(null) catch {};
+        const users = model.listUsers(tx, arena) catch &[_]model.UserView{};
+        var out: std.ArrayList(u8) = .empty;
+        try out.appendSlice(arena, "{\"ok\":true,\"paddles\":[");
+        for (users, 0..) |u, i| {
+            if (i > 0) try out.append(arena, ',');
+            try out.print(arena, "{{\"paddle_no\":{d},\"name\":\"{s}\"}}", .{ u.user.paddle_no, try jsonEscape(arena, u.user.name) });
+        }
+        try out.appendSlice(arena, "]}");
+        try respond(conn, "200 OK", "application/json", out.items);
+        return;
+    }
     if (std.mem.eql(u8, method, "POST") and std.mem.eql(u8, path, "/api/bid")) {
         try handleBid(conn, arena, req, body);
         return;
@@ -477,6 +540,177 @@ fn handleBid(conn: http.Conn, arena: std.mem.Allocator, req: []const u8, body: [
     try respond(conn, "200 OK", "application/json", out.items);
 }
 
+fn requireHouse(conn: http.Conn, req: []const u8) bool {
+    if (sessionFromReq(req)) |sess| {
+        if (sess.is_house) return true;
+    }
+    respond(conn, "401 Unauthorized", "application/json", "{\"ok\":false,\"reason\":\"the rostrum is signed-in only\"}") catch {};
+    return false;
+}
+
+fn handleHouseLogin(conn: http.Conn, arena: std.mem.Allocator, body: []const u8) !void {
+    const pass = (try jsonStr(arena, body, "passphrase")) orelse {
+        try respond(conn, "400 Bad Request", "application/json", "{\"ok\":false,\"reason\":\"passphrase required\"}");
+        return;
+    };
+    if (!std.mem.eql(u8, pass, house_pass)) {
+        try respond(conn, "200 OK", "application/json", "{\"ok\":false,\"reason\":\"that is not the house passphrase\"}");
+        return;
+    }
+    const token = try setHouseSession();
+    var cbuf: [160]u8 = undefined;
+    try respondCookie(conn, "200 OK", "application/json", "{\"ok\":true,\"is_house\":true}", cookieHeader(&cbuf, &token, false));
+}
+
+fn handleConsign(conn: http.Conn, arena: std.mem.Allocator, req: []const u8, body: []const u8) !void {
+    if (!requireHouse(conn, req)) return;
+    const title = (try jsonStr(arena, body, "title")) orelse {
+        try respond(conn, "400 Bad Request", "application/json", "{\"ok\":false,\"reason\":\"title required\"}");
+        return;
+    };
+    if (title.len < 1 or title.len > 80) {
+        try respond(conn, "200 OK", "application/json", "{\"ok\":false,\"reason\":\"titles are 1-80 characters\"}");
+        return;
+    }
+    const desc = (try jsonStr(arena, body, "desc")) orelse "";
+    const reserve = jsonInt(body, "reserve_cents") orelse {
+        try respond(conn, "400 Bad Request", "application/json", "{\"ok\":false,\"reason\":\"reserve required\"}");
+        return;
+    };
+    if (reserve < 0) {
+        try respond(conn, "200 OK", "application/json", "{\"ok\":false,\"reason\":\"reserve cannot be negative\"}");
+        return;
+    }
+    const outcome = blk: {
+        web.mutex.lock();
+        defer web.mutex.unlock();
+        break :blk model.createLot(web.client, arena, title, desc, reserve) catch {
+            try respond(conn, "500 Internal Server Error", "application/json", "{\"ok\":false,\"reason\":\"rostrum unavailable\"}");
+            return;
+        };
+    };
+    switch (outcome) {
+        .conflict_exhausted => try respond(conn, "200 OK", "application/json", "{\"ok\":false,\"reason\":\"the house is busy — try again\"}"),
+        .created => |lot| {
+            if (default_window_secs > 0) {
+                model.setWindow(db, lot.lot.lot_no, nowMs() + default_window_secs * 1000) catch {};
+            }
+            var out: std.ArrayList(u8) = .empty;
+            try out.print(arena, "{{\"ok\":true,\"lot\":{d},\"window_secs\":{d}}}", .{ lot.lot.lot_no, default_window_secs });
+            try respond(conn, "200 OK", "application/json", out.items);
+        },
+    }
+}
+
+fn handleHouseClose(conn: http.Conn, arena: std.mem.Allocator, req: []const u8, body: []const u8) !void {
+    if (!requireHouse(conn, req)) return;
+    const lot_no = jsonInt(body, "lot") orelse {
+        try respond(conn, "400 Bad Request", "application/json", "{\"ok\":false,\"reason\":\"lot required\"}");
+        return;
+    };
+    const serial = blk: {
+        web.mutex.lock();
+        defer web.mutex.unlock();
+        const tx = web.client.begin(.read_only) catch {
+            try respond(conn, "500 Internal Server Error", "application/json", "{\"ok\":false,\"reason\":\"rostrum unavailable\"}");
+            return;
+        };
+        const found = model.findLotByNo(tx, arena, lot_no) catch null;
+        _ = tx.commit(null) catch {};
+        break :blk if (found) |f| f.serial else 0;
+    };
+    if (serial == 0) {
+        try respond(conn, "200 OK", "application/json", "{\"ok\":false,\"reason\":\"no such lot\"}");
+        return;
+    }
+    const result = blk: {
+        web.mutex.lock();
+        defer web.mutex.unlock();
+        break :blk model.settleLot(web.client, serial) catch |err| break :blk err;
+    };
+    if (@as(anyerror!model.SettleResult, result)) |res| {
+        var out: std.ArrayList(u8) = .empty;
+        try out.print(arena, "{{\"ok\":true,\"status\":{d},\"hammer\":{d}}}", .{ res.status, res.hammer_cents });
+        try respond(conn, "200 OK", "application/json", out.items);
+    } else |err| {
+        const reason = if (err == error.LotNotOpen) "lot is closed" else "the hammer stuck — try again";
+        var out: std.ArrayList(u8) = .empty;
+        try out.print(arena, "{{\"ok\":false,\"reason\":\"{s}\"}}", .{reason});
+        try respond(conn, "200 OK", "application/json", out.items);
+    }
+}
+
+fn handleHouseThaw(conn: http.Conn, arena: std.mem.Allocator, req: []const u8, body: []const u8) !void {
+    if (!requireHouse(conn, req)) return;
+    const lot_no = jsonInt(body, "lot") orelse {
+        try respond(conn, "400 Bad Request", "application/json", "{\"ok\":false,\"reason\":\"lot required\"}");
+        return;
+    };
+    const serial = blk: {
+        web.mutex.lock();
+        defer web.mutex.unlock();
+        const tx = web.client.begin(.read_only) catch {
+            try respond(conn, "500 Internal Server Error", "application/json", "{\"ok\":false,\"reason\":\"rostrum unavailable\"}");
+            return;
+        };
+        const found = model.findLotByNo(tx, arena, lot_no) catch null;
+        _ = tx.commit(null) catch {};
+        break :blk if (found) |f| f.serial else 0;
+    };
+    if (serial == 0) {
+        try respond(conn, "200 OK", "application/json", "{\"ok\":false,\"reason\":\"no such lot\"}");
+        return;
+    }
+    web.mutex.lock();
+    defer web.mutex.unlock();
+    web.client.thaw(serial) catch {
+        try respond(conn, "200 OK", "application/json", "{\"ok\":false,\"reason\":\"could not thaw\"}");
+        return;
+    };
+    try respond(conn, "200 OK", "application/json", "{\"ok\":true}");
+}
+
+/// The hammer's pace: once a second, check every open lot's window.
+/// Due + no fresh bid → settle (the wire path, so the SOLD stamp and
+/// audit trail fire exactly as a manual close). Due + bid inside the
+/// soft-close span → push the hammer out.
+fn closerThread() void {
+    while (true) {
+        model.sleepMs(1000);
+        var arena_state = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+
+        web.mutex.lock();
+        defer web.mutex.unlock();
+        const windows = model.listWindows(db, arena) catch continue;
+        for (windows) |w| {
+            const tx = web.client.begin(.read_only) catch continue;
+            const lot = (model.findLotByNo(tx, arena, w.lot_no) catch null) orelse {
+                _ = tx.commit(null) catch {};
+                continue;
+            };
+            if (lot.lot.status != model.status_open) {
+                _ = tx.commit(null) catch {};
+                continue;
+            }
+            var last_bid_ms: i64 = 0;
+            const top = model.topBids(tx, arena, lot.serial, 1) catch &[_]model.BidView{};
+            if (top.len > 0) last_bid_ms = top[0].bid.created_ms;
+            _ = tx.commit(null) catch {};
+
+            const d = model.hammerDecision(nowMs(), w.closes_ms, last_bid_ms);
+            if (d.new_closes_ms) |nc| {
+                model.noteExtend(db, w.lot_no, nc) catch {};
+            } else if (d.close) {
+                _ = model.settleLot(web.client, lot.serial) catch continue;
+                var mbuf: [24]u8 = undefined;
+                _ = model.fmtMoney(&mbuf, lot.lot.reserve_cents);
+            }
+        }
+    }
+}
+
 /// SSE endpoint: push the full board state on every commit (polled
 /// in-process at 250ms; at auction scale this is bytes). A comment
 /// keepalive every ~15s surfaces dead connections as send errors.
@@ -537,7 +771,7 @@ fn stateJson(alloc: std.mem.Allocator) ![]const u8 {
     defer tx.deinit();
 
     var out: std.ArrayList(u8) = .empty;
-    try out.appendSlice(alloc, "{\"lots\":[");
+    try out.print(alloc, "{{\"now\":{d},\"lots\":[", .{nowMs()});
     const house = (try tx.getRoot(model.House, "house")) orelse {
         try out.appendSlice(alloc, "]}");
         _ = try tx.commit();
@@ -592,7 +826,12 @@ fn stateJson(alloc: std.mem.Allocator) ![]const u8 {
             top_cents + model.min_increment_cents
         else
             try tx.get(lot, .reserve_cents);
-        try out.print(alloc, "],\"top\":{d},\"next\":{d}}}", .{ top_cents, floor });
+        const window: ?model.Window = model.windowForLot(&tx, entry.key) catch null;
+        const closes_json: []const u8 = if (window) |w|
+            try std.fmt.allocPrint(alloc, "{d}", .{w.closes_ms})
+        else
+            "null";
+        try out.print(alloc, "],\"top\":{d},\"next\":{d},\"closes\":{s}}}", .{ top_cents, floor, closes_json });
     }
     try out.appendSlice(alloc, "]}");
     _ = try tx.commit();
@@ -645,11 +884,11 @@ const board_html =
     \\/* catalog entries */
     \\.lot { display: grid; grid-template-columns: 84px 1fr 208px; column-gap: 28px;
     \\  padding: 30px 0 34px; border-bottom: 1px solid var(--hairline); }
-  \\.lot:first-of-type { padding-top: 36px; }
+    \\.lot:first-of-type { padding-top: 36px; }
     \\.lotnum { padding-top: 6px; text-align: right; }
     \\.lotnum .k { font-size: 11px; letter-spacing: 0.24em; color: var(--ink-2); }
     \\.lotnum .n { font-size: 30px; line-height: 1.1; margin-top: 2px; transition: color 0.4s;
-  \\font-variant-numeric: oldstyle-nums; }
+    \\font-variant-numeric: oldstyle-nums; }
     \\.lot.changed .lotnum .n { color: var(--oxblood); }
     \\.title-wrap { position: relative; }
     \\.title { font-size: 21px; font-weight: 600; line-height: 1.3; }
@@ -699,8 +938,8 @@ const board_html =
     \\.status.sold { transform: rotate(-2deg); }
     \\.price .status.stamp { animation: stamp 0.55s cubic-bezier(0.16, 1, 0.3, 1) both; }
     \\@keyframes stamp {
-      \\from { transform: scale(1.8) rotate(-7deg); opacity: 0; }
-      \\to { transform: scale(1) rotate(-2deg); opacity: 1; }
+    \\from { transform: scale(1.8) rotate(-7deg); opacity: 0; }
+    \\to { transform: scale(1) rotate(-2deg); opacity: 1; }
     \\}
     \\  /* the registrar's desk + web bidding */
     \\  .mhead-right { text-align: right; }
@@ -750,12 +989,25 @@ const board_html =
     \\  .bmsg { margin-top: 8px; font-size: 12.5px; font-family: var(--mono); }
     \\  .bmsg.bad { color: var(--oxblood); font-style: italic; }
     \\  .bmsg.good { color: var(--ink-2); font-style: italic; }
+    \\  /* the rostrum: countdown + house controls */
+    \\  .price .count { font-family: var(--mono); font-size: 11.5px; letter-spacing: 0.08em;
+    \\    color: var(--ink-2); margin-top: 8px; }
+    \\  .price .count.soon { color: var(--oxblood); font-weight: 600; }
+    \\  .lotctl { grid-column: 3; margin-top: 14px; display: flex; gap: 14px; justify-content: flex-end; }
+    \\  .lotctl .tbtn { font-size: 11px; letter-spacing: 0.18em; }
+    \\  .desk .paddles-list { margin-top: 20px; font-family: var(--mono); font-size: 12.5px;
+    \\    color: var(--ink-2); border-top: 1px solid var(--hairline); padding-top: 12px; }
+    \\  .desk .paddles-list .pl { padding: 2px 0; }
+    \\  .desk .paddles-list .pl b { color: var(--oxblood); font-weight: 400; }
+    \\  .desk .subhead { font-size: 11px; letter-spacing: 0.24em; color: var(--ink-2); margin-top: 4px; }
     \\@media (max-width: 700px) {
+    \\  .price { flex-wrap: wrap; row-gap: 4px; }
+    \\  .price .count { flex-basis: 100%; text-align: left; margin-top: 2px; }
+    \\  .lotctl { grid-column: 1; margin-top: 8px; }
     \\  .bidform { flex-wrap: wrap; row-gap: 8px; }
     \\  .bidform .yl { display: none; }
     \\  .bidform input { width: 8.5ch; }
     \\  .bidform .hint { margin-left: auto; }
-
     \\  .lot { grid-template-columns: 1fr; row-gap: 10px; }
     \\  .lotnum { display: flex; align-items: baseline; gap: 10px; padding-top: 0; }
     \\  .lotnum .n { font-size: 22px; margin-top: 0; }
@@ -796,6 +1048,34 @@ const board_html =
     \\      </div>
     \\      <div class="dmsg" id="deskmsg" hidden></div>
     \\    </form>
+    \\    <form id="deskhouse" novalidate hidden>
+    \\      <div class="deskhead">
+    \\        <span class="dtitle">the rostrum</span>
+    \\        <span class="subhead">the auctioneer's desk</span>
+    \\      </div>
+    \\      <div id="housepass" hidden>
+    \\        <label class="field"><span class="flabel">house passphrase</span>
+    \\          <input id="h-pass" type="password" autocomplete="current-password"></label>
+    \\        <div class="frow">
+    \\          <button class="tbtn go" type="submit">take the rostrum</button>
+    \\          <button class="tbtn" type="button" id="houseclose1">close</button>
+    \\        </div>
+    \\      </div>
+    \\      <div id="houseconsign" hidden>
+    \\        <label class="field"><span class="flabel">title</span>
+    \\          <input id="h-title" maxlength="80" placeholder="Regency mirror, 1810"></label>
+    \\        <label class="field"><span class="flabel">description</span>
+    \\          <input id="h-desc" maxlength="80" placeholder="giltwood, original plate"></label>
+    \\        <label class="field"><span class="flabel">reserve</span>
+    \\          <input id="h-reserve" inputmode="decimal" placeholder="250.00"></label>
+    \\        <div class="frow">
+    \\          <button class="tbtn go" type="submit">consign the lot</button>
+    \\          <button class="tbtn" type="button" id="houseclose2">close</button>
+    \\        </div>
+    \\      </div>
+    \\      <div class="paddles-list" id="paddleslist" hidden></div>
+    \\      <div class="dmsg" id="housemsg" hidden></div>
+    \\    </form>
     \\  </div>
     \\  <main id="floor"></main>
     \\  <footer class="colophon">
@@ -833,6 +1113,7 @@ const board_html =
     \\}
     \\
     \\function render(state) {
+    \\  serverOffset = state.now - Date.now();
     \\  const el = document.getElementById("floor");
     \\  if (!state.lots.length) {
     \\    el.innerHTML = '<div class="empty"><div class="big">The saleroom is empty.</div>' +
@@ -937,6 +1218,9 @@ const board_html =
     \\    sec.insertBefore(num, sec.firstChild);
     \\  }
     \\  num.querySelector(".n").textContent = roman(lot.no);
+
+    \\  countdown(sec, lot);
+    \\  houseControls(sec, lot);
     \\}
     \\
     \\function flipRows(sec, first) {
@@ -973,7 +1257,18 @@ const board_html =
     \\
     \\function renderUserline() {
     \\  const el = document.getElementById("userline");
-    \\  if (me.signed_in) {
+    \\  if (me.signed_in && me.is_house) {
+    \\    el.innerHTML = '<span class="pname"><span class="no">the rostrum</span></span>' +
+    \\      ' <button class="tbtn" id="consignopen">consign</button>' +
+    \\      ' <button class="tbtn" id="signout">sign out</button>';
+    \\    document.getElementById("consignopen").onclick = () => openDesk("house");
+    \\    document.getElementById("signout").onclick = async () => {
+    \\      await fetch("/api/auth/logout", { method: "POST" });
+    \\      me = { signed_in: false };
+    \\      renderUserline();
+    \\      reconcile();
+    \\    };
+    \\  } else if (me.signed_in) {
     \\    el.innerHTML = '<span class="pname"><span class="no">\u{2116} ' + roman(me.paddle_no) +
     \\      '</span> \u{00b7} ' + esc(me.name) + '</span>' +
     \\      ' <button class="tbtn" id="signout">sign out</button>';
@@ -986,9 +1281,11 @@ const board_html =
     \\    };
     \\  } else {
     \\    el.innerHTML = '<button class="tbtn" id="openreg">collect a paddle</button>' +
-    \\      ' <span>\u{00b7}</span> <button class="tbtn" id="opensign">sign in</button>';
+    \\      ' <span>\u{00b7}</span> <button class="tbtn" id="opensign">sign in</button>' +
+    \\      ' <span>\u{00b7}</span> <button class="tbtn" id="openhouse">the rostrum</button>';
     \\    document.getElementById("openreg").onclick = () => openDesk("register");
     \\    document.getElementById("opensign").onclick = () => openDesk("login");
+    \\    document.getElementById("openhouse").onclick = () => openDesk("house");
     \\  }
     \\}
     \\
@@ -996,15 +1293,30 @@ const board_html =
     \\  deskMode = mode;
     \\  const desk = document.getElementById("desk");
     \\  desk.hidden = false;
-    \\  const go = document.getElementById("deskgo");
-    \\  go.textContent = mode === "register" ? "collect your paddle" : "sign in";
-    \\  document.getElementById("deskmode").innerHTML = mode === "register"
-    \\    ? 'have a paddle? <button class="tbtn" id="modetoggle" type="button">sign in</button>'
-    \\    : 'no paddle yet? <button class="tbtn" id="modetoggle" type="button">collect one</button>';
-    \\  document.getElementById("modetoggle").onclick = () => openDesk(mode === "register" ? "login" : "register");
+    \\  const authForm = document.getElementById("deskform");
+    \\  const houseForm = document.getElementById("deskhouse");
     \\  const msg = document.getElementById("deskmsg");
     \\  msg.hidden = true; msg.textContent = "";
-    \\  document.getElementById("f-name").focus();
+    \\  if (mode === "house") {
+    \\    authForm.hidden = true;
+    \\    houseForm.hidden = false;
+    \\    const signed = me.signed_in && me.is_house;
+    \\    document.getElementById("housepass").hidden = signed;
+    \\    document.getElementById("houseconsign").hidden = !signed;
+    \\    const hm = document.getElementById("housemsg");
+    \\    hm.hidden = true; hm.textContent = "";
+    \\    if (signed) loadPaddles(); else document.getElementById("h-pass").focus();
+    \\  } else {
+    \\    authForm.hidden = false;
+    \\    houseForm.hidden = true;
+    \\    const go = document.getElementById("deskgo");
+    \\    go.textContent = mode === "register" ? "collect your paddle" : "sign in";
+    \\    document.getElementById("deskmode").innerHTML = mode === "register"
+    \\      ? 'have a paddle? <button class="tbtn" id="modetoggle" type="button">sign in</button>'
+    \\      : 'no paddle yet? <button class="tbtn" id="modetoggle" type="button">collect one</button>';
+    \\    document.getElementById("modetoggle").onclick = () => openDesk(mode === "register" ? "login" : "register");
+    \\    document.getElementById("f-name").focus();
+    \\  }
     \\}
     \\
     \\function deskMsg(text, good) {
@@ -1110,6 +1422,145 @@ const board_html =
     \\  }
     \\  btn.disabled = false;
     \\}
+    \\// ---------------------------------------------------------------------------
+    \\// The rostrum: house sign-in, consignment, close/thaw, countdown.
+    \\// ---------------------------------------------------------------------------
+    \\let serverOffset = 0;
+    \\
+    \\async function houseSubmit(e) {
+    \\  e.preventDefault();
+    \\  const pass = document.getElementById("h-pass").value;
+    \\  const hm = document.getElementById("housemsg");
+    \\  if (pass.length < 1) return;
+    \\  try {
+    \\    const r = await fetch("/api/auth/house", {
+    \\      method: "POST", headers: { "Content-Type": "application/json" },
+    \\      body: JSON.stringify({ passphrase: pass }),
+    \\    });
+    \\    const j = await r.json();
+    \\    if (j.ok) {
+    \\      me = { signed_in: true, is_house: true, name: "the rostrum", paddle_no: 0 };
+    \\      renderUserline();
+    \\      openDesk("house");
+    \\      reconcile();
+    \\    } else {
+    \\      hm.hidden = false; hm.className = "dmsg bad"; hm.textContent = j.reason;
+    \\    }
+    \\  } catch {
+    \\    hm.hidden = false; hm.className = "dmsg bad"; hm.textContent = "the rostrum is unreachable";
+    \\  }
+    \\}
+    \\
+    \\async function consignSubmit(e) {
+    \\  e.preventDefault();
+    \\  const hm = document.getElementById("housemsg");
+    \\  const title = document.getElementById("h-title").value.trim();
+    \\  const desc = document.getElementById("h-desc").value.trim();
+    \\  const reserve = Math.round(parseFloat(String(document.getElementById("h-reserve").value).replace(/,/g, "")) * 100);
+    \\  if (title.length < 1) { hm.hidden = false; hm.className = "dmsg bad"; hm.textContent = "give the lot a title"; return; }
+    \\  if (!Number.isFinite(reserve) || reserve < 0) { hm.hidden = false; hm.className = "dmsg bad"; hm.textContent = "reserve like 250.00"; return; }
+    \\  hm.hidden = true;
+    \\  try {
+    \\    const r = await fetch("/api/house/consign", {
+    \\      method: "POST", headers: { "Content-Type": "application/json" },
+    \\      body: JSON.stringify({ title: title, desc: desc, reserve_cents: reserve }),
+    \\    });
+    \\    const j = await r.json();
+    \\    hm.hidden = false;
+    \\    if (j.ok) {
+    \\      hm.className = "dmsg good";
+    \\      hm.textContent = "lot " + roman(j.lot) + " consigned \u2014 window " + (j.window_secs > 0 ? Math.round(j.window_secs / 60) + " min" : "manual close");
+    \\      document.getElementById("h-title").value = "";
+    \\      document.getElementById("h-desc").value = "";
+    \\      document.getElementById("h-reserve").value = "";
+    \\    } else {
+    \\      hm.className = "dmsg bad"; hm.textContent = j.reason;
+    \\    }
+    \\  } catch {
+    \\    hm.hidden = false; hm.className = "dmsg bad"; hm.textContent = "the rostrum is unreachable";
+    \\  }
+    \\}
+    \\
+    \\async function loadPaddles() {
+    \\  const el = document.getElementById("paddleslist");
+    \\  el.hidden = false;
+    \\  el.textContent = "paddles\u2026";
+    \\  try {
+    \\    const j = await (await fetch("/api/paddles")).json();
+    \\    if (!j.ok) { el.hidden = true; return; }
+    \\    el.innerHTML = j.paddles.length
+    \\      ? "paddles collected \u2014 " + j.paddles.map(p =>
+    \\          '<div class="pl"><b>\u{2116} ' + roman(p.paddle_no) + "</b> \u{00b7} " + esc(p.name) + "</div>").join("")
+    \\      : "no paddles collected yet \u2014 the registrar is open";
+    \\  } catch { el.textContent = "paddles unavailable"; }
+    \\}
+    \\
+    \\async function houseAct(kind, lot_no) {
+    \\  try {
+    \\    const r = await fetch("/api/house/" + kind, {
+    \\      method: "POST", headers: { "Content-Type": "application/json" },
+    \\      body: JSON.stringify({ lot: lot_no }),
+    \\    });
+    \\    const j = await r.json();
+    \\    if (!j.ok && j.reason) console.warn(kind + " " + lot_no + ": " + j.reason);
+    \\  } catch { /* the stream will tell the truth */ }
+    \\  reconcile();
+    \\}
+    \\
+    \\function houseControls(sec, lot) {
+    \\  let ctl = sec.querySelector(".lotctl");
+    \\  if (!(me.signed_in && me.is_house)) { if (ctl) ctl.remove(); return; }
+    \\  if (!ctl) {
+    \\    ctl = document.createElement("div");
+    \\    ctl.className = "lotctl";
+    \\    sec.appendChild(ctl);
+    \\  }
+    \\  if (lot.status === 0) {
+    \\    ctl.innerHTML = '<button class="tbtn" data-act="close">bring the hammer down</button>';
+    \\  } else {
+    \\    ctl.innerHTML = '<button class="tbtn" data-act="thaw">thaw \u00b7 reopen for edits</button>';
+    \\  }
+    \\  ctl.querySelector("button").onclick = () => houseAct(ctl.querySelector("button").dataset.act, lot.no);
+    \\}
+    \\
+    \\function countdown(sec, lot) {
+    \\  const price = sec.querySelector(".price");
+    \\  if (!price) return;
+    \\  let count = price.querySelector(".count");
+    \\  if (lot.status !== 0 || !lot.closes) { if (count) count.remove(); return; }
+    \\  if (!count) {
+    \\    count = document.createElement("div");
+    \\    count.className = "count";
+    \\    price.appendChild(count);
+    \\  }
+    \\  count.dataset.closes = lot.closes;
+    \\  tickCount(count);
+    \\}
+    \\
+    \\function tickCount(el) {
+    \\  const closes = +el.dataset.closes;
+    \\  const left = Math.round((closes - (Date.now() + serverOffset)) / 1000);
+    \\  const m = Math.max(0, Math.floor(left / 60));
+    \\  const sec2 = Math.max(0, left % 60);
+    \\  const t = m + ":" + (sec2 < 10 ? "0" : "") + sec2;
+    \\  if (left <= 0) {
+    \\    el.textContent = "calling it\u2026";
+    \\    el.classList.add("soon");
+    \\  } else if (left <= 10) {
+    \\    el.textContent = "going twice \u2014 " + t;
+    \\    el.classList.add("soon");
+    \\  } else if (left <= 30) {
+    \\    el.textContent = "going once \u2014 " + t;
+    \\    el.classList.add("soon");
+    \\  } else {
+    \\    el.textContent = "closes " + t;
+    \\    el.classList.remove("soon");
+    \\  }
+    \\}
+    \\
+    \\setInterval(() => {
+    \\  document.querySelectorAll(".count").forEach(tickCount);
+    \\}, 1000);
 
     \\let es = null, pollTimer = null;
     \\function connect() {
@@ -1142,7 +1593,12 @@ const board_html =
     \\connect();
     \\loadMe();
     \\document.getElementById("deskform").addEventListener("submit", deskSubmit);
+    \\document.getElementById("deskhouse").addEventListener("submit", e => {
+    \\  if (me.signed_in && me.is_house) consignSubmit(e); else houseSubmit(e);
+    \\});
     \\document.getElementById("deskclose").onclick = () => { document.getElementById("desk").hidden = true; };
+    \\document.getElementById("houseclose1").onclick = () => { document.getElementById("desk").hidden = true; };
+    \\document.getElementById("houseclose2").onclick = () => { document.getElementById("desk").hidden = true; };
     \\</script>
     \\</body>
     \\</html>
@@ -1198,6 +1654,12 @@ pub fn run(io: Io, arena: std.mem.Allocator, args: []const []const u8) !void {
             token = parseToken(args[i]) orelse return badFlag(a);
         } else if (eq(a, "--seed")) {
             do_seed = true;
+        } else if (eq(a, "--house-pass") and i + 1 < args.len) {
+            i += 1;
+            house_pass = args[i];
+        } else if (eq(a, "--window-secs") and i + 1 < args.len) {
+            i += 1;
+            default_window_secs = std.fmt.parseInt(i64, args[i], 10) catch return badFlag(a);
         } else return badFlag(a);
     }
 
@@ -1221,7 +1683,22 @@ pub fn run(io: Io, arena: std.mem.Allocator, args: []const []const u8) !void {
         std.debug.print("cannot open loopback bid client on {d}\n", .{wire_port});
         return;
     };
-    if (do_seed) seedDemoLots() catch |err| std.debug.print("seed skipped ({s})\n", .{@errorName(err)});
+    const closer = std.Thread.spawn(.{}, closerThread, .{}) catch {
+        std.debug.print("cannot start the closer thread\n", .{});
+        return;
+    };
+    closer.detach();
+    if (do_seed) {
+        seedDemoLots() catch |err| std.debug.print("seed skipped ({s})\n", .{@errorName(err)});
+        // The seeded floor joins the pacing when windows are enabled.
+        if (default_window_secs > 0) {
+            const closes_at = nowMs() + default_window_secs * 1000;
+            var lot_no: i64 = 1;
+            while (lot_no <= 3) : (lot_no += 1) {
+                model.setWindow(db, lot_no, closes_at) catch {};
+            }
+        }
+    }
 
     // 3) HTTP live board reading the embedded database.
     const http_listener = http.Listener.open(http_port) catch {
@@ -1238,8 +1715,9 @@ pub fn run(io: Io, arena: std.mem.Allocator, args: []const []const u8) !void {
         \\  db     : {s}
         \\  objects: {d}  commits: {d}  incarnation: {d}
         \\  events : {s}.events.log
+        \\  rostrum: house sign-in passphrase "{s}" · lots close after {d}s (soft close +{d}s)
         \\
-    , .{ server.port(), http_port, db_path, info.objects, info.commit_seq, info.incarnation, db_path });
+    , .{ server.port(), http_port, db_path, info.objects, info.commit_seq, info.incarnation, db_path, house_pass, default_window_secs, @divTrunc(model.soft_close_ms, 1000) });
 
     // Serve HTTP until killed (thread per connection; the wire authority
     // runs its own accept thread).

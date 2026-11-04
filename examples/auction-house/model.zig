@@ -26,11 +26,13 @@ pub const house_class_id: u64 = 23000;
 pub const lot_class_id: u64 = 23001;
 pub const bid_class_id: u64 = 23002;
 pub const user_class_id: u64 = 23003;
+pub const window_class_id: u64 = 23004;
 
 pub const rel_house_lots: u32 = 300;
 pub const rel_lot_bids: u32 = 301;
 pub const rel_lot_winner: u32 = 302;
 pub const rel_house_users: u32 = 303;
+pub const rel_house_windows: u32 = 304;
 
 pub const method_settle: u32 = 400;
 
@@ -166,11 +168,47 @@ pub const User = struct {
     house: Ref(House),
 };
 
+/// A lot's closing window (the hammer's pace). One per lot, keyed by
+/// lot_no; `closes_ms` is monotonic-milliseconds in the authority's
+/// clock domain (the only process that reads it meaningfully). No
+/// string fields — safe to copy out of a transaction by value.
+pub const Window = struct {
+    pub const zom = .{
+        .class_id = window_class_id,
+        .layout_version = 1,
+        .property_ids = .{
+            .lot_no = 1,
+            .closes_ms = 2,
+            .extends_count = 3,
+            .created_ms = 4,
+            .house = 5,
+        },
+        .relationships = .{
+            .house = .{
+                .id = rel_house_windows,
+                .cardinality = .one_to_many,
+                .on_delete = .restrict,
+                .member_key = .{ .field = .lot_no, .unique = true },
+            },
+        },
+    };
+    lot_no: i64,
+    closes_ms: i64,
+    extends_count: i64 = 0,
+    created_ms: i64 = 0,
+    house: Ref(House),
+};
+
+/// A bid landing inside the final soft-close window pushes the hammer
+/// this far out (classic anti-sniping soft close).
+pub const soft_close_ms: i64 = 30_000;
+
 pub fn registerClasses(db: *zom.Database) !void {
     try db.registerClass(House);
     try db.registerClass(Lot);
     try db.registerClass(Bid);
     try db.registerClass(User);
+    try db.registerClass(Window);
 }
 
 /// Create the House singleton on first boot (idempotent).
@@ -621,6 +659,126 @@ pub fn findUser(db: *zom.Database, arena: std.mem.Allocator, name: []const u8) !
         }
     }
     return null;
+}
+
+// ---------------------------------------------------------------------------
+// Lot windows (the hammer's pace)
+// ---------------------------------------------------------------------------
+
+pub const HammerDecision = struct { close: bool, new_closes_ms: ?i64 };
+
+/// The pure close rule, shared by the authority's closer thread and the
+/// tests. When the window is due, a top bid that landed inside the final
+/// soft-close span pushes the hammer out to bid_time + soft_close (once
+/// per extension); otherwise the hammer falls.
+pub fn hammerDecision(now_ms: i64, closes_ms: i64, last_bid_ms: i64) HammerDecision {
+    if (now_ms < closes_ms) return .{ .close = false, .new_closes_ms = null };
+    if (last_bid_ms > 0 and last_bid_ms > closes_ms - soft_close_ms) {
+        const proposed = last_bid_ms + soft_close_ms;
+        if (proposed > now_ms) return .{ .close = false, .new_closes_ms = proposed };
+    }
+    return .{ .close = true, .new_closes_ms = null };
+}
+
+/// All windows (embedded, typed face). No strings — values copy safely.
+pub fn listWindows(db: *zom.Database, alloc: std.mem.Allocator) ![]Window {
+    var session = db.session();
+    defer session.deinit();
+    var tx = try session.begin(.read_only);
+    defer tx.deinit();
+    const house = (try houseRef(&tx)) orelse return error.NoHouse;
+    var out: std.ArrayList(Window) = .empty;
+    errdefer out.deinit(alloc);
+    var it = try tx.mkIter(house, Window, .house);
+    while (it.next()) |entry| {
+        try out.append(alloc, .{
+            .lot_no = try tx.get(entry.member, .lot_no),
+            .closes_ms = try tx.get(entry.member, .closes_ms),
+            .extends_count = try tx.get(entry.member, .extends_count),
+            .created_ms = try tx.get(entry.member, .created_ms),
+            .house = house,
+        });
+    }
+    return try out.toOwnedSlice(alloc);
+}
+
+/// The window governing `lot_no`, or null (embedded, typed face).
+pub fn windowForLot(tx: anytype, lot_no: i64) !?Window {
+    const house = (try houseRef(tx)) orelse return null;
+    var it = try tx.mkIter(house, Window, .house);
+    while (it.next()) |entry| {
+        if (try tx.get(entry.member, .lot_no) == lot_no) {
+            return .{
+                .lot_no = lot_no,
+                .closes_ms = try tx.get(entry.member, .closes_ms),
+                .extends_count = try tx.get(entry.member, .extends_count),
+                .created_ms = try tx.get(entry.member, .created_ms),
+                .house = house,
+            };
+        }
+    }
+    return null;
+}
+
+/// Create or adjust a lot's window (embedded, typed face). Retried on
+/// conflict; the unique lot_no member key backstops duplicate creates.
+pub fn setWindow(db: *zom.Database, lot_no: i64, closes_ms: i64) !void {
+    var session = db.session();
+    defer session.deinit();
+    var attempt: u8 = 0;
+    while (attempt < 4) : (attempt += 1) {
+        if (attempt > 0) sleepMs(5);
+        var tx = try session.begin(.read_write);
+        defer tx.deinit();
+        const house = (try houseRef(&tx)) orelse return error.NoHouse;
+        var ref_out: ?Ref(Window) = null;
+        var it = try tx.mkIter(house, Window, .house);
+        while (it.next()) |entry| {
+            if (try tx.get(entry.member, .lot_no) == lot_no) ref_out = entry.member;
+        }
+        if (ref_out) |ref| {
+            try tx.set(ref, .closes_ms, closes_ms);
+        } else {
+            _ = try tx.create(Window, .{
+                .lot_no = lot_no,
+                .closes_ms = closes_ms,
+                .extends_count = 0,
+                .created_ms = @intCast(@divTrunc(zom.monotonicNanos(), std.time.ns_per_ms)),
+                .house = house,
+            });
+        }
+        switch (try tx.commit()) {
+            .committed => return,
+            .conflict => continue,
+        }
+    }
+    return error.Raced;
+}
+
+/// Bump the extends counter when the closer thread soft-closes a lot.
+pub fn noteExtend(db: *zom.Database, lot_no: i64, closes_ms: i64) !void {
+    var session = db.session();
+    defer session.deinit();
+    var attempt: u8 = 0;
+    while (attempt < 4) : (attempt += 1) {
+        if (attempt > 0) sleepMs(5);
+        var tx = try session.begin(.read_write);
+        defer tx.deinit();
+        const house = (try houseRef(&tx)) orelse return error.NoHouse;
+        var it = try tx.mkIter(house, Window, .house);
+        while (it.next()) |entry| {
+            if (try tx.get(entry.member, .lot_no) == lot_no) {
+                try tx.set(entry.member, .closes_ms, closes_ms);
+                try tx.set(entry.member, .extends_count, try tx.get(entry.member, .extends_count) + 1);
+                break;
+            }
+        }
+        switch (try tx.commit()) {
+            .committed => return,
+            .conflict => continue,
+        }
+    }
+    return error.Raced;
 }
 
 pub fn removeLot(client: *zom.Client, lot_serial: u64) !void {
