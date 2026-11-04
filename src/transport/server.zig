@@ -113,7 +113,9 @@ pub const Server = struct {
 
     pub fn stop(self: *Server) void {
         self.stop_flag.store(true, .release);
-        // Closing the listener wakes the blocking accept.
+        // shutdown() wakes the blocking accept on BOTH platforms (on
+        // Linux a bare close() leaves it blocked forever); then close.
+        self.listener.shutdown();
         self.listener.close();
         self.accept_thread.join();
         // Connection threads own ConnStates referencing this server; wait

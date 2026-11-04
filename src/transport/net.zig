@@ -43,6 +43,7 @@ const c = struct {
     pub const send = @extern(*const fn (c_int, [*]const u8, usize, c_int) callconv(.c) isize, .{ .name = "send" });
     pub const recv = @extern(*const fn (c_int, [*]u8, usize, c_int) callconv(.c) isize, .{ .name = "recv" });
     pub const close = @extern(*const fn (c_int) callconv(.c) c_int, .{ .name = "close" });
+    pub const shutdown = @extern(*const fn (c_int, c_int) callconv(.c) c_int, .{ .name = "shutdown" });
     pub const signal = @extern(*const fn (c_int, usize) callconv(.c) usize, .{ .name = "signal" });
     pub const setsockopt = @extern(*const fn (c_int, c_int, c_int, *const anyopaque, c_uint) callconv(.c) c_int, .{ .name = "setsockopt" });
     pub const getsockname = @extern(*const fn (c_int, *sockaddr, *c_uint) callconv(.c) c_int, .{ .name = "getsockname" });
@@ -91,6 +92,10 @@ const SO_REUSEADDR: c_int = switch (@import("builtin").os.tag) {
     .macos => 4,
     else => 2,
 };
+const SHUT_RDWR: c_int = switch (@import("builtin").os.tag) {
+    .macos => 1,
+    else => 2,
+};
 
 /// A listening TCP socket bound to an OS-chosen (or given) port.
 pub const Listener = struct {
@@ -127,6 +132,13 @@ pub const Listener = struct {
             return error.BindFailed;
         }
         return .{ .fd = fd, .port = htons(bound.port) };
+    }
+
+    /// Interrupt any blocking accept() on this listener. On Linux,
+    /// close() alone leaves a blocked accept() hanging; shutdown()
+    /// wakes it with an error on both platforms.
+    pub fn shutdown(self: Listener) void {
+        _ = c.shutdown(self.fd, SHUT_RDWR);
     }
 
     pub fn close(self: Listener) void {
