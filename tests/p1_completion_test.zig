@@ -3,7 +3,7 @@
 //! (T-28), and consistent backup/restore (T-29).
 
 const std = @import("std");
-const zom = @import("root.zig");
+const zom = @import("zom");
 const Ref = zom.Ref;
 
 const Customer = struct {
@@ -427,7 +427,7 @@ test "inspection reports database state" {
 // ---------------------------------------------------------------------------
 
 fn migrateItemV1toV2(alloc: std.mem.Allocator, old_payload: []const u8) anyerror![]const u8 {
-    const zom_codec = @import("root.zig").codec;
+    const zom_codec = @import("zom").codec;
     const old = try zom_codec.decode(ItemV1, old_payload, alloc);
     const new_value = ItemV2{ .a = old.a, .b = old.a * 10 };
     var buf: std.ArrayList(u8) = .empty;

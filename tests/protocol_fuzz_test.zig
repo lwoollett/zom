@@ -5,7 +5,7 @@
 //! out-of-bounds access, fabricated values, or process death.
 
 const std = @import("std");
-const zom = @import("root.zig");
+const zom = @import("zom");
 const protocol = zom.protocol;
 
 fn expectRejects(bytes: []const u8) !void {

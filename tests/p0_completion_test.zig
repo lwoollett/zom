@@ -4,7 +4,7 @@
 //! generative reference-model tester (spec "Generative testing").
 
 const std = @import("std");
-const zom = @import("root.zig");
+const zom = @import("zom");
 const Ref = zom.Ref;
 
 const Customer = struct {
@@ -141,7 +141,7 @@ test "limits: iterator count and duration are enforced" {
         var tx = try session.begin(.read_write);
         defer tx.deinit();
         // Deterministic expiry: age the transaction beyond its limit.
-        tx.begin_ms = @import("diagnostics/events.zig").wallClockMillis() - 1000;
+        tx.begin_ms = zom.wallClockMillis() - 1000;
         _ = try tx.create(Customer, .{ .name = "old", .credit_limit = 0 });
         try std.testing.expectError(error.TransactionExpired, tx.commit());
     }
@@ -215,7 +215,6 @@ test "T-22 collected request is rejected and never re-executed" {
             tx.get(Ref(Customer).fromOid(.{ .database_id = db.db_id, .serial = db.peekNextSerial() - 2 }), .name),
         );
     }
-
 }
 
 test "T-22 watermarks survive restart" {

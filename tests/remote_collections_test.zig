@@ -2,7 +2,7 @@
 //! and change subscription with long-poll push semantics.
 
 const std = @import("std");
-const zom = @import("root.zig");
+const zom = @import("zom");
 const Ref = zom.Ref;
 
 const Customer = struct {
@@ -244,10 +244,10 @@ test "subscription: long-poll delivers commits made by another client" {
     }
 
     // Long-poll returns the missed batch and prunes the watcher's cache.
-    const t0 = @import("diagnostics/events.zig").wallClockMillis();
+    const t0 = zom.wallClockMillis();
     const batches = try watcher.pollChanges(2000);
     defer batches.deinit(watcher.arena_state.allocator());
-    const elapsed = @import("diagnostics/events.zig").wallClockMillis() - t0;
+    const elapsed = zom.wallClockMillis() - t0;
     try std.testing.expect(batches.items.len >= 1);
     try std.testing.expect(elapsed < 1500); // returned well before timeout
     try std.testing.expect(watcher.coherent);
@@ -263,10 +263,10 @@ test "subscription: long-poll delivers commits made by another client" {
 
     // With no further commits, a short poll times out empty.
     {
-        const t1 = @import("diagnostics/events.zig").wallClockMillis();
+        const t1 = zom.wallClockMillis();
         const empty = try watcher.pollChanges(50);
         defer empty.deinit(watcher.arena_state.allocator());
-        const took = @import("diagnostics/events.zig").wallClockMillis() - t1;
+        const took = zom.wallClockMillis() - t1;
         try std.testing.expectEqual(@as(usize, 0), empty.items.len);
         try std.testing.expect(took >= 40);
     }

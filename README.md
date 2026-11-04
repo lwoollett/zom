@@ -226,15 +226,20 @@ build.zig                build + test + bench steps; vendored sqlite compile
 vendor/sqlite/           pinned SQLite 3.45.3 amalgamation
 src/
   model/                 ids (Oid/Ref), schema descriptors, codec, registry
-  runtime/               Database, sessions, transients, mutex
-  transaction/           snapshot transactions: overlay, deps, planner, commit
+  runtime/               Database core, storage schema (DDL/meta), migration,
+                         sessions, transients, mutex
+  transaction/           transaction core, types, staging helpers, commit
+                         pipeline, snapshot iterators
   collection/            set/dict deltas, canonical keys
   storage/sqlite.zig     hand-written bindings (pinned version checked at open)
-  transport/             libc TCP, wire protocol, authority server, client
+  transport/             libc TCP, wire protocol, authority server + dispatch,
+                         client + change-stream cache coherence
   events/                bounded notifications
   diagnostics/           event log, logical certifier
-  *_test.zig             the ten test suites
   bench.zig              performance evaluation harness
+tests/                   acceptance / behaviour / generative suites
+                         (registered in tests/all.zig)
+examples/                todo-tui, kanban-web, remote-monitor, auction-house
 ```
 
 Design boundaries, invariants (INV-01…INV-16), and the acceptance-test

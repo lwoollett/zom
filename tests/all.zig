@@ -1,0 +1,20 @@
+//! Test-suite root: the acceptance, behaviour, and generative suites
+//! (registered here, run by `zig build test`). Tests import the module by
+//! its consumer name (`zom`) exactly like applications do.
+
+test {
+    _ = @import("integration_test.zig");
+    _ = @import("collections_test.zig");
+    _ = @import("p0_completion_test.zig");
+    _ = @import("generative_test.zig");
+    _ = @import("relationships_test.zig");
+    _ = @import("inheritance_test.zig");
+    _ = @import("p1_completion_test.zig");
+    _ = @import("remote_test.zig");
+    _ = @import("p2_notifications_test.zig");
+    _ = @import("remote_collections_test.zig");
+    _ = @import("p3_test.zig");
+    _ = @import("sequence_test.zig");
+    _ = @import("remote_parity_test.zig");
+    _ = @import("protocol_fuzz_test.zig");
+}

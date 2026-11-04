@@ -7,7 +7,7 @@
 //! replay, and abandoned-transaction cleanup on disconnect.
 
 const std = @import("std");
-const zom = @import("root.zig");
+const zom = @import("zom");
 
 const Customer = struct {
     pub const zom = .{

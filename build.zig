@@ -86,6 +86,15 @@ pub fn build(b: *std.Build) void {
     const auction_tests = b.addTest(.{ .root_module = auction_test_mod });
     const run_auction_tests = b.addRunArtifact(auction_tests);
 
+    // Acceptance / behaviour / generative suites (tests/, own module
+    // importing `zom` exactly like a consumer would).
+    const tests_mod = b.createModule(.{
+        .root_source_file = b.path("tests/all.zig"),
+        .target = target,
+        .imports = &.{.{ .name = "zom", .module = mod }},
+    });
+    const run_tests = b.addTest(.{ .root_module = tests_mod });
+
     const mod_tests = b.addTest(.{ .root_module = mod });
     const run_mod_tests = b.addRunArtifact(mod_tests);
     const exe_tests = b.addTest(.{ .root_module = exe.root_module });
@@ -102,10 +111,12 @@ pub fn build(b: *std.Build) void {
             mod_tests.filters = filters;
             exe_tests.filters = filters;
             auction_tests.filters = filters;
+            run_tests.filters = filters;
         }
     }
 
     const test_step = b.step("test", "Run tests");
+    test_step.dependOn(&run_tests.step);
     test_step.dependOn(&run_mod_tests.step);
     test_step.dependOn(&run_exe_tests.step);
     test_step.dependOn(&run_auction_tests.step);

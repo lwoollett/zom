@@ -2,7 +2,7 @@
 //! with wire statistics, and registered server execution.
 
 const std = @import("std");
-const zom = @import("root.zig");
+const zom = @import("zom");
 
 const Customer = struct {
     pub const zom = .{
@@ -227,7 +227,7 @@ fn seedCustomersMethod(tx: *zom.Transaction, input: []const u8, out_alloc: std.m
         const name = try std.fmt.bufPrint(&name_buf, "seed-{d}", .{credit});
         var payload: std.ArrayList(u8) = .empty;
         const value = Customer{ .name = try out_alloc.dupe(u8, name), .credit_limit = credit };
-        try @import("root.zig").codec.encode(Customer, out_alloc, &value, &payload);
+        try @import("zom").codec.encode(Customer, out_alloc, &value, &payload);
         s.* = try tx.createRaw(class_id, layout, payload.items);
     }
     const packed_out = try out_alloc.alloc(u8, count * 8);
