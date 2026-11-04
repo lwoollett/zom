@@ -1,5 +1,5 @@
-//! Minimal demo exercising the P0 slice: objects, a persistent set, a
-//! dictionary, a named root, commit, restart, and the structured event log.
+//! Embedded demo: objects, a persistent set, a dictionary, a named root,
+//! commit, restart, and the structured event log.
 
 const std = @import("std");
 const Io = std.Io;

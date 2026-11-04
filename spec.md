@@ -382,7 +382,7 @@ Zig types are compile-time values, so dynamically registering a runtime class mu
 
 ### Inheritance
 
-P1 MAY support single inheritance.
+P1 supports single inheritance.
 
 Requirements:
 
@@ -392,6 +392,33 @@ Requirements:
 - Property identifiers cannot be shadowed with incompatible meaning.
 - Changing an existing object’s class is forbidden initially.
 - Native Zig struct embedding MUST NOT define the persistent inheritance ABI.
+
+Implemented semantics:
+
+- A subclass declares `.inherits = Parent` in its `zom` decl and
+  redeclares inherited FIELDS with the parent's types (Zig has no field
+  inheritance); the redeclaration is validated at compile time against
+  the parent chain, as are property-id collisions and class-id reuse.
+- The parent must be registered before the subclass
+  (`ParentNotRegistered` otherwise).
+- Base-typed reads (`get`, roots, relationship member dictionaries,
+  inverses) accept instances of the declared class or any subclass;
+  payload decoding is property-id keyed, so subclass properties are
+  simply invisible to base-typed reads.
+- A base-typed WRITE of an inherited property on a subclass instance
+  splices the property bytes into the actual payload — it must never
+  decode as the base class and re-encode (that would drop subclass
+  properties, a class change by stealth).
+- Inherited relationships are implicit: the declaring ancestor owns the
+  relationship id, and subclass instances join its inverse and
+  member-key dictionaries (one dictionary per relationship, spanning
+  subclasses). A subclass redeclaring an inherited relationship is a
+  compile error.
+- Casting: `ref.upcast(Parent)` is compile-time checked;
+  `tx.cast(ref, Sub)` / `tx.instanceOf(ref, T)` check the registered
+  hierarchy at runtime.
+- Raw updates (`updateRaw`) must name the object's OWN class exactly —
+  the class-change guard.
 
 Schema-layer method extensions can be added later through a method registry. They do not require rewriting existing object records.
 
@@ -891,6 +918,8 @@ Reverse collections and lookup indexes are derived state.
 
 This prevents two independent writable representations from disagreeing about which one defines the relationship.
 
+A one-to-one relationship enforces uniqueness on BOTH endpoints: at most one referencing object per target in the final committed edge set. The shape “many children each point at one shared parent” is a ONE-TO-MANY relationship (optionally with a member-key dictionary for keyed lookup), never a one-to-one — modelling it as one-to-one fails at commit with a `duplicate_key` conflict as soon as two children share the target.
+
 ### Mutation behaviour
 
 Setting:
@@ -965,6 +994,13 @@ property_id -> affected relationship/index descriptors
 ```
 
 The runtime MUST NOT discover affected indexes by scanning every class or collection on each assignment.
+
+Member-key dictionary reads (`mkGet`, `mkIter`, and their raw/wire
+equivalents) MUST reflect the reading transaction's staged final state
+— a member created, rekeyed, or deleted earlier in the same transaction
+is visible immediately (INV-04 hides uncommitted state from OTHER
+transactions, not from the writer). Committed index rows of staged
+members MUST NOT be served stale.
 
 ### Reparenting and rekeying
 
@@ -1578,6 +1614,13 @@ OutcomeUnknown
 Errors SHOULD identify relevant OIDs, property IDs, and dependency tokens where disclosure is permitted.
 
 Conflict responses SHOULD explain what changed without leaking inaccessible object data.
+
+`duplicate_key` conflicts MUST name the relationship (`rel_id`) and the
+dictionary owner or shared target (`owner_serial`) whose final state
+holds the duplicate, and SHOULD carry the duplicated key bytes
+(`key`) when known. The legacy `serial`/`expected_edition`/
+`found_edition` triple keeps its positional encoding for compatibility;
+diagnostics and new code SHOULD read the dedicated fields.
 
 ## Resource controls
 

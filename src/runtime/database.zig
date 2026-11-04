@@ -38,6 +38,7 @@ pub const Error = error{
     DuplicateClassId,
     DuplicateRelationshipId,
     InvalidRelationshipDeclaration,
+    ParentNotRegistered,
 };
 
 /// Number of serials reserved per durable high-water write.
@@ -46,7 +47,7 @@ const SERIAL_RESERVE: u64 = 1024;
 pub const format_version: u64 = 1;
 
 /// Where structured database events are logged (spec.md "Trace
-/// correlation", P0 subset). Default: `<database path>.events.log`.
+/// correlation"). Default: `<database path>.events.log`.
 pub const EventLogChoice = union(enum) {
     default,
     off,
@@ -645,7 +646,11 @@ pub const Database = struct {
     pub fn registerClass(self: *Database, comptime T: type) Error!void {
         try self.registry.registerClass(T);
         const def = comptime schema.classDefOf(T);
-        self.event_log.log("class_register", "class_id={d}", .{def.class_id});
+        if (def.parent_class_id != 0) {
+            self.event_log.log("class_register", "class_id={d} parent={d}", .{ def.class_id, def.parent_class_id });
+        } else {
+            self.event_log.log("class_register", "class_id={d}", .{def.class_id});
+        }
         // Rebuild the derived member-key index for this class's keyed
         // relationships (cheap: one scan per relationship; keeps the
         // index correct across restarts and schema additions).
@@ -754,7 +759,7 @@ pub const Database = struct {
         rec.payload = payload.items;
     }
 
-    /// Snapshot inspection (spec "Diagnostics — Inspection API", P1 subset).
+    /// Snapshot inspection (spec "Diagnostics — Inspection API").
     pub const Inspection = struct {
         incarnation: u64,
         commit_seq: u64,

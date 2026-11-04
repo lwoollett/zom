@@ -35,7 +35,10 @@ pub const Method = struct {
     /// Requires a read-write transaction context.
     require_write: bool = true,
     /// Execute against the caller's transaction; the output payload is
-    /// allocated from the connection arena.
+    /// allocated from the connection arena. Intermediate allocations
+    /// (key arrays, candidate lists, …) should use `tx.arena()` —
+    /// transaction-lifetime scratch — rather than borrowing `out_alloc`,
+    /// whose contract is only "return bytes to the caller".
     run: *const fn (tx: *Transaction, input: []const u8, out_alloc: std.mem.Allocator) anyerror![]const u8,
 };
 
@@ -111,6 +114,12 @@ pub const Server = struct {
         return null;
     }
 
+    /// Stop the authority and free it. CONTRACT: every connected
+    /// `zom.Client` must already have been `close()`d — `stop()` waits
+    /// for all connection threads to drain, because their state borrows
+    /// this server; a live client means `stop()` waits indefinitely.
+    /// The usual discipline is `defer server.stop()` registered FIRST and
+    /// `defer client.close()` after it, so LIFO closes clients first.
     pub fn stop(self: *Server) void {
         self.stop_flag.store(true, .release);
         // shutdown() wakes the blocking accept on BOTH platforms (on
@@ -121,7 +130,7 @@ pub const Server = struct {
         // Connection threads own ConnStates referencing this server; wait
         // for clients to disconnect so shutdown cannot free live memory.
         while (self.active_conns.load(.acquire) > 0) {
-            std.Thread.yield() catch {};
+            sleepMs(1); // polite wait, not a 100%-CPU spin
         }
         self.sessions.deinit(self.alloc);
         self.methods.deinit(self.alloc);
@@ -733,6 +742,14 @@ fn encodeCommitResult(enc: *protocol.Encoder, a: std.mem.Allocator, result: tran
             try enc.u64v(a, c.serial);
             try enc.u64v(a, c.expected_edition);
             try enc.u64v(a, c.found_edition);
+            try enc.u32v(a, c.rel_id);
+            try enc.u64v(a, c.owner_serial);
+            if (c.key) |k| {
+                try enc.u8v(a, 1);
+                try enc.bytes(a, k);
+            } else {
+                try enc.u8v(a, 0);
+            }
         },
     }
 }

@@ -151,7 +151,10 @@ pub fn certify(db: anytype, alloc: std.mem.Allocator) !Report {
                 continue;
             }
             if (want_class) |wc| {
-                if (@as(u64, @intCast(@max(tobj.columnInt(0), 0))) != wc) {
+                const actual: u64 = @intCast(@max(tobj.columnInt(0), 0));
+                // Inheritance: a ref may target the declared class OR any
+                // subclass of it (spec.md "Inheritance").
+                if (actual != wc and !db.registry.isSubclassOf(actual, wc)) {
                     try problems.append(alloc, .{ .kind = .reference_class_mismatch, .serial = from });
                 }
             }

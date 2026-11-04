@@ -1,17 +1,26 @@
 //! zom — JADE-inspired Managed Object Runtime for Zig (see spec.md).
 //!
-//! Vertical slice implemented here:
+//! One coherent system, not a serialisation library with a cache:
 //!   - stable database-qualified OIDs with never-reused serials,
-//!   - typed references with commit-time class checking,
-//!   - canonical property-id-keyed payload codec,
-//!   - SQLite (WAL, synchronous=FULL) reference backend, vendored and pinned,
+//!     typed references with commit-time class checking;
+//!   - canonical property-id-keyed payload codec;
+//!   - SQLite (WAL, synchronous=FULL) reference backend, vendored and pinned;
 //!   - snapshot transactions with serializable optimistic validation,
-//!     read-your-writes overlay, and durable idempotent commit outcomes,
+//!     read-your-writes overlay, and durable idempotent commit outcomes
+//!     (conflicts are values, never silent reruns);
+//!   - persistent sets, dictionaries, and sequences; member-key
+//!     dictionaries derived from relationship edges; automatic inverses;
+//!     deletion policies (restrict / nullify / cascade) with ownership-cycle
+//!     rejection;
+//!   - schema registry with offline and online-prepared migration;
+//!   - process-local and node-shared transients, immutable (frozen) objects,
+//!     conditional relationships, and descriptor-backed dynamic properties;
+//!   - change notifications, a structured per-database event log, and a
+//!     logical certifier;
+//!   - remote access: an authenticated TCP authority serving the same
+//!     semantics (server + client with edition-certificate caching, an
+//!     ordered durable change stream, and server-executed methods);
 //!   - restart recovery with authority incarnations.
-//!
-//! Not yet implemented (later P0/P1 passes): persistent collections,
-//! inverses and relationship planning, process-local transients, schema
-//! migration, caches, notifications, remote access.
 
 const std = @import("std");
 
@@ -78,6 +87,7 @@ pub const Notification = notifications_mod.Notification;
 pub const NotificationKind = notifications_mod.Kind;
 pub const notification_capacity = notifications_mod.default_capacity;
 pub const monotonicNanos = events_mod.monotonicNanos;
+pub const wallClockMillis = events_mod.wallClockMillis;
 
 pub const net = @import("transport/net.zig");
 pub const Mutex = @import("runtime/mutex.zig").Mutex;
@@ -101,6 +111,7 @@ test {
     _ = @import("p0_completion_test.zig");
     _ = @import("generative_test.zig");
     _ = @import("relationships_test.zig");
+    _ = @import("inheritance_test.zig");
     _ = @import("p1_completion_test.zig");
     _ = @import("remote_test.zig");
     _ = @import("p2_notifications_test.zig");

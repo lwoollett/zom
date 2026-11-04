@@ -1,7 +1,7 @@
 //! Snapshot transactions with serializable optimistic validation
 //! (spec.md "Transaction semantics" and "Commit protocol").
 //!
-//! P0 slice semantics:
+//! Core semantics:
 //!   - reads come from a private snapshot (own SQLite read connection
 //!     established at begin) merged with the transaction-local overlay;
 //!   - every authoritative read records a dependency (INV-16), including
@@ -72,11 +72,27 @@ pub const Conflict = struct {
     serial: u64,
     expected_edition: u64,
     found_edition: u64,
+    /// For `.duplicate_key` on a member-key dictionary or one-to-one
+    /// relationship: the relationship id whose final-state uniqueness
+    /// failed (0 for plain unique-dictionary keys).
+    rel_id: u32 = 0,
+    /// For `.duplicate_key`: the dictionary owner (member-key) or the
+    /// shared target (one-to-one) that holds the duplicate.
+    owner_serial: u64 = 0,
+    /// For `.duplicate_key`: the duplicated key bytes, when known.
+    /// Points into the transaction's arena: read it before the
+    /// transaction is deinited.
+    key: ?[]const u8 = null,
 
     pub fn format(self: Conflict, writer: *std.Io.Writer) std.Io.Writer.Error!void {
-        try writer.print("{s}(serial={d}, expected={d}, found={d})", .{
+        try writer.print("{s}(serial={d}, expected={d}, found={d}", .{
             @tagName(self.kind), self.serial, self.expected_edition, self.found_edition,
         });
+        if (self.rel_id != 0 or self.owner_serial != 0) {
+            try writer.print(", rel={d}, owner={d}", .{ self.rel_id, self.owner_serial });
+        }
+        if (self.key) |k| try writer.print(", key={any}", .{k});
+        try writer.writeAll(")");
     }
 };
 
@@ -186,7 +202,6 @@ pub const Transaction = struct {
     // and events"): persisted atomically with the commit; rollback drops.
     events: std.ArrayList(StagedEvent) = .empty,
 
-
     /// Record a fine-grained dependency on one collection entry: the
     /// expected member under this key ("" key = set membership of one
     /// member; 0 = absent).
@@ -214,7 +229,7 @@ pub const Transaction = struct {
         if (try stmt.step() != .row) return null;
         return .{
             .element_class_id = @intCast(@max(stmt.columnInt(0), 0)),
-            .key_kind = @enumFromInt(std.math.clamp(stmt.columnInt(1), 0, 4)),
+            .key_kind = @fromBackingInt(@intCast(std.math.clamp(stmt.columnInt(1), 0, 4))),
             .unique_keys = stmt.columnInt(2) != 0,
             .revision = @intCast(@max(stmt.columnInt(3), 0)),
         };
@@ -308,7 +323,12 @@ pub const Transaction = struct {
         self.arena_state.deinit();
     }
 
-    fn arena(self: *Transaction) std.mem.Allocator {
+    /// The transaction's scratch allocator. Valid until the transaction
+    /// is deinited (commit/abort do not free it), so typed method bodies,
+    /// seed loaders, and other mid-transaction code can build temporary
+    /// key arrays / candidate lists here instead of borrowing the
+    /// caller's output allocator.
+    pub fn arena(self: *Transaction) std.mem.Allocator {
         return self.arena_state.allocator();
     }
 
@@ -427,10 +447,10 @@ pub const Transaction = struct {
         if (self.deleted.contains(serial)) return error.NotFound;
 
         if (self.created.get(serial)) |staged| {
-            return checkClass(T, stagedToResolved(staged));
+            return self.checkClass(T, stagedToResolved(staged));
         }
         if (self.updated.get(serial)) |staged| {
-            return checkClass(T, stagedToResolved(staged));
+            return self.checkClass(T, stagedToResolved(staged));
         }
 
         const conn = self.read_conn.?;
@@ -459,7 +479,7 @@ pub const Transaction = struct {
             .flags = @intCast(std.math.clamp(stmt.columnInt(3), 0, std.math.maxInt(u32))),
             .payload = try a.dupe(u8, stmt.columnBlob(4)),
         };
-        return checkClass(T, resolved);
+        return self.checkClass(T, resolved);
     }
 
     fn stagedToResolved(staged: StagedObject) Resolved {
@@ -472,11 +492,17 @@ pub const Transaction = struct {
         };
     }
 
-    fn checkClass(comptime T: type, r: Resolved) Error!Resolved {
+    fn checkClass(self: *Transaction, comptime T: type, r: Resolved) Error!Resolved {
         const def = comptime schema.classDefOf(T);
-        if (r.class_id != def.class_id) return error.ClassMismatch;
-        if (r.layout_version != def.layout_version) return error.SchemaMismatch;
-        return r;
+        if (r.class_id == def.class_id) {
+            if (r.layout_version != def.layout_version) return error.SchemaMismatch;
+            return r;
+        }
+        // Polymorphic read: the object's actual class may be a subclass
+        // of T (spec.md "Inheritance"). The stored layout belongs to the
+        // subclass, so the version check applies only on the exact path.
+        if (self.db.registry.isSubclassOf(r.class_id, def.class_id)) return r;
+        return error.ClassMismatch;
     }
 
     /// Read one property. Compile-time checked against the class descriptor.
@@ -508,6 +534,22 @@ pub const Transaction = struct {
         const T = @TypeOf(ref).zom_ref_target;
         const r = try self.resolve(T, ref);
         return r.edition;
+    }
+
+    /// Runtime-checked downcast (spec.md "Inheritance"): resolves the
+    /// object's ACTUAL class and returns a typed ref to `Sub` when it is
+    /// `Sub` or a subclass of `Sub`; null when it is not.
+    pub fn cast(self: *Transaction, ref: anytype, comptime Sub: type) Error!?ids.Ref(Sub) {
+        const r = try self.resolveSerial(ref.oid.serial);
+        const want = comptime schema.classDefOf(Sub).class_id;
+        if (!self.db.registry.isSubclassOf(r.class_id, want)) return null;
+        return ids.Ref(Sub).fromOid(.{ .database_id = self.db.db_id, .serial = ref.oid.serial });
+    }
+
+    /// True when the object's actual class is `T` or a subclass of `T`.
+    pub fn instanceOf(self: *Transaction, ref: anytype, comptime T: type) Error!bool {
+        const r = try self.resolveSerial(ref.oid.serial);
+        return self.db.registry.isSubclassOf(r.class_id, comptime schema.classDefOf(T).class_id);
     }
 
     /// Freeze an object: durable immutability (spec "Advanced cache
@@ -550,24 +592,40 @@ pub const Transaction = struct {
     /// therefore does not advance the edition.
     pub fn set(self: *Transaction, ref: anytype, comptime field_sel: anytype, value: anytype) Error!void {
         const field_name = comptime schema.fieldName(field_sel);
+        const T = @TypeOf(ref).zom_ref_target;
+        const def = comptime schema.classDefOf(T);
+        const prop_id = comptime blk: {
+            for (def.props) |p| {
+                if (std.mem.eql(u8, p.name, field_name)) break :blk p.id;
+            }
+            @compileError(@typeName(T) ++ " has no zom property \"" ++ field_name ++ "\"");
+        };
         try self.requireActive();
         try self.requireWrite();
-        const T = @TypeOf(ref).zom_ref_target;
         const serial = ref.oid.serial;
         const a = self.arena();
 
         // Resolve establishes the base-edition dependency.
         const r = try self.resolve(T, ref);
         try requireMutable(r.flags);
-        var current = try codec.decode(T, r.payload, a);
-        @field(current, field_name) = value;
 
         var payload: std.ArrayList(u8) = .empty;
-        try codec.encode(T, a, &current, &payload);
-
-        // Static fields re-encoded; descriptor-backed dynamic properties
-        // are spliced through from the previous payload.
-        payload.items = @constCast(try self.preserveDynamicProps(T_def_class_id(T), r.payload, payload.items));
+        if (r.class_id == def.class_id) {
+            var current = try codec.decode(T, r.payload, a);
+            @field(current, field_name) = value;
+            try codec.encode(T, a, &current, &payload);
+            // Static fields re-encoded; descriptor-backed dynamic properties
+            // are spliced through from the previous payload.
+            payload.items = @constCast(try self.preserveDynamicProps(def.class_id, r.payload, payload.items));
+        } else {
+            // Subclass instance written through a base-typed ref: splice
+            // the property's canonical bytes into the ACTUAL payload.
+            // Decoding as T and re-encoding would drop the subclass's
+            // own properties (class change by stealth, spec "Inheritance").
+            const FT = @FieldType(T, field_name);
+            const parts = try codec.encodePropertyParts(FT, @as(FT, value), a);
+            payload.items = try codec.replaceProperty(a, r.payload, prop_id, parts.tag, parts.value);
+        }
         if (std.mem.eql(u8, payload.items, r.payload)) {
             return;
         }
@@ -652,7 +710,7 @@ pub const Transaction = struct {
         try self.collection_read_set.put(self.arena(), serial, revision);
         return .{
             .element_class_id = @intCast(@max(stmt.columnInt(0), 0)),
-            .key_kind = @enumFromInt(std.math.clamp(stmt.columnInt(1), 0, 4)),
+            .key_kind = @fromBackingInt(@intCast(std.math.clamp(stmt.columnInt(1), 0, 4))),
             .unique_keys = stmt.columnInt(2) != 0,
             .revision = revision,
         };
@@ -1213,6 +1271,70 @@ pub const Transaction = struct {
     /// then member serial. Reads go through the derived member-key index;
     /// dependencies are the owner's edge-version token plus each member's
     /// edition (concurrent rekeys conflict).
+    /// Member-key entries for (rel_id, owner) reflecting this
+    /// transaction's staged final state (read-your-writes): committed
+    /// index rows are kept except for members with staged writes (their
+    /// committed rows are stale), and final rows are derived from staged
+    /// payloads exactly as `applyMemberKeyIndex` will write them at
+    /// commit. A deleted owner has no entries (commit purges its rows).
+    fn mkEntriesMerged(self: *Transaction, rel_id: u32, owner: u64) Error![]coll.Entry {
+        const a = self.arena();
+        const rel = self.db.registry.relationship(rel_id) orelse return error.NotFound;
+        const has_staged = self.created.count() + self.updated.count() + self.deleted.count() > 0;
+        if (self.deleted.contains(owner)) return &.{};
+
+        var raw: std.ArrayList(coll.Entry) = .empty;
+        {
+            var stmt = try self.read_conn.?.prepare(
+                "SELECT key, member_serial FROM member_key_index WHERE relationship_id = ? AND owner_serial = ?;",
+            );
+            defer stmt.finalize();
+            try stmt.bindInt(1, @intCast(rel_id));
+            try stmt.bindInt(2, @intCast(owner));
+            while (try stmt.step() == .row) {
+                const key_bytes = stmt.columnBlob(0);
+                if (key_bytes.len > coll.max_key_len) return error.CorruptionDetected;
+                const member: u64 = @intCast(@max(stmt.columnInt(1), 0));
+                if (self.mkRowIsStale(member)) continue;
+                // Edition dependency per member (concurrent rekey conflict).
+                _ = try self.resolveSerial(member);
+                try raw.append(a, .{ .key = try a.dupe(u8, key_bytes), .member = member });
+            }
+        }
+        if (has_staged) {
+            const staged_maps = [_]*const std.AutoHashMapUnmanaged(u64, StagedObject){ &self.created, &self.updated };
+            for (staged_maps) |m| {
+                var it = m.iterator();
+                while (it.next()) |e| {
+                    const serial = e.key_ptr.*;
+                    const staged = e.value_ptr.*;
+                    // Final owner through this relationship, from staged edges
+                    // (same final-state logic as reindexMember at commit).
+                    var final_owner: ?u64 = null;
+                    for (try self.stagedEdgesOf(staged)) |edge| {
+                        if (edge.relationship_id == rel_id) final_owner = edge.to_serial;
+                    }
+                    if (final_owner == null or final_owner.? != owner) continue;
+                    if (rel.condition != null and !try self.stagedConditionHolds(staged, rel.condition.?)) continue;
+                    const vt = self.db.registry.classFor(staged.class_id) orelse continue;
+                    const key = (vt.key_of(staged.payload, rel.member_key_property_id, a) catch |err| switch (err) {
+                        error.OutOfMemory => return error.OutOfMemory,
+                        else => return error.CorruptionDetected,
+                    }) orelse continue;
+                    try raw.append(a, .{ .key = key, .member = serial });
+                }
+            }
+        }
+        std.mem.sort(coll.Entry, raw.items, {}, coll.entryLess);
+        return raw.items;
+    }
+
+    /// Whether a member's committed member-key row is superseded by this
+    /// transaction's staged state (created / updated / deleted).
+    fn mkRowIsStale(self: *Transaction, member: u64) bool {
+        return self.created.contains(member) or self.updated.contains(member) or self.deleted.contains(member);
+    }
+
     pub fn mkIter(
         self: *Transaction,
         owner_ref: anytype,
@@ -1226,26 +1348,9 @@ pub const Transaction = struct {
         const owner = owner_ref.oid.serial;
         try self.recordEdgeDep(owner);
 
-        var raw: std.ArrayList(coll.Entry) = .empty;
-        {
-            var stmt = try self.read_conn.?.prepare(
-                "SELECT key, member_serial FROM member_key_index WHERE relationship_id = ? AND owner_serial = ?;",
-            );
-            defer stmt.finalize();
-            try stmt.bindInt(1, @intCast(info.rel_id));
-            try stmt.bindInt(2, @intCast(owner));
-            while (try stmt.step() == .row) {
-                const key_bytes = stmt.columnBlob(0);
-                if (key_bytes.len > coll.max_key_len) return error.CorruptionDetected;
-                const member: u64 = @intCast(@max(stmt.columnInt(1), 0));
-                // Edition dependency per member (concurrent rekey conflict).
-                _ = try self.resolveSerial(member);
-                try raw.append(a, .{ .key = try a.dupe(u8, key_bytes), .member = member });
-            }
-        }
-        std.mem.sort(coll.Entry, raw.items, {}, coll.entryLess);
-        const entries = try a.alloc(DictEntry(Source, K), raw.items.len);
-        for (raw.items, 0..) |e, i| {
+        const raw = try self.mkEntriesMerged(info.rel_id, owner);
+        const entries = try a.alloc(DictEntry(Source, K), raw.len);
+        for (raw, 0..) |e, i| {
             entries[i] = .{
                 .key = try coll.decodeKey(K, e.key),
                 .member = ids.Ref(Source).fromOid(.{ .database_id = self.db.db_id, .serial = e.member }),
@@ -1263,24 +1368,36 @@ pub const Transaction = struct {
     ) Error!?ids.Ref(Source) {
         const info = comptime memberKeyInfo(Source, rel_sel);
         const K = @FieldType(Source, info.key_field);
-        const a = self.arena();
-        _ = a;
         const owner = owner_ref.oid.serial;
         try self.recordEdgeDep(owner);
         var kb: [8]u8 = undefined;
         const kbytes = coll.encodeKey(K, key, &kb);
 
-        var stmt = try self.read_conn.?.prepare(
-            "SELECT member_serial FROM member_key_index WHERE relationship_id = ? AND owner_serial = ? AND key = ? ORDER BY member_serial LIMIT 1;",
-        );
-        defer stmt.finalize();
-        try stmt.bindInt(1, @intCast(info.rel_id));
-        try stmt.bindInt(2, @intCast(owner));
-        try stmt.bindBlob(3, kbytes);
-        if (try stmt.step() != .row) return null;
-        const member: u64 = @intCast(@max(stmt.columnInt(0), 0));
-        _ = try self.resolveSerial(member); // edition dependency
-        return ids.Ref(Source).fromOid(.{ .database_id = self.db.db_id, .serial = member });
+        // Fast path: with no staged object writes the committed index
+        // seek is exact (read-only transactions, hot lookups).
+        if (self.created.count() + self.updated.count() + self.deleted.count() == 0) {
+            var stmt = try self.read_conn.?.prepare(
+                "SELECT member_serial FROM member_key_index WHERE relationship_id = ? AND owner_serial = ? AND key = ? ORDER BY member_serial LIMIT 1;",
+            );
+            defer stmt.finalize();
+            try stmt.bindInt(1, @intCast(info.rel_id));
+            try stmt.bindInt(2, @intCast(owner));
+            try stmt.bindBlob(3, kbytes);
+            if (try stmt.step() != .row) return null;
+            const member: u64 = @intCast(@max(stmt.columnInt(0), 0));
+            _ = try self.resolveSerial(member); // edition dependency
+            return ids.Ref(Source).fromOid(.{ .database_id = self.db.db_id, .serial = member });
+        }
+
+        // Read-your-writes path: merged entries (sorted by key, then
+        // member serial) — first match mirrors the seek above.
+        const raw = try self.mkEntriesMerged(info.rel_id, owner);
+        for (raw) |e| {
+            if (std.mem.eql(u8, e.key, kbytes)) {
+                return ids.Ref(Source).fromOid(.{ .database_id = self.db.db_id, .serial = e.member });
+            }
+        }
+        return null;
     }
 
     pub fn mkCount(self: *Transaction, owner_ref: anytype, comptime Source: type, comptime rel_sel: anytype) Error!u64 {
@@ -1353,13 +1470,11 @@ pub const Transaction = struct {
     /// True when `T.field_name` is declared as an ownership (on_delete =
     /// .cascade) relationship endpoint.
     fn isOwnershipField(comptime T: type, comptime field_name: []const u8) bool {
-        const j = T.zom;
-        if (!@hasField(@TypeOf(j), "relationships")) return false;
-        const rels = j.relationships;
-        const R = @TypeOf(rels);
-        inline for (comptime @typeInfo(R).@"struct".field_names) |rname| {
-            if (comptime std.mem.eql(u8, rname, field_name)) {
-                return @field(rels, rname).on_delete == .cascade;
+        // Merged set: an ownership endpoint inherited from an ancestor
+        // (on_delete = .cascade declared there) still rejects cycles.
+        inline for (comptime registry_mod.mergedRelDescs(T)) |rel| {
+            if (comptime std.mem.eql(u8, rel.name, field_name)) {
+                return rel.policy == .cascade;
             }
         }
         return false;
@@ -1391,7 +1506,11 @@ pub const Transaction = struct {
             if (std.mem.eql(u8, w.name, name)) {
                 const def = comptime schema.classDefOf(T);
                 const m = w.member orelse return null;
-                if (w.class_id != def.class_id) return error.ClassMismatch;
+                if (w.class_id != def.class_id and
+                    !self.db.registry.isSubclassOf(w.class_id, def.class_id))
+                {
+                    return error.ClassMismatch;
+                }
                 return ids.Ref(T).fromOid(.{ .database_id = self.db.db_id, .serial = m });
             }
         }
@@ -1402,7 +1521,12 @@ pub const Transaction = struct {
         try stmt.bindText(1, name);
         if (try stmt.step() != .row) return null;
         const def = comptime schema.classDefOf(T);
-        if (stmt.columnInt(1) != def.class_id) return error.ClassMismatch;
+        const stored_class: u64 = @intCast(@max(stmt.columnInt(1), 0));
+        if (stored_class != def.class_id and
+            !self.db.registry.isSubclassOf(stored_class, def.class_id))
+        {
+            return error.ClassMismatch;
+        }
         return ids.Ref(T).fromOid(.{
             .database_id = self.db.db_id,
             .serial = @intCast(@max(stmt.columnInt(0), 0)),
@@ -1980,7 +2104,7 @@ pub const Transaction = struct {
         };
         const meta: coll.CollectionMeta = .{
             .element_class_id = element_class_id,
-            .key_kind = @enumFromInt(key_kind),
+            .key_kind = @fromBackingInt(@intCast(key_kind)),
             .unique_keys = unique,
             .revision = 0,
         };
@@ -2203,32 +2327,19 @@ pub const Transaction = struct {
     pub const RawMkEntry = struct { key: []const u8, member: u64 };
 
     /// Member-key dictionary iteration by relationship id: entries are
-    /// (member-key bytes, member serial) ordered by key then member. Reads
-    /// through the derived member-key index (edge-version + edition deps).
+    /// (member-key bytes, member serial) ordered by key then member.
+    /// Reflects the transaction's staged final state (read-your-writes,
+    /// same merge as the typed `mkIter`) and records edge-version +
+    /// edition deps.
     pub fn mkIterRaw(self: *Transaction, owner: u64, rel_id: u32, alloc: std.mem.Allocator) Error![]RawMkEntry {
         try self.requireActive();
         const rel = self.db.registry.relationship(rel_id) orelse return error.NotFound;
         if (rel.member_key_property_id == 0) return error.ClassMismatch;
-        const a = self.arena();
         try self.recordEdgeDep(owner);
 
-        var raw: std.ArrayList(RawMkEntry) = .empty;
-        {
-            var stmt = try self.read_conn.?.prepare(
-                "SELECT key, member_serial FROM member_key_index WHERE relationship_id = ? AND owner_serial = ?;",
-            );
-            defer stmt.finalize();
-            try stmt.bindInt(1, @intCast(rel_id));
-            try stmt.bindInt(2, @intCast(owner));
-            while (try stmt.step() == .row) {
-                const key_bytes = stmt.columnBlob(0);
-                const member: u64 = @intCast(@max(stmt.columnInt(1), 0));
-                _ = try self.resolveSerial(member); // edition dependency
-                try raw.append(a, .{ .key = try a.dupe(u8, key_bytes), .member = member });
-            }
-        }
-        const out = alloc.alloc(RawMkEntry, raw.items.len) catch return error.OutOfMemory;
-        for (raw.items, 0..) |e, i| {
+        const raw = try self.mkEntriesMerged(rel_id, owner);
+        const out = alloc.alloc(RawMkEntry, raw.len) catch return error.OutOfMemory;
+        for (raw, 0..) |e, i| {
             out[i] = .{
                 .key = alloc.dupe(u8, e.key) catch return error.OutOfMemory,
                 .member = e.member,
@@ -2382,8 +2493,8 @@ pub const Transaction = struct {
 
         const new_seq = seq_now + 1;
         self.db.event_log.log("commit_start", "seq={d} created={d} updated={d} deleted={d} colls={d} roots={d}", .{
-            new_seq, self.created.count(), self.updated.count(), self.deleted.count(),
-            self.collection_deltas.count(),   self.root_writes.items.len,
+            new_seq,                        self.created.count(),       self.updated.count(), self.deleted.count(),
+            self.collection_deltas.count(), self.root_writes.items.len,
         });
 
         // Apply objects (INV-05: single storage transaction).
@@ -2598,8 +2709,8 @@ pub const Transaction = struct {
     fn rollbackConflict(self: *Transaction, c: Conflict) Error!CommitResult {
         try self.db.writer.exec("ROLLBACK;");
         self.abort();
-        self.db.event_log.log("commit_conflict", "kind={s} serial={d} expected={d} found={d}", .{
-            @tagName(c.kind), c.serial, c.expected_edition, c.found_edition,
+        self.db.event_log.log("commit_conflict", "kind={s} serial={d} expected={d} found={d} rel={d} owner={d}", .{
+            @tagName(c.kind), c.serial, c.expected_edition, c.found_edition, c.rel_id, c.owner_serial,
         });
         return .{ .conflict = c };
     }
@@ -2656,7 +2767,7 @@ pub const Transaction = struct {
             defer stmt.reset();
             try stmt.bindInt(1, @intCast(serial));
             try stmt.bindInt(2, @intCast(meta.element_class_id));
-            try stmt.bindInt(3, @intFromEnum(meta.key_kind));
+            try stmt.bindInt(3, @backingInt(meta.key_kind));
             try stmt.bindInt(4, if (meta.unique_keys) 1 else 0);
             try stmt.bindInt(5, @intCast(new_seq));
             _ = try stmt.step();
@@ -3283,18 +3394,22 @@ pub const Transaction = struct {
             const rel = self.db.registry.relationship(rel_id) orelse continue;
             if (!rel.member_key_unique) continue;
             var dup = try self.db.prepareCached(
-                "SELECT owner_serial FROM member_key_index WHERE relationship_id = ? GROUP BY owner_serial, key HAVING count(*) > 1 LIMIT 1;",
+                "SELECT owner_serial, key FROM member_key_index WHERE relationship_id = ? GROUP BY owner_serial, key HAVING count(*) > 1 LIMIT 1;",
             );
             defer dup.reset();
             try dup.bindInt(1, @intCast(rel_id));
             if (try dup.step() == .row) {
                 const owner: u64 = @intCast(@max(dup.columnInt(0), 0));
+                const key_bytes = dup.columnBlob(1);
                 self.db.event_log.log("member_key_violation", "rel={d} owner={d}", .{ rel_id, owner });
                 return Conflict{
                     .kind = .duplicate_key,
                     .serial = owner,
                     .expected_edition = rel_id,
                     .found_edition = 0,
+                    .rel_id = rel_id,
+                    .owner_serial = owner,
+                    .key = try self.arena().dupe(u8, key_bytes),
                 };
             }
         }
@@ -3333,6 +3448,8 @@ pub const Transaction = struct {
                     .serial = to_serial,
                     .expected_edition = rel_id,
                     .found_edition = 2,
+                    .rel_id = rel_id,
+                    .owner_serial = to_serial,
                 };
             }
         }
@@ -3375,7 +3492,7 @@ pub const Transaction = struct {
             try meta_stmt.bindInt(1, @intCast(serial));
             if (try meta_stmt.step() != .row) continue;
             if (meta_stmt.columnInt(0) == 0) continue;
-            if (meta_stmt.columnInt(1) == @intFromEnum(coll.KeyKind.set)) continue;
+            if (meta_stmt.columnInt(1) == @backingInt(coll.KeyKind.set)) continue;
 
             var dup = try self.db.prepareCached(
                 "SELECT key FROM collection_entries WHERE collection_serial = ? GROUP BY key HAVING count(*) > 1 LIMIT 1;",
@@ -3383,11 +3500,13 @@ pub const Transaction = struct {
             defer dup.reset();
             try dup.bindInt(1, @intCast(serial));
             if (try dup.step() == .row) {
+                const key_bytes = dup.columnBlob(0);
                 return Conflict{
                     .kind = .duplicate_key,
                     .serial = serial,
                     .expected_edition = 0,
                     .found_edition = 0,
+                    .key = try self.arena().dupe(u8, key_bytes),
                 };
             }
         }
