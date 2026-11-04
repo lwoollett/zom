@@ -633,3 +633,131 @@ test "wire conflict carries rel/owner/key diagnostics; mk reads see staged state
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// T-25: cache invalidation with an active reader (INV-08).
+// ---------------------------------------------------------------------------
+
+test "T-25 invalidation with an active reader: returned values remain unchanged" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    var env = try Env.init();
+    defer env.deinit();
+    const rdr = try env.client();
+    defer rdr.close();
+    const wr = try env.client();
+    defer wr.close();
+
+    // seq 1: create v1.
+    var serial: u64 = 0;
+    {
+        const tx = try wr.begin(.read_write);
+        serial = try tx.create(class_id, layout, try encodeCustomer(a, "v1", 1));
+        _ = try expectCommittedSeq(try tx.commit(null));
+    }
+    const v1_bytes = try encodeCustomer(a, "v1", 1);
+    const v2_bytes = try encodeCustomer(a, "v2", 2);
+    const v3_bytes = try encodeCustomer(a, "v3", 3);
+    const v4_bytes = try encodeCustomer(a, "v4", 4);
+
+    // The reader populates its cache and keeps the borrowed payload
+    // (arena-owned; valid until client close — INV-08 keeps it intact).
+    var p0: []const u8 = &.{};
+    {
+        const tx = try rdr.begin(.read_only);
+        const r0 = try tx.read(serial);
+        try std.testing.expectEqual(@as(u64, 1), r0.edition);
+        try std.testing.expectEqualSlices(u8, v1_bytes, r0.payload);
+        p0 = r0.payload;
+        _ = try tx.commit(null);
+    }
+
+    // seq 2: the writer commits v2. The reader's next transaction sends
+    // its cached edition; the snapshot disagrees, so the VALUE response
+    // REPLACES the cache entry — an immutable swap, never an in-place
+    // rewrite of the bytes the application already holds.
+    {
+        const tx = try wr.begin(.read_write);
+        _ = try tx.read(serial);
+        try tx.update(serial, class_id, layout, v2_bytes);
+        _ = try expectCommittedSeq(try tx.commit(null));
+    }
+    var p1: []const u8 = &.{};
+    {
+        const tx = try rdr.begin(.read_only);
+        const r1 = try tx.read(serial);
+        try std.testing.expectEqual(@as(u64, 2), r1.edition);
+        try std.testing.expectEqualSlices(u8, v2_bytes, r1.payload);
+        try std.testing.expect(r1.payload.ptr != p0.ptr); // swap, not rewrite
+        p1 = r1.payload;
+        _ = try tx.commit(null);
+    }
+    try std.testing.expectEqualSlices(u8, v1_bytes, p0);
+
+    // Establish the change subscription while the committed sequence is
+    // still 2: the poll cursor starts at the current sequence, so the
+    // seq-3 batch below is delivered (and prunes the cache).
+    _ = try rdr.subscribeChanges();
+
+    // seq 3: v3 lands; polling the change stream prunes the cache entry
+    // for the serial. The held payloads must survive the invalidation.
+    {
+        const tx = try wr.begin(.read_write);
+        _ = try tx.read(serial);
+        try tx.update(serial, class_id, layout, v3_bytes);
+        _ = try expectCommittedSeq(try tx.commit(null));
+    }
+    _ = try rdr.pollChanges(0);
+    try std.testing.expectEqualSlices(u8, v1_bytes, p0);
+    try std.testing.expectEqualSlices(u8, v2_bytes, p1);
+
+    // Active reader: a transaction reads v3 (fresh cache population) and
+    // stays OPEN while seq 4 commits and the change stream prunes the
+    // entry underneath it. Re-reading inside the same snapshot returns a
+    // fresh dupe — the old slices are never rewritten.
+    const tx_ro = try rdr.begin(.read_only);
+    const r2 = try tx_ro.read(serial);
+    try std.testing.expectEqual(@as(u64, 3), r2.edition);
+    try std.testing.expectEqualSlices(u8, v3_bytes, r2.payload);
+    {
+        const tx = try wr.begin(.read_write);
+        _ = try tx.read(serial);
+        try tx.update(serial, class_id, layout, v4_bytes);
+        _ = try expectCommittedSeq(try tx.commit(null));
+    }
+    _ = try rdr.pollChanges(0);
+    try std.testing.expectEqualSlices(u8, v3_bytes, r2.payload);
+    const r3 = try tx_ro.read(serial);
+    try std.testing.expectEqual(@as(u64, 3), r3.edition);
+    try std.testing.expectEqualSlices(u8, v3_bytes, r3.payload);
+    try std.testing.expect(r3.payload.ptr != r2.payload.ptr);
+    try std.testing.expectEqualSlices(u8, v1_bytes, p0);
+    try std.testing.expectEqualSlices(u8, v2_bytes, p1);
+
+    // The stale snapshot fails validation (T-10 semantics over the wire);
+    // even so, everything returned stays valid until the client closes.
+    const result = try tx_ro.commit(null);
+    switch (result) {
+        .conflict => |c| try std.testing.expectEqual(zom.ConflictKind.edition_mismatch, c.kind),
+        .committed => return error.TestExpectedConflict,
+    }
+    try std.testing.expectEqualSlices(u8, v1_bytes, p0);
+    try std.testing.expectEqualSlices(u8, v2_bytes, p1);
+    try std.testing.expectEqualSlices(u8, v3_bytes, r2.payload);
+    try std.testing.expectEqualSlices(u8, v3_bytes, r3.payload);
+
+    // A fresh transaction observes v4; all previously returned values
+    // remain unchanged.
+    {
+        const tx = try rdr.begin(.read_only);
+        const r4 = try tx.read(serial);
+        try std.testing.expectEqual(@as(u64, 4), r4.edition);
+        try std.testing.expectEqualSlices(u8, v4_bytes, r4.payload);
+        _ = try tx.commit(null);
+    }
+    try std.testing.expectEqualStrings("v1", (try decodeCustomer(a, p0)).name);
+    try std.testing.expectEqualStrings("v2", (try decodeCustomer(a, p1)).name);
+    try std.testing.expectEqualStrings("v3", (try decodeCustomer(a, r2.payload)).name);
+}

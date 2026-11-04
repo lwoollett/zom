@@ -2,7 +2,7 @@
 //! (registered here, run by `zig build test`). Tests import the module by
 //! its consumer name (`zom`) exactly like applications do.
 
-test {
+comptime {
     _ = @import("integration_test.zig");
     _ = @import("collections_test.zig");
     _ = @import("p0_completion_test.zig");

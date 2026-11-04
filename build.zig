@@ -17,6 +17,7 @@ pub fn build(b: *std.Build) void {
     const mod = b.addModule("zom", .{
         .root_source_file = b.path("src/root.zig"),
         .target = target,
+        .optimize = optimize,
         .link_libc = true,
     });
     mod.addCSourceFile(.{
@@ -91,9 +92,11 @@ pub fn build(b: *std.Build) void {
     const tests_mod = b.createModule(.{
         .root_source_file = b.path("tests/all.zig"),
         .target = target,
+        .optimize = optimize,
         .imports = &.{.{ .name = "zom", .module = mod }},
     });
     const run_tests = b.addTest(.{ .root_module = tests_mod });
+    const run_tests_run = b.addRunArtifact(run_tests);
 
     const mod_tests = b.addTest(.{ .root_module = mod });
     const run_mod_tests = b.addRunArtifact(mod_tests);
@@ -116,7 +119,7 @@ pub fn build(b: *std.Build) void {
     }
 
     const test_step = b.step("test", "Run tests");
-    test_step.dependOn(&run_tests.step);
+    test_step.dependOn(&run_tests_run.step);
     test_step.dependOn(&run_mod_tests.step);
     test_step.dependOn(&run_exe_tests.step);
     test_step.dependOn(&run_auction_tests.step);

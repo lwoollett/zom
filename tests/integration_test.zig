@@ -528,3 +528,61 @@ test "cross-database reference is rejected" {
         tx.get(Ref(Customer).fromOid(foreign), .name),
     );
 }
+
+test "T-25 invalidation with an active reader: returned values remain unchanged" {
+    var tdb = try TestDb.init();
+    defer tdb.deinit();
+
+    const db = try tdb.open();
+    defer db.close();
+    var session = db.session();
+
+    var oid: zom.Oid = undefined;
+    {
+        var tx = try session.begin(.read_write);
+        defer tx.deinit();
+        const c = try tx.create(Customer, .{ .name = "v1", .credit_limit = 1 });
+        oid = c.oid;
+        _ = try expectCommitted(try tx.commit());
+    }
+
+    // An active reader holds values the transaction already returned
+    // (string slices are transaction-arena owned). A concurrent commit
+    // invalidates the read edition — it must never rewrite them (INV-08).
+    var tx_ro = try session.begin(.read_only);
+    defer tx_ro.deinit();
+    const watched = Ref(Customer).fromOid(oid);
+    const first = try tx_ro.get(watched, .name);
+    try std.testing.expectEqualStrings("v1", first);
+
+    var tx_w = try session.begin(.read_write);
+    defer tx_w.deinit();
+    try tx_w.set(Ref(Customer).fromOid(oid), .name, "v2");
+    _ = try expectCommitted(try tx_w.commit());
+
+    // Re-read inside the old snapshot: still v1, decoded into a fresh
+    // arena buffer; the previously returned slice is untouched.
+    const second = try tx_ro.get(watched, .name);
+    try std.testing.expectEqualStrings("v1", second);
+    try std.testing.expect(first.ptr != second.ptr);
+    try std.testing.expectEqualStrings("v1", first);
+
+    // The stale snapshot fails validation (T-10 semantics) — even so,
+    // everything the transaction returned stays valid until it ends.
+    const result = try tx_ro.commit();
+    switch (result) {
+        .conflict => |c| try std.testing.expectEqual(zom.ConflictKind.edition_mismatch, c.kind),
+        .committed => return error.TestExpectedConflict,
+    }
+    try std.testing.expectEqualStrings("v1", first);
+    try std.testing.expectEqualStrings("v1", second);
+
+    // A fresh transaction sees v2; the old values are unaffected.
+    {
+        var tx = try session.begin(.read_only);
+        defer tx.deinit();
+        try std.testing.expectEqualStrings("v2", try tx.get(Ref(Customer).fromOid(oid), .name));
+    }
+    try std.testing.expectEqualStrings("v1", first);
+    try std.testing.expectEqualStrings("v1", second);
+}
