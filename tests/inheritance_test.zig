@@ -10,7 +10,7 @@
 //! the ABI — property ids are (INV-12).
 
 const std = @import("std");
-const zom = @import("root.zig");
+const zom = @import("zom");
 const Ref = zom.Ref;
 
 const Owner = struct {

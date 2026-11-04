@@ -1,0 +1,144 @@
+//! Client cache coherence over the ordered durable change stream: batch
+//! fetch/long-poll decoding, gap and incarnation detection with whole-cache
+//! drops (INV-08), and own-commit pruning. The Client keeps thin delegating
+//! methods; the state machine lives here.
+
+const std = @import("std");
+const protocol = @import("protocol.zig");
+const client_mod = @import("client.zig");
+const Client = client_mod.Client;
+const ChangeBatch = client_mod.ChangeBatch;
+
+pub fn pruneTxn(cl: *Client, txn_id: u64) void {
+    // Remove cache entries for writes staged through this transaction.
+    // (Serials are tracked in pending_writes.)
+    var it = cl.pending_writes.iterator();
+    while (it.next()) |e| {
+        if (e.value_ptr.* == txn_id) {
+            _ = cl.cache.remove(e.key_ptr.*);
+        }
+    }
+}
+
+pub fn applyLocalCommit(cl: *Client, txn_id: u64, seq: u64) void {
+    pruneTxn(cl, txn_id);
+    if (seq > cl.last_change_seq) cl.last_change_seq = seq;
+}
+
+/// Replay the ordered change stream after `last_change_seq`, prune the
+/// cache, and detect gaps/incarnation changes (client state machine:
+/// Coherent -> GapDetected -> Synchronising -> Coherent).
+pub fn refreshChanges(cl: *Client) !void {
+    const batches = try getChanges(cl, cl.last_change_seq);
+    defer batches.deinit(cl.arena_state.allocator());
+    cl.coherent = false; // GapDetected -> Synchronising
+    for (batches.items) |b| {
+        const gap = (cl.last_change_seq != 0 and b.sequence != cl.last_change_seq + 1) or
+            (cl.last_change_seq == 0 and b.sequence > 1);
+        const incarnation_changed = b.incarnation != cl.incarnation;
+        if (gap or incarnation_changed) {
+            // Missed invalidations cannot be reconstructed: drop the
+            // whole cache (mark untrusted) and resynchronise from
+            // authoritative validation.
+            cl.cache.clearRetainingCapacity();
+            cl.incarnation = b.incarnation;
+        }
+        cl.last_change_seq = b.sequence;
+        for (b.changed_serials) |s| _ = cl.cache.remove(s);
+        for (b.deleted_serials) |s| _ = cl.cache.remove(s);
+    }
+    cl.coherent = true; // Coherent again (cache trusted as of last seq)
+}
+
+/// Establish this session's change subscription; returns the starting
+/// sequence (the current committed sequence).
+pub fn subscribeChanges(cl: *Client) !u64 {
+    const body = try cl.request(.subscribe_changes, &.{});
+    var dec = protocol.Decoder.init(body);
+    return dec.u64v();
+}
+
+/// Long-poll the ordered change stream until new batches arrive or the
+/// timeout elapses; prunes the client cache from the delivered batches.
+pub fn pollChanges(cl: *Client, timeout_ms: u32) !ChangeBatchList {
+    const a = cl.arena_state.allocator();
+    var enc = protocol.Encoder.init();
+    try enc.u32v(a, timeout_ms);
+    const body = try cl.request(.poll_changes, enc.buf.items);
+    var dec = protocol.Decoder.init(body);
+    const count = try dec.u32v();
+    const items = try a.alloc(ChangeBatch, count);
+    for (0..count) |i| {
+        const seq = try dec.u64v();
+        const inc = try dec.u64v();
+        const epoch = try dec.u64v();
+        const changed = try decodeSerialsOwned(a, &dec);
+        const deleted = try decodeSerialsOwned(a, &dec);
+        const collections = try decodeSerialsOwned(a, &dec);
+        const roots = try dec.u8v();
+        items[i] = .{
+            .sequence = seq,
+            .incarnation = inc,
+            .schema_epoch = epoch,
+            .changed_serials = changed,
+            .deleted_serials = deleted,
+            .changed_collections = collections,
+            .roots_changed = roots != 0,
+        };
+        if (seq > cl.last_change_seq) cl.last_change_seq = seq;
+        for (changed) |sr| _ = cl.cache.remove(sr);
+        for (deleted) |sr| _ = cl.cache.remove(sr);
+    }
+    return .{ .items = items };
+}
+
+pub const ChangeBatchList = struct {
+    items: []ChangeBatch,
+    pub fn deinit(cl: ChangeBatchList, alloc: std.mem.Allocator) void {
+        for (cl.items) |b| {
+            alloc.free(b.changed_serials);
+            alloc.free(b.deleted_serials);
+            alloc.free(b.changed_collections);
+        }
+        alloc.free(cl.items);
+    }
+};
+
+pub fn getChanges(cl: *Client, since: u64) !ChangeBatchList {
+    const a = cl.arena_state.allocator();
+    var enc = protocol.Encoder.init();
+    try enc.u64v(a, since);
+    try enc.u32v(a, 256);
+    const body = try cl.request(.get_changes, enc.buf.items);
+    var dec = protocol.Decoder.init(body);
+    const count = try dec.u32v();
+    const items = try a.alloc(ChangeBatch, count);
+    for (0..count) |i| {
+        const seq = try dec.u64v();
+        const inc = try dec.u64v();
+        const epoch = try dec.u64v();
+        const changed = try decodeSerialsOwned(a, &dec);
+        const deleted = try decodeSerialsOwned(a, &dec);
+        const collections = try decodeSerialsOwned(a, &dec);
+        const roots = try dec.u8v();
+        items[i] = .{
+            .sequence = seq,
+            .incarnation = inc,
+            .schema_epoch = epoch,
+            .changed_serials = changed,
+            .deleted_serials = deleted,
+            .changed_collections = collections,
+            .roots_changed = roots != 0,
+        };
+    }
+    return .{ .items = items };
+}
+
+pub fn decodeSerialsOwned(a: std.mem.Allocator, dec: *protocol.Decoder) ![]u64 {
+    const count = try dec.u32v();
+    const out = try a.alloc(u64, count);
+    for (0..count) |i| {
+        out[i] = try dec.u64v();
+    }
+    return out;
+}

@@ -12,6 +12,7 @@ const std = @import("std");
 const net = @import("net.zig");
 const protocol = @import("protocol.zig");
 const transaction_mod = @import("../transaction/transaction.zig");
+const changes_mod = @import("client_changes.zig");
 
 pub const Error = anyerror;
 
@@ -106,7 +107,8 @@ pub const Client = struct {
 
     /// One request/response exchange. The reply buffer is arena-owned;
     /// free it with the client arena when done.
-    fn roundTrip(self: *Client, request_bytes: []const u8) ![]u8 {
+    /// Package-internal wire plumbing (shared with client_changes.zig).
+    pub fn roundTrip(self: *Client, request_bytes: []const u8) ![]u8 {
         self.stats.round_trips += 1;
         self.stats.bytes_sent += request_bytes.len + 4;
         var len_buf: [4]u8 = undefined;
@@ -125,7 +127,8 @@ pub const Client = struct {
         return reply;
     }
 
-    fn beginRequest(self: *Client, enc: *protocol.Encoder, op: protocol.Op) !void {
+    /// Package-internal wire plumbing (shared with client_changes.zig).
+    pub fn beginRequest(self: *Client, enc: *protocol.Encoder, op: protocol.Op) !void {
         const a = self.arena_state.allocator();
         try protocol.encodeRequestHeader(enc, a, .{
             .database_id = self.database_id,
@@ -136,7 +139,8 @@ pub const Client = struct {
         });
     }
 
-    fn request(self: *Client, op: protocol.Op, body: []const u8) ![]u8 {
+    /// Package-internal wire plumbing (shared with client_changes.zig).
+    pub fn request(self: *Client, op: protocol.Op, body: []const u8) ![]u8 {
         const a = self.arena_state.allocator();
         var enc = protocol.Encoder.init();
         try self.beginRequest(&enc, op);
@@ -583,7 +587,7 @@ pub const Client = struct {
             const kind = try dec.u8v();
             if (kind == 0) {
                 const seq = try dec.u64v();
-                self.client.applyLocalCommit(self.txn_id, seq);
+                changes_mod.applyLocalCommit(self.client, self.txn_id, seq);
                 return .{ .committed = .{ .commit_sequence = seq } };
             }
             const code = try dec.u16v();
@@ -594,7 +598,7 @@ pub const Client = struct {
             const owner_serial = try dec.u64v();
             var key: ?[]const u8 = null;
             if (try dec.u8v() != 0) key = try dec.bytes();
-            self.client.pruneTxn(self.txn_id);
+            changes_mod.pruneTxn(self.client, self.txn_id);
             return .{ .conflict = .{
                 .kind = protocol.conflictKindFromCode(@fromBackingInt(@intCast(code))),
                 .serial = serial,
@@ -613,22 +617,6 @@ pub const Client = struct {
             _ = try self.client.request(.abort_transaction, enc.buf.items);
         }
     };
-
-    fn pruneTxn(self: *Client, txn_id: u64) void {
-        // Remove cache entries for writes staged through this transaction.
-        // (Serials are tracked in pending_writes.)
-        var it = self.pending_writes.iterator();
-        while (it.next()) |e| {
-            if (e.value_ptr.* == txn_id) {
-                _ = self.cache.remove(e.key_ptr.*);
-            }
-        }
-    }
-
-    fn applyLocalCommit(self: *Client, txn_id: u64, seq: u64) void {
-        self.pruneTxn(txn_id);
-        if (seq > self.last_change_seq) self.last_change_seq = seq;
-    }
 
     /// Authority-level thaw (explicit protocol; own durable transaction).
     pub fn thaw(self: *Client, serial: u64) !void {
@@ -711,121 +699,23 @@ pub const Client = struct {
         return try dec.u64v();
     }
 
-    /// Replay the ordered change stream after `last_change_seq`, prune the
-    /// cache, and detect gaps/incarnation changes (client state machine:
-    /// Coherent -> GapDetected -> Synchronising -> Coherent).
+    /// Replay the ordered change stream and revalidate the cache
+    /// (see client_changes.zig).
     pub fn refreshChanges(self: *Client) !void {
-        const batches = try self.getChanges(self.last_change_seq);
-        defer batches.deinit(self.arena_state.allocator());
-        self.coherent = false; // GapDetected -> Synchronising
-        for (batches.items) |b| {
-            const gap = (self.last_change_seq != 0 and b.sequence != self.last_change_seq + 1) or
-                (self.last_change_seq == 0 and b.sequence > 1);
-            const incarnation_changed = b.incarnation != self.incarnation;
-            if (gap or incarnation_changed) {
-                // Missed invalidations cannot be reconstructed: drop the
-                // whole cache (mark untrusted) and resynchronise from
-                // authoritative validation.
-                self.cache.clearRetainingCapacity();
-                self.incarnation = b.incarnation;
-            }
-            self.last_change_seq = b.sequence;
-            for (b.changed_serials) |s| _ = self.cache.remove(s);
-            for (b.deleted_serials) |s| _ = self.cache.remove(s);
-        }
-        self.coherent = true; // Coherent again (cache trusted as of last seq)
+        return changes_mod.refreshChanges(self);
     }
 
     /// Establish this session's change subscription; returns the starting
     /// sequence (the current committed sequence).
     pub fn subscribeChanges(self: *Client) !u64 {
-        const body = try self.request(.subscribe_changes, &.{});
-        var dec = protocol.Decoder.init(body);
-        return dec.u64v();
+        return changes_mod.subscribeChanges(self);
     }
 
     /// Long-poll the ordered change stream until new batches arrive or the
     /// timeout elapses; prunes the client cache from the delivered batches.
     pub fn pollChanges(self: *Client, timeout_ms: u32) !ChangeBatchList {
-        const a = self.arena_state.allocator();
-        var enc = protocol.Encoder.init();
-        try enc.u32v(a, timeout_ms);
-        const body = try self.request(.poll_changes, enc.buf.items);
-        var dec = protocol.Decoder.init(body);
-        const count = try dec.u32v();
-        const items = try a.alloc(ChangeBatch, count);
-        for (0..count) |i| {
-            const seq = try dec.u64v();
-            const inc = try dec.u64v();
-            const epoch = try dec.u64v();
-            const changed = try decodeSerialsOwned(a, &dec);
-            const deleted = try decodeSerialsOwned(a, &dec);
-            const collections = try decodeSerialsOwned(a, &dec);
-            const roots = try dec.u8v();
-            items[i] = .{
-                .sequence = seq,
-                .incarnation = inc,
-                .schema_epoch = epoch,
-                .changed_serials = changed,
-                .deleted_serials = deleted,
-                .changed_collections = collections,
-                .roots_changed = roots != 0,
-            };
-            if (seq > self.last_change_seq) self.last_change_seq = seq;
-            for (changed) |sr| _ = self.cache.remove(sr);
-            for (deleted) |sr| _ = self.cache.remove(sr);
-        }
-        return .{ .items = items };
+        return changes_mod.pollChanges(self, timeout_ms);
     }
 
-    pub const ChangeBatchList = struct {
-        items: []ChangeBatch,
-        pub fn deinit(self: ChangeBatchList, alloc: std.mem.Allocator) void {
-            for (self.items) |b| {
-                alloc.free(b.changed_serials);
-                alloc.free(b.deleted_serials);
-                alloc.free(b.changed_collections);
-            }
-            alloc.free(self.items);
-        }
-    };
-
-    fn getChanges(self: *Client, since: u64) !ChangeBatchList {
-        const a = self.arena_state.allocator();
-        var enc = protocol.Encoder.init();
-        try enc.u64v(a, since);
-        try enc.u32v(a, 256);
-        const body = try self.request(.get_changes, enc.buf.items);
-        var dec = protocol.Decoder.init(body);
-        const count = try dec.u32v();
-        const items = try a.alloc(ChangeBatch, count);
-        for (0..count) |i| {
-            const seq = try dec.u64v();
-            const inc = try dec.u64v();
-            const epoch = try dec.u64v();
-            const changed = try decodeSerialsOwned(a, &dec);
-            const deleted = try decodeSerialsOwned(a, &dec);
-            const collections = try decodeSerialsOwned(a, &dec);
-            const roots = try dec.u8v();
-            items[i] = .{
-                .sequence = seq,
-                .incarnation = inc,
-                .schema_epoch = epoch,
-                .changed_serials = changed,
-                .deleted_serials = deleted,
-                .changed_collections = collections,
-                .roots_changed = roots != 0,
-            };
-        }
-        return .{ .items = items };
-    }
-
-    fn decodeSerialsOwned(a: std.mem.Allocator, dec: *protocol.Decoder) ![]u64 {
-        const count = try dec.u32v();
-        const out = try a.alloc(u64, count);
-        for (0..count) |i| {
-            out[i] = try dec.u64v();
-        }
-        return out;
-    }
+    pub const ChangeBatchList = changes_mod.ChangeBatchList;
 };

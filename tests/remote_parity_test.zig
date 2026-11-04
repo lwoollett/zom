@@ -2,7 +2,7 @@
 //! outbox consumption, and AllocateObjectIds over the wire.
 
 const std = @import("std");
-const zom = @import("root.zig");
+const zom = @import("zom");
 
 const Plain = struct {
     pub const zom = .{ .class_id = 9501, .layout_version = 1, .property_ids = .{ .v = 1 } };

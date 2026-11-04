@@ -23,12 +23,14 @@ loudly.
 
 ## Test conventions
 
-- Tests live in `src/*_test.zig` (ten suites), are registered in
-  `src/root.zig`'s `test` block, and are named after spec acceptance IDs
-  (`T-08`, `T-22`, …) or the behaviour under test.
+- Tests live in `tests/` (fourteen suites), are registered in
+  `tests/all.zig`, and import the module as `zom` exactly like a consumer.
+  Codec-internal tests stay in `src/model/codec.zig`; `src/root.zig`'s
+  `test` block keeps `refAllDecls`. Suites are named after spec
+  acceptance IDs (`T-08`, `T-22`, …) or the behaviour under test.
 - Test DBs use the `TestDb` pattern (`std.testing.tmpDir`, event log
   `.off` unless the test is about the event log).
-- The generative reference-model tester (`src/generative_test.zig`)
+- The generative reference-model tester (`tests/generative_test.zig`)
   compares the runtime against an in-memory model after every commit.
   When it fails, it dumps model-vs-runtime state and `last_ops`:
   **fix the runtime, never the model**, then re-run all seeds.
@@ -96,16 +98,22 @@ loudly.
 ## Extension procedure (per capability)
 
 1. **Storage first** — add tables to BOTH schema sites in
-   `src/runtime/database.zig` (fresh-create block and the idempotent
-   recovery block). Column additions go through a `pragma_table_info`
-   check + `ALTER`.
-2. **Transaction layer** (`src/transaction/transaction.zig`) — record
-   dependencies in the matching read-set map (objects: serial→edition;
-   collections: serial→revision; roots: `root_dep`; inverses:
-   `edge_read_set`; point reads: `entry_read_set`); stage writes in
-   overlay maps; extend `hasCollectionWrites`, the planner, validation,
-   apply, and `computeDigest` (idempotency keys must cover every
-   mutation class).
+   `src/runtime/schema.zig`'s `initOrRecover` (fresh-create block and the
+   idempotent recovery block). Column additions go through a
+   `pragma_table_info` check + `ALTER`.
+2. **Transaction layer** — the layer is split across
+   `src/transaction/`: the public API and typed methods live on
+   `Transaction` in `transaction.zig`; shared value/staging types in
+   `types.zig`; overlay/resolve helpers in `staging.zig`; the entire
+   commit pipeline (validation, apply, digest) in `commit.zig`; snapshot
+   iterators in `iterators.zig`. Record dependencies in the matching
+   read-set map (objects: serial→edition; collections: serial→revision;
+   roots: `root_dep`; inverses: `edge_read_set`; point reads:
+   `entry_read_set`); stage writes in overlay maps; extend
+   `hasCollectionWrites`, the planner, validation, apply, and
+   `computeDigest` (idempotency keys must cover every mutation class).
+   Free functions in these files are package-internal — never widen
+   `Transaction`'s pub-method surface for plumbing.
 3. **Events** — hook `db.event_log.log(...)` for every new decision and
    apply site so `<db>.events.log` stays a complete debugging trail.
 4. **Tests** — new file or existing suite, named by acceptance ID,

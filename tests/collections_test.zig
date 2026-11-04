@@ -8,7 +8,7 @@
 //! structured event logging.
 
 const std = @import("std");
-const zom = @import("root.zig");
+const zom = @import("zom");
 const Ref = zom.Ref;
 
 const Customer = struct {
