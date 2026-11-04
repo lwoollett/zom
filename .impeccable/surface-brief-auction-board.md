@@ -18,6 +18,10 @@ reserved for live moments (current leader, hammer price, change blip).
 Serif display (Iowan/Palatino/Georgia), mono only for the money ledger.
 Roman lot numerals; double-rule masthead.
 
+PACING: lots close on windows (--window-secs), soft-close extends 30s
+per late bid; countdowns in the price block; the rostrum (house
+sign-in) consigns, hammers, and thaws from the browser.
+
 STORY: the visitor glances, sees which lot leads and at what price, and
 feels the room's pace through the change blip — no interaction needed.
 

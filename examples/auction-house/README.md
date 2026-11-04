@@ -33,6 +33,24 @@ freezes behave identically. `paddles` in the auctioneer console lists
 who holds which number (№ I, № II …). Passphrases are bcrypt-hashed;
 sessions are cookie-backed (`HttpOnly`, `SameSite=Strict`), 12h.
 
+## The rostrum & the hammer's pace
+
+The auctioneer can now run the room from the browser: sign in via
+**the rostrum** (top right; passphrase from `--house-pass`, printed at
+startup, default `rostrum`) and the desk becomes the consignment desk —
+title, description, reserve, `consign the lot`. Every lot entry grows
+**bring the hammer down** / **thaw · reopen for edits** controls, and the
+paddles list sits under the desk.
+
+Lots are **paced**: each consigned lot closes after `--window-secs`
+(default 180; seeded lots join when set; `0` = manual close only). The
+board counts down under each price — `closes 4:32`, then oxblood
+`going once`/`going twice` in the final 30s, `calling it…` at zero.
+**Soft close**: a bid landing inside the final 30s pushes the hammer out
+to bid-time + 30s, exactly once per bid — sniping just feeds the room.
+Scheduled closes run the same settle method as the console, so the
+SOLD stamp, winner row and audit trail are identical.
+
 ## Architecture
 
 ```text
