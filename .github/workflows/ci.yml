@@ -16,10 +16,23 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install Zig 0.17.0
-        uses: mlugg/setup-zig@v1
-        with:
-          version: 0.17.0
+      - name: Install Zig 0.17.0 (from the official index)
+        shell: bash
+        run: |
+          case "${RUNNER_OS}-$(uname -m)" in
+            Linux-x86_64)  key=x86_64-linux ;;
+            Linux-aarch64) key=aarch64-linux ;;
+            macOS-arm64)   key=aarch64-macos ;;
+            macOS-x86_64)  key=x86_64-macos ;;
+            *) echo "unsupported runner"; exit 1 ;;
+          esac
+          url=$(curl -fsSL https://ziglang.org/download/index.json | python3 -c "import json,sys; print(json.load(sys.stdin)['0.17.0']['$key']['tarball'])")
+          echo "zig tarball: $url"
+          mkdir -p "$HOME/.zig"
+          curl -fsSL "$url" -o /tmp/zig.tar.xz
+          tar -xJf /tmp/zig.tar.xz -C "$HOME/.zig" --strip-components=1
+          echo "$HOME/.zig" >> "$GITHUB_PATH"
+          "$HOME/.zig/zig" version
 
       - name: Unit and integration tests
         run: zig build test -Doptimize=${{ matrix.mode }} --summary all
@@ -29,10 +42,23 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install Zig 0.17.0
-        uses: mlugg/setup-zig@v1
-        with:
-          version: 0.17.0
+      - name: Install Zig 0.17.0 (from the official index)
+        shell: bash
+        run: |
+          case "${RUNNER_OS}-$(uname -m)" in
+            Linux-x86_64)  key=x86_64-linux ;;
+            Linux-aarch64) key=aarch64-linux ;;
+            macOS-arm64)   key=aarch64-macos ;;
+            macOS-x86_64)  key=x86_64-macos ;;
+            *) echo "unsupported runner"; exit 1 ;;
+          esac
+          url=$(curl -fsSL https://ziglang.org/download/index.json | python3 -c "import json,sys; print(json.load(sys.stdin)['0.17.0']['$key']['tarball'])")
+          echo "zig tarball: $url"
+          mkdir -p "$HOME/.zig"
+          curl -fsSL "$url" -o /tmp/zig.tar.xz
+          tar -xJf /tmp/zig.tar.xz -C "$HOME/.zig" --strip-components=1
+          echo "$HOME/.zig" >> "$GITHUB_PATH"
+          "$HOME/.zig/zig" version
 
       - name: Bench smoke (all workloads must run to completion)
         run: zig build bench -Doptimize=ReleaseSafe --summary all
