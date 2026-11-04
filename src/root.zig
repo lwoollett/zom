@@ -24,6 +24,10 @@
 
 const std = @import("std");
 
+/// zom semantic version. Protocol-level compatibility is gated by
+/// `protocol.protocol_version` (wire handshake), not this string.
+pub const version = "0.4.0";
+
 pub const ids = @import("model/ids.zig");
 pub const Oid = ids.Oid;
 pub const DatabaseId = ids.DatabaseId;
@@ -31,6 +35,7 @@ pub const Ref = ids.Ref;
 
 pub const schema = @import("model/schema.zig");
 pub const codec = @import("model/codec.zig");
+pub const auto_id = @import("model/auto_id.zig");
 
 pub const sqlite = @import("storage/sqlite.zig");
 
@@ -45,6 +50,8 @@ pub const CommitResult = transaction_mod.CommitResult;
 pub const Committed = transaction_mod.Committed;
 pub const Conflict = transaction_mod.Conflict;
 pub const ConflictKind = transaction_mod.ConflictKind;
+pub const AssignedProp = transaction_mod.AssignedProp;
+pub const RawCreateResult = transaction_mod.RawCreateResult;
 pub const RequestKey = transaction_mod.RequestKey;
 pub const SetIterator = transaction_mod.SetIterator;
 pub const DynamicValue = transaction_mod.Transaction.DynamicValue;
@@ -69,8 +76,10 @@ pub const RelationshipDesc = registry_mod.RelationshipDesc;
 pub const RelationshipCondition = registry_mod.Condition;
 pub const DynamicValueKind = registry_mod.DynamicValueKind;
 pub const DynamicPropertyDesc = registry_mod.DynamicPropertyDesc;
+pub const AutoPropDesc = registry_mod.AutoPropDesc;
 pub const Cardinality = registry_mod.Cardinality;
 pub const DeletePolicy = registry_mod.Policy;
+pub const AutoIdKey = database_mod.AutoIdKey;
 
 const certifier_mod = @import("diagnostics/certifier.zig");
 pub const certify = certifier_mod.certify;
@@ -91,6 +100,10 @@ pub const wallClockMillis = events_mod.wallClockMillis;
 
 pub const net = @import("transport/net.zig");
 pub const Mutex = @import("runtime/mutex.zig").Mutex;
+/// Platform-fallback entropy (`arc4random_buf` / `getrandom`) — Zig
+/// 0.17 has no `std.crypto.random` without an `Io`, so consumers get
+/// theirs here instead of re-declaring the externs.
+pub const fillRandomBytes = @import("runtime/schema.zig").fillRandomBytes;
 pub const Method = @import("transport/server.zig").Method;
 pub const protocol = @import("transport/protocol.zig");
 pub const Server = @import("transport/server.zig").Server;
@@ -106,4 +119,5 @@ pub const FaultPoint = database_mod.FaultPoint;
 test {
     std.testing.refAllDecls(@This());
     _ = @import("model/codec.zig"); // codec-internal tests
+    _ = @import("model/auto_id.zig"); // auto-id golden-vector tests
 }

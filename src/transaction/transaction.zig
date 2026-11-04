@@ -28,6 +28,8 @@ pub const Mode = types.Mode;
 pub const Error = types.Error;
 pub const ConflictKind = types.ConflictKind;
 pub const Conflict = types.Conflict;
+pub const AssignedProp = types.AssignedProp;
+pub const RawCreateResult = types.RawCreateResult;
 pub const Committed = types.Committed;
 pub const CommitResult = types.CommitResult;
 pub const RequestKey = types.RequestKey;
@@ -244,7 +246,34 @@ pub const Transaction = struct {
         const a = self.arena();
 
         const def = comptime schema.classDefOf(T);
-        const value: T = init;
+        var value: T = init;
+        // Auto-increment properties assign at create (spec
+        // "Auto-increment properties"): 0 in the init payload means
+        // "assign me"; a non-zero value is an explicit import whose
+        // counter's durable high-water mark advances BEFORE staging
+        // (crash-safe, never reissued). Scope refs must be present.
+        inline for (comptime registry_mod.mergedAutoProps(T)) |ap| {
+            var owner: u64 = 0;
+            if (comptime ap.scope_field) |sf| {
+                const SV = @field(value, sf);
+                const ST = @FieldType(T, sf);
+                owner = if (comptime @typeInfo(ST) == .optional)
+                    (if (SV) |ref| ref.oid.serial else return error.AutoIdScopeRequired)
+                else
+                    SV.oid.serial;
+            }
+            const cur = @field(value, ap.field);
+            if (cur == 0) {
+                const v = try self.allocAutoIdValue(ap.class_id, ap.property_id, owner);
+                const FT = @FieldType(T, ap.field);
+                @field(value, ap.field) = if (comptime ap.signed) @as(FT, @intCast(v)) else @as(FT, v);
+            } else if (cur > 0) {
+                const v: u64 = if (comptime ap.signed) @intCast(cur) else cur;
+                try self.bumpAutoIdValue(ap.class_id, ap.property_id, owner, v);
+            }
+            // Negative explicit i64 imports are accepted as-is: they sit
+            // below any counter range, so no high-water advance applies.
+        }
         var payload: std.ArrayList(u8) = .empty;
         try codec.encode(T, a, &value, &payload);
 
@@ -424,6 +453,12 @@ pub const Transaction = struct {
             }
             @compileError(@typeName(T) ++ " has no zom property \"" ++ field_name ++ "\"");
         };
+        // Auto-increment properties are immutable after create (spec
+        // "Auto-increment properties"): deterministic error, not a
+        // conflict (AGENTS rule 6).
+        inline for (comptime registry_mod.mergedAutoProps(T)) |ap| {
+            if (comptime std.mem.eql(u8, ap.field, field_name)) return error.AutoIdImmutable;
+        }
         try self.requireActive();
         try self.requireWrite();
         const serial = ref.oid.serial;
@@ -500,7 +535,10 @@ pub const Transaction = struct {
             _ = self.created.remove(serial);
             // An object created and deleted in this transaction is simply
             // never persisted; no absence dependency can be violated because
-            // its serial is never reused.
+            // its serial is never reused. Its staged collection memberships
+            // must not commit either (dangling member rows otherwise do —
+            // caught by the generative reference model).
+            staging.purgeStagedMemberAdds(self, serial);
             return;
         }
 
@@ -999,7 +1037,7 @@ pub const Transaction = struct {
         }
         const info = @TypeOf(rel.member_key);
         return .{
-            .rel_id = @as(u32, @intCast(rel.id)),
+            .rel_id = registry_mod.relIdOf(Source, rel_sel),
             .key_field = schema.fieldName(rel.member_key.field),
             .unique = if (@hasField(info, "unique")) rel.member_key.unique else false,
         };
@@ -1498,8 +1536,18 @@ pub const Transaction = struct {
         return buf[0..8];
     }
 
-    /// Append at the next dense position; returns the position.
-    pub fn seqAppend(self: *Transaction, seq: anytype, member: anytype) Error!u64 {
+    /// Reconstruct a typed collection handle (`SetRef(T)`,
+    /// `DictRef(T, K)`, `SeqRef(T)`) from its stored serial — consumers
+    /// persist the serial (e.g. as an i64 property) and never reach into
+    /// database internals. Like `Ref.fromOid`, this constructs a handle:
+    /// it records no read dependency and validates nothing.
+    pub fn collectionFromSerial(self: *Transaction, comptime C: type, serial: u64) C {
+        return C.fromOid(.{ .database_id = self.db.db_id, .serial = serial });
+    }
+
+    /// Append at the next dense position (void, like the sibling
+    /// collection mutations — the position is derivable via `seqCount`).
+    pub fn seqAppend(self: *Transaction, seq: anytype, member: anytype) Error!void {
         try self.requireActive();
         try self.requireWrite();
         const T = @TypeOf(seq).zom_element;
@@ -1518,7 +1566,6 @@ pub const Transaction = struct {
         var kb: [8]u8 = undefined;
         const key = posToKey(next, &kb);
         try d.ops.append(a, .{ .add = .{ .key = try a.dupe(u8, key), .member = member.oid.serial } });
-        return next;
     }
 
     /// Insert at `position`, shifting the tail right. `position` may equal
@@ -1641,23 +1688,114 @@ pub const Transaction = struct {
         payload: []const u8,
     };
 
-    pub fn createRaw(self: *Transaction, class_id: u64, layout_version: u32, payload: []const u8) Error!u64 {
+    pub fn createRaw(self: *Transaction, class_id: u64, layout_version: u32, payload: []const u8) Error!RawCreateResult {
         try self.requireActive();
         try self.requireWrite();
         const a = self.arena();
-        try staging.checkStagedLimits(self, payload.len);
+        var staged_payload: []const u8 = payload;
+        var assigned: []const AssignedProp = &.{};
+        // Auto-increment assignment happens before staging (spec
+        // "Auto-increment properties"); explicit imports advance the
+        // durable counter marks first. Unknown classes pass through.
+        if (self.db.registry.autoPropsOf(class_id).len > 0) {
+            const res = try self.assignAutoPropsRaw(class_id, payload);
+            staged_payload = res.payload;
+            assigned = res.assigned;
+        }
+        try staging.checkStagedLimits(self, staged_payload.len);
         const serial = self.db.allocateSerial() catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => return error.StorageError,
         };
-        self.staged_bytes += payload.len;
+        self.staged_bytes += staged_payload.len;
         try self.created.put(a, serial, .{
             .class_id = class_id,
             .layout_version = layout_version,
-            .payload = try a.dupe(u8, payload),
+            .payload = try a.dupe(u8, staged_payload),
             .base_edition = 0,
         });
-        return serial;
+        return .{ .serial = serial, .assigned = assigned };
+    }
+
+    /// Allocate an auto-increment value through the database allocator,
+    /// mapped onto the transaction error set (allocation is allocator
+    /// state, not a data read — rule 10 untouched).
+    fn allocAutoIdValue(self: *Transaction, class_id: u64, property_id: u32, owner_serial: u64) Error!u64 {
+        return self.db.allocateAutoId(class_id, property_id, owner_serial) catch |err| switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            else => error.StorageError,
+        };
+    }
+
+    /// Advance one counter's durable high-water mark (explicit import).
+    fn bumpAutoIdValue(self: *Transaction, class_id: u64, property_id: u32, owner_serial: u64, value: u64) Error!void {
+        return self.db.advanceAutoIdHwm(class_id, property_id, owner_serial, value) catch |err| switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            else => error.StorageError,
+        };
+    }
+
+    /// Raw-path auto-increment assignment: splice assigned values into
+    /// the canonical payload with the declared field's encoding (the
+    /// same bytes `codec.encode` writes); absent payload properties
+    /// count as 0 ("assign me"). Returns the final payload plus the
+    /// assigned (property_id, value) pairs.
+    fn assignAutoPropsRaw(self: *Transaction, class_id: u64, payload: []const u8) Error!struct {
+        payload: []const u8,
+        assigned: []const AssignedProp,
+    } {
+        const a = self.arena();
+        var buf = payload;
+        var assigned: std.ArrayList(AssignedProp) = .empty;
+        for (self.db.registry.autoPropsOf(class_id)) |ap| {
+            var owner: u64 = 0;
+            if (ap.scope_property_id != 0) {
+                const sv = (try codec.readProperty(buf, ap.scope_property_id)) orelse
+                    return error.AutoIdScopeRequired;
+                if (sv.tag != .reference or sv.value.len != 24) return error.AutoIdScopeRequired;
+                owner = std.mem.readInt(u64, sv.value[16..24], .little);
+            }
+            var assign = false;
+            var advance: ?u64 = null;
+            if (try codec.readProperty(buf, ap.property_id)) |pv| {
+                if (pv.value.len != 8 or (pv.tag != .int_signed and pv.tag != .int_unsigned)) {
+                    return error.ClassMismatch;
+                }
+                if (pv.tag == .int_signed) {
+                    const s = std.mem.readInt(i64, pv.value[0..8], .little);
+                    if (s == 0) {
+                        assign = true;
+                    } else if (s > 0) {
+                        advance = @intCast(s);
+                    } // negative: explicit import below any counter range
+                } else {
+                    const u = std.mem.readInt(u64, pv.value[0..8], .little);
+                    if (u == 0) assign = true else advance = u;
+                }
+            } else {
+                assign = true;
+            }
+            if (assign) {
+                const v = try self.allocAutoIdValue(ap.class_id, ap.property_id, owner);
+                try assigned.append(a, .{ .property_id = ap.property_id, .value = v });
+                var b: [8]u8 = undefined;
+                if (ap.signed) {
+                    std.mem.writeInt(u64, &b, @bitCast(@as(i64, @intCast(v))), .little);
+                } else {
+                    std.mem.writeInt(u64, &b, v, .little);
+                }
+                buf = try codec.replaceProperty(
+                    a,
+                    buf,
+                    ap.property_id,
+                    if (ap.signed) .int_signed else .int_unsigned,
+                    &b,
+                );
+            } else if (advance) |v| {
+                try self.bumpAutoIdValue(ap.class_id, ap.property_id, owner, v);
+            }
+        }
+        return .{ .payload = buf, .assigned = assigned.items };
     }
 
     pub fn readRaw(self: *Transaction, serial: u64) Error!RawObject {
@@ -1679,6 +1817,19 @@ pub const Transaction = struct {
         if (serial >= ids.shared_serial_base) return error.LifetimeViolation;
         const r = try staging.resolveSerial(self, serial);
         if (r.class_id != class_id) return error.ClassMismatch;
+        // Auto-increment properties are immutable after create: judge by
+        // the FINAL payload (an unchanged value passes; any change —
+        // including tag changes — is a deterministic error, not a
+        // conflict).
+        for (self.db.registry.autoPropsOf(class_id)) |ap| {
+            const old = try codec.readProperty(r.payload, ap.property_id);
+            const new = try codec.readProperty(payload, ap.property_id);
+            const same = if (old == null or new == null)
+                (old == null and new == null)
+            else
+                (old.?.tag == new.?.tag and std.mem.eql(u8, old.?.value, new.?.value));
+            if (!same) return error.AutoIdImmutable;
+        }
         try requireMutable(r.flags);
         const final_payload = try staging.preserveDynamicProps(self, class_id, r.payload, payload);
         // No-op update: identical payload stages nothing (no edition bump).
@@ -1707,6 +1858,9 @@ pub const Transaction = struct {
         if (serial >= ids.shared_serial_base) return error.LifetimeViolation;
         if (self.created.contains(serial)) {
             _ = self.created.remove(serial);
+            // Same rule as the typed delete: staged memberships of a
+            // created-then-deleted object are purged, never committed.
+            staging.purgeStagedMemberAdds(self, serial);
             return;
         }
         const r = try staging.resolveSerial(self, serial);

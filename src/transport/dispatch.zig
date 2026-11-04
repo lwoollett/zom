@@ -69,8 +69,15 @@ pub fn dispatch(state: *Server.ConnState, hdr: protocol.RequestHeader, dec: *pro
             const class_id = try dec.u64v();
             const layout = try dec.u32v();
             const payload = try dec.bytes();
-            const serial = try tx.createRaw(class_id, layout, payload);
-            try enc.u64v(a, serial);
+            const result = try tx.createRaw(class_id, layout, payload);
+            try enc.u64v(a, result.serial);
+            // Assigned auto-increment values (protocol v2): remote
+            // read-your-writes without a follow-up read round trip.
+            try enc.u32v(a, @intCast(result.assigned.len));
+            for (result.assigned) |ap| {
+                try enc.u32v(a, ap.property_id);
+                try enc.u64v(a, ap.value);
+            }
         },
         .update_object => {
             const tx = try txnFor(state, try dec.u64v());

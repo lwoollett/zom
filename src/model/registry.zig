@@ -14,6 +14,7 @@ const std = @import("std");
 const ids = @import("ids.zig");
 const schema = @import("schema.zig");
 const codec = @import("codec.zig");
+const auto_id = @import("auto_id.zig");
 
 pub const Error = error{
     DuplicateClassId,
@@ -71,6 +72,27 @@ pub const Edge = struct {
     to_serial: u64,
 };
 
+/// Auto-increment property declaration (spec "Auto-increment
+/// properties"): `auto_increment = .{ .field = .{}, .scoped = .{ .per =
+/// .owner_ref } }` in the `zom` decl. Value 0 in a create payload means
+/// "assign me" (allocation happens at create time); non-zero is an
+/// explicit import that advances the counter's durable high-water mark
+/// first. Immutable after create. Counter identity is (declaring class
+/// id, property id, owner serial) — inherited declarations keep the
+/// ancestor's identity across subclasses.
+pub const AutoPropDesc = struct {
+    /// DECLARING class (counter identity stays with the ancestor for
+    /// inherited auto properties).
+    class_id: u64,
+    property_id: u32,
+    field: []const u8,
+    /// Owner-scope property id (a Ref field), or 0 for global scope.
+    scope_property_id: u32 = 0,
+    scope_field: ?[]const u8 = null,
+    /// Field type is i64 (int_signed payload encoding) vs u64.
+    signed: bool = false,
+};
+
 pub const ClassVTable = struct {
     class_id: u64,
     layout_version: u32,
@@ -80,6 +102,9 @@ pub const ClassVTable = struct {
     /// All relationships reachable from this class: inherited from the
     /// parent chain (same ids, declared by the ancestor) plus own.
     rels: []const RelationshipDesc,
+    /// All auto-increment properties reachable from this class:
+    /// inherited (ancestor's identity) plus own.
+    auto_props: []const AutoPropDesc = &.{},
     /// Extract all reference edges from a canonical payload.
     edges_of: *const fn (payload: []const u8, alloc: std.mem.Allocator) Error![]const Edge,
     /// Return a new payload with one reference field nulled. Returns null
@@ -256,27 +281,28 @@ pub const Registry = struct {
         return self.rel_list.items;
     }
 
+    /// All auto-increment properties reachable from a registered class
+    /// (own + inherited; empty for unknown classes).
+    pub fn autoPropsOf(self: *const Registry, class_id: u64) []const AutoPropDesc {
+        const vt = self.by_class.get(class_id) orelse return &.{};
+        return vt.auto_props;
+    }
+
     pub fn relationship(self: *const Registry, rel_id: u32) ?*const RelationshipDesc {
         return self.by_rel_id.get(rel_id);
     }
 };
 
 /// Comptime relationship id of `T.field_sel` (used for typed inverse
-/// reads). Walks the inheritance chain: a relationship declared by an
-/// ancestor resolves through its ancestor declaration with the same id.
+/// reads). Resolves through the merged descriptors (own + inherited),
+/// so explicit and auto_ids-derived ids share one path: a relationship
+/// declared by an ancestor resolves through its declaration with the
+/// same id.
 pub fn relIdOf(comptime T: type, comptime field_sel: anytype) u32 {
     const field_name = comptime schema.fieldName(field_sel);
-    if (@hasDecl(T, "zom")) {
-        const j = T.zom;
-        if (@hasField(@TypeOf(j), "relationships")) {
-            const rels = j.relationships;
-            if (@hasField(@TypeOf(rels), field_name)) {
-                const rel = @field(rels, field_name);
-                return @as(u32, @intCast(rel.id));
-            }
-        }
+    for (comptime mergedRelDescs(T)) |rel| {
+        if (std.mem.eql(u8, rel.name, field_name)) return rel.id;
     }
-    if (schema.parentTypeOf(T)) |P| return relIdOf(P, field_sel);
     @compileError(@typeName(T) ++ " has no relationship \"" ++ field_name ++ "\"");
 }
 
@@ -288,10 +314,17 @@ pub fn relIdOf(comptime T: type, comptime field_sel: anytype) u32 {
 ///                      .on_delete = .nullify },
 ///   },
 /// The target class is the referenced type of the field; `on_delete =
-/// .cascade` marks ownership.
+/// .cascade` marks ownership. With `zom.auto_ids = true` an omitted
+/// `.id` is derived as `auto_id.hash32(@typeName(T) ++ "." ++ field)`
+/// (relationship ids are global — the source class scopes the name);
+/// explicit ids always win.
 /// Relationship descriptors DECLARED by `T` itself (no inherited rels).
 pub fn ownRelDescs(comptime T: type) []const RelationshipDesc {
     comptime {
+        // App class graphs (Erewhon: 12+ classes, 24 relationships, with
+        // inheritance chains) push these per-field prop scans past the
+        // default 1000-branch quota; see zom_issues.md #9.
+        @setEvalBranchQuota(1_000_000);
         const def = schema.classDefOf(T);
         const j = T.zom;
         const has_rels = @hasField(@TypeOf(j), "relationships");
@@ -304,9 +337,19 @@ pub fn ownRelDescs(comptime T: type) []const RelationshipDesc {
             for (rfields, 0..) |rname, i| {
                 const rel = @field(rels, rname);
                 const RT = @TypeOf(rel);
-                if (!@hasField(RT, "id")) {
-                    @compileError("relationship " ++ @typeName(T) ++ "." ++ rname ++ " must declare .id");
-                }
+                const rel_id: u32 = if (@hasField(RT, "id"))
+                    @as(u32, @intCast(rel.id))
+                else if (schema.autoIds(T)) derived: {
+                    const id = auto_id.hash32(@typeName(T) ++ "." ++ rname);
+                    if (id == 0) {
+                        @compileError("auto_ids derived relationship id of " ++ @typeName(T) ++ "." ++ rname ++
+                            " is 0 (reserved); declare an explicit .id");
+                    }
+                    break :derived id;
+                } else {
+                    @compileError("relationship " ++ @typeName(T) ++ "." ++ rname ++
+                        " must declare .id (or enable zom.auto_ids)");
+                };
                 if (!@hasField(RT, "on_delete")) {
                     @compileError("relationship " ++ @typeName(T) ++ "." ++ rname ++ " must declare .on_delete (.restrict/.nullify/.cascade)");
                 }
@@ -326,12 +369,18 @@ pub fn ownRelDescs(comptime T: type) []const RelationshipDesc {
                     .one_to_one
                 else
                     .one_to_many;
-                // Find the property id declared for this field.
+                // Find the property id of this field (declared, or
+                // derived under auto_ids; 0 is a legal value, so found is
+                // tracked separately).
                 var pid: u32 = 0;
+                var pid_found = false;
                 for (def.props) |p| {
-                    if (std.mem.eql(u8, p.name, rname)) pid = p.id;
+                    if (std.mem.eql(u8, p.name, rname)) {
+                        pid = p.id;
+                        pid_found = true;
+                    }
                 }
-                if (pid == 0) {
+                if (!pid_found) {
                     @compileError("relationship field " ++ @typeName(T) ++ "." ++ rname ++ " must appear in zom.property_ids");
                 }
                 var mk_pid: u32 = 0;
@@ -372,31 +421,33 @@ pub fn ownRelDescs(comptime T: type) []const RelationshipDesc {
                     }
                     const cname = schema.fieldName(cd.field);
                     var cpid: u32 = 0;
+                    var cpid_found = false;
                     var ckind: u8 = 0; // 1=bool 2=i64 3=u64 4=text
                     for (def.props) |tp| {
                         if (std.mem.eql(u8, tp.name, cname)) {
                             cpid = tp.id;
+                            cpid_found = true;
                         }
                     }
                     const CT = @FieldType(T, cname);
                     if (CT == bool) {
                         ckind = 1;
-                    } else if (CT == i64 or CT == i32 or CT == i16) {
+                    } else if (CT == i64 or CT == i32 or CT == i16 or CT == i8) {
                         ckind = 2;
-                    } else if (CT == u64 or CT == u32 or CT == u16) {
+                    } else if (CT == u64 or CT == u32 or CT == u16 or CT == u8) {
                         ckind = 3;
                     } else if (CT == []const u8) {
                         ckind = 4;
                     } else {
                         @compileError("condition field " ++ @typeName(T) ++ "." ++ cname ++ " must be bool, integer, or string");
                     }
-                    if (cpid == 0) {
+                    if (!cpid_found) {
                         @compileError("condition field \"" ++ cname ++ "\" is not a declared property of " ++ @typeName(T));
                     }
                     cond = .{ .property_id = cpid, .expected_key = conditionKey(CT, cd.equals) };
                 }
                 out[i] = .{
-                    .id = @as(u32, @intCast(rel.id)),
+                    .id = rel_id,
                     .name = rname,
                     .property_id = pid,
                     .source_class_id = def.class_id,
@@ -422,6 +473,7 @@ pub fn ownRelDescs(comptime T: type) []const RelationshipDesc {
 /// a compile error (inherited relationships are implicit).
 pub fn mergedRelDescs(comptime T: type) []const RelationshipDesc {
     comptime {
+        @setEvalBranchQuota(1_000_000);
         const own = ownRelDescs(T);
         const parent_opt = schema.parentTypeOf(T);
         if (parent_opt == null) return own;
@@ -448,6 +500,113 @@ pub fn mergedRelDescs(comptime T: type) []const RelationshipDesc {
     }
 }
 
+/// Auto-increment descriptors DECLARED by `T` itself (no inherited).
+/// Declaration format inside `pub const zom`:
+///   .auto_increment = .{
+///       .lot_no = .{ .per = .house },  // per-owner scope
+///       .order_no = .{},              // per-(class, prop) global
+///   },
+/// Fields must be declared i64/u64 properties; `.per` must name a
+/// Ref(...) / ?Ref(...) property of T.
+pub fn ownAutoProps(comptime T: type) []const AutoPropDesc {
+    comptime {
+        // Same quota rationale as ownRelDescs (zom_issues.md #9).
+        @setEvalBranchQuota(1_000_000);
+        const def = schema.classDefOf(T);
+        const j = T.zom;
+        const JT = @TypeOf(j);
+        if (!@hasField(JT, "auto_increment")) return &.{};
+        const ai = j.auto_increment;
+        if (@typeInfo(@TypeOf(ai)) != .@"struct") {
+            @compileError("zom.auto_increment of " ++ @typeName(T) ++ " must be an anonymous struct literal");
+        }
+        const afields = @typeInfo(@TypeOf(ai)).@"struct".field_names;
+        var out: [afields.len]AutoPropDesc = undefined;
+        for (afields, 0..) |fname, i| {
+            const spec = @field(ai, fname);
+            var pid: u32 = 0;
+            var found = false;
+            for (def.props) |p| {
+                if (std.mem.eql(u8, p.name, fname)) {
+                    pid = p.id;
+                    found = true;
+                }
+            }
+            if (!found) {
+                @compileError("auto_increment field \"" ++ fname ++ "\" is not a declared property of " ++ @typeName(T));
+            }
+            const FT = @FieldType(T, fname);
+            if (FT != i64 and FT != u64) {
+                @compileError("auto_increment field " ++ @typeName(T) ++ "." ++ fname ++ " must be i64 or u64");
+            }
+            var scope_pid: u32 = 0;
+            var scope_field: ?[]const u8 = null;
+            if (@hasField(@TypeOf(spec), "per")) {
+                const per_name = schema.fieldName(spec.per);
+                var sfound = false;
+                for (def.props) |p| {
+                    if (std.mem.eql(u8, p.name, per_name)) {
+                        scope_pid = p.id;
+                        sfound = true;
+                    }
+                }
+                if (!sfound) {
+                    @compileError("auto_increment .per field \"" ++ per_name ++
+                        "\" is not a declared property of " ++ @typeName(T));
+                }
+                const ST = @FieldType(T, per_name);
+                const scope_ok = ids.isRefType(ST) or
+                    (@typeInfo(ST) == .optional and ids.isRefType(@typeInfo(ST).optional.child));
+                if (!scope_ok) {
+                    @compileError("auto_increment .per field " ++ @typeName(T) ++ "." ++ per_name ++
+                        " must be Ref(...) or ?Ref(...)");
+                }
+                scope_field = per_name;
+            }
+            out[i] = .{
+                .class_id = def.class_id,
+                .property_id = pid,
+                .field = fname,
+                .scope_property_id = scope_pid,
+                .scope_field = scope_field,
+                .signed = FT == i64,
+            };
+        }
+        const frozen = out;
+        return &frozen;
+    }
+}
+
+/// All auto-increment descriptors reachable from `T`: inherited from
+/// the parent chain (the declaring ancestor owns the counter identity)
+/// plus own. A subclass redeclaring an inherited auto property is a
+/// compile error (inherited auto properties are implicit, like
+/// relationships).
+pub fn mergedAutoProps(comptime T: type) []const AutoPropDesc {
+    comptime {
+        // Same quota rationale as mergedRelDescs (zom_issues.md #9).
+        @setEvalBranchQuota(1_000_000);
+        const own = ownAutoProps(T);
+        const parent_opt = schema.parentTypeOf(T);
+        if (parent_opt == null) return own;
+        const inherited = mergedAutoProps(parent_opt.?);
+        for (own) |oa| {
+            for (inherited) |ia| {
+                if (std.mem.eql(u8, oa.field, ia.field)) {
+                    @compileError("auto_increment property \"" ++ oa.field ++ "\" of " ++ @typeName(T) ++
+                        " is inherited from " ++ @typeName(parent_opt.?) ++
+                        "; inherited auto properties are implicit — remove the redeclaration");
+                }
+            }
+        }
+        var all: [inherited.len + own.len]AutoPropDesc = undefined;
+        @memcpy(all[0..inherited.len], inherited);
+        @memcpy(all[inherited.len..], own);
+        const frozen = all;
+        return &frozen;
+    }
+}
+
 pub fn classVTable(comptime T: type) ClassVTable {
     comptime {
         const def = schema.classDefOf(T);
@@ -456,6 +615,7 @@ pub fn classVTable(comptime T: type) ClassVTable {
             .layout_version = def.layout_version,
             .parent_class_id = def.parent_class_id,
             .rels = mergedRelDescs(T),
+            .auto_props = mergedAutoProps(T),
             .edges_of = edgesOfFn(T),
             .null_edge = nullEdgeFn(T),
             .key_of = keyOfFn(T),

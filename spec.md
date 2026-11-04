@@ -327,6 +327,35 @@ Identifiers MUST NOT be derived solely from:
 
 Names are presentation metadata. Identifiers define persistent meaning.
 
+#### Opt-in derived identifiers (`auto_ids` — INV-12 relaxation)
+
+A class MAY declare `auto_ids = true` in its `zom` decl. Under that
+opt-in, the explicit-identifier requirement above is relaxed for that
+class only:
+
+- an omitted `class_id` is derived as `auto_id.hash64(@typeName(T))`;
+- every struct field becomes a property with
+  `auto_id.hash32(field_name)` unless its id is overridden in
+  `property_ids` (which then acts as a partial-override/collision
+  hatch);
+- an omitted relationship `.id` is derived as
+  `auto_id.hash32(@typeName(T) ++ "." ++ field_name)` — relationship
+  ids are global, so the source class name scopes the field name.
+
+Derivation is deterministic and comptime-only: zom's own FNV-1a 64 with
+a splitmix64 finalizer (`zom.auto_id`), pinned by golden-vector tests —
+never `std.hash`, whose implementation may change across Zig releases
+and silently renumber databases. Derived ids are constrained to the
+positive signed-64-bit range (the storage-safe discipline for every
+persisted u64 id). Explicit values always win, and a subclass RETAINS
+inherited property ids however they were assigned.
+
+The trade: under `auto_ids`, renaming a class or field CHANGES its
+derived id. A rename is therefore a schema change — bump
+`layout_version`; unknown properties decode as default. Classes
+without `auto_ids` behave byte-identically to the explicit-only rules
+above.
+
 ### Class descriptors
 
 Each class descriptor MUST contain:
@@ -421,6 +450,54 @@ Implemented semantics:
   the class-change guard.
 
 Schema-layer method extensions can be added later through a method registry. They do not require rewriting existing object records.
+
+## Auto-increment properties
+
+A class MAY declare auto-increment properties in its `zom` decl:
+
+```zig
+.auto_increment = .{
+    .lot_no = .{ .per = .house },  // per-owner scope (a Ref field)
+    .order_no = .{},               // per-(class, property) global scope
+},
+```
+
+Semantics:
+
+- Eligible fields: `i64` / `u64` declared properties. Inherited auto
+  properties are implicit (the declaring ancestor owns the counter
+  identity, so base and subclass creates share one counter); redeclaring
+  one in a subclass is a compile error.
+- **Assignment at create time.** Value 0 in the create payload means
+  "assign me": the value is allocated and staged before encoding, so
+  embedded reads observe it immediately (read-your-writes). Raw-path
+  creates (`createRaw`) splice the same canonical bytes; an absent
+  payload property counts as 0.
+- **Never reused.** Allocation is strictly monotone per scope starting
+  at 1, mirroring serial reservation: durable range reservations in
+  `auto_id_counters` advance BEFORE values are handed out, so aborts,
+  rollbacks, and crashes can lose only unissued gaps, never reissue.
+  Counter identity is (declaring class id, property id, owner serial);
+  owner serial 0 is the global scope. Owner serials are never reused
+  (INV-02), so scoped identities are stable forever. Moving the scope
+  reference later is legal; the value keeps its original allocation
+  (unique member-key constraints remain the backstop).
+- **Explicit imports.** A non-zero value at create is accepted verbatim
+  and advances the counter's durable high-water mark BEFORE staging —
+  crash-safe, never reissued. This is the migration path for
+  pre-existing manually-numbered data, alongside the explicit
+  `primeAutoIdCounter` helper. Negative `i64` imports pass through
+  untouched (they sit below any counter range).
+- **Immutable after create.** Any subsequent change is a deterministic
+  error (`AutoIdImmutable`), not a conflict: typed writes to an auto
+  property are rejected outright; raw updates (`updateRaw`) are judged
+  by the final payload (an unchanged value passes).
+- A `per` scope reference that is null at create is the deterministic
+  error `AutoIdScopeRequired`.
+- Assigned values are ordinary payload bytes: idempotency digests cover
+  them for free, allocation is allocator state (not a data read — no
+  read-dependency changes), and nothing new is derivable state, so the
+  certifier is unaffected.
 
 ## Zig integration
 
@@ -1079,6 +1156,12 @@ P1 SHOULD require:
 Parent-child deletion MUST be atomic.
 
 If the cascade exceeds configured limits, return `CascadeLimitExceeded` before partial application.
+
+Frozen objects MUST NOT be deleted — including by cascade expansion.
+Destroying frozen history requires an explicit authority thaw first. A
+cascade reaching a frozen child fails atomically with
+`ImmutableViolation` at mutation time (the same rule as direct
+deletion and nullification), never a silent partial deletion.
 
 Large archival/deletion jobs MUST be explicit resumable jobs with weaker, documented batch atomicity—not silently broken into commits.
 
@@ -1768,6 +1851,8 @@ These tests define release gates, not optional examples.
 | T-28 | Corrupt derived dictionary entry | Certifier detects it |
 | T-29 | Backup under concurrent writes, then restore | Coherent restored database |
 | T-30 | Oversized cascade or remote request | Predictable resource-limit failure |
+| T-31 | Class with `auto_ids`: derive class/property/relationship ids, partial override, inheritance | Deterministic ids, overrides win, inherited ids retained; rename documented as schema change |
+| T-32 | Auto-increment property: per-owner + global scopes, abort/restart, explicit import | Monotone never-reused values; imports prime counters durably; later changes rejected as `AutoIdImmutable` |
 
 ### Generative testing
 

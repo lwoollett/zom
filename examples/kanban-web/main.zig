@@ -18,11 +18,15 @@ const Ref = zom.Ref;
 const Card = struct {
     pub const zom = .{
         .class_id = 21001,
+        // layout_version stays 1: the dict_serial property is additive —
+        // old payloads decode it as 0 and the setup pass self-heals.
         .layout_version = 1,
-        .property_ids = .{ .title = 1, .position = 2 },
+        .property_ids = .{ .title = 1, .position = 2, .dict_serial = 3 },
     };
     title: []const u8,
     position: i64,
+    /// The column's dictionary oid (set on the sentinel card only).
+    dict_serial: i64 = 0,
 };
 
 const columns = [_][]const u8{ "todo", "doing", "done" };
@@ -40,15 +44,31 @@ fn setupDatabase() !void {
     var tx = try session.begin(.read_write);
     defer tx.deinit();
     for (columns, 0..) |col, i| {
-        // Each column is a persistent dictionary keyed by card title.
-        const existing = try tx.getRoot(Card, col);
-        if (existing) |_| {
-            // Column root holds a sentinel; the dict is the real storage.
+        // Each column is a persistent dictionary keyed by card title; the
+        // column ROOT holds a sentinel card that carries the dict oid, so
+        // the board survives restarts (boards from before the fix carry
+        // dict_serial = 0 — their dicts are recreated and recorded, which
+        // also self-heals the orphaned-dict accumulation).
+        if (try tx.getRoot(Card, col)) |sentinel| {
+            var serial = try tx.get(sentinel, .dict_serial);
+            if (serial == 0) {
+                dicts[i] = (try tx.createDict(Card, []const u8)).oid;
+                serial = @intCast(dicts[i].serial);
+                try tx.set(sentinel, .dict_serial, serial);
+            } else {
+                dicts[i] = .{ .database_id = db.db_id, .serial = @intCast(serial) };
+            }
+            continue;
         }
         dicts[i] = (try tx.createDict(Card, []const u8)).oid;
-        try tx.setRoot(col, (try tx.create(Card, .{ .title = col, .position = 0 })));
+        try tx.setRoot(col, try tx.create(Card, .{
+            .title = col,
+            .position = 0,
+            .dict_serial = @intCast(dicts[i].serial),
+        }));
     }
-    _ = tx.commit() catch {};
+    const result = try tx.commit();
+    if (result == .conflict) return error.UnexpectedConflict;
 }
 
 fn columnIndex(name: []const u8) ?usize {

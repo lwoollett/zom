@@ -165,8 +165,18 @@ pub const Client = struct {
         snapshot_seq: u64,
         mode: transaction_mod.Mode,
 
-        /// Stage an object creation; returns the server-allocated serial.
-        pub fn create(self: RemoteTxn, class_id: u64, layout_version: u32, payload: []const u8) !u64 {
+        /// Result of a staged creation: the server-allocated serial plus
+        /// any auto-increment values assigned server-side (spec
+        /// "Auto-increment properties", protocol v2) — read-your-writes
+        /// on assigned values without a follow-up read.
+        pub const CreateResult = struct {
+            serial: u64,
+            assigned: []const transaction_mod.AssignedProp,
+        };
+
+        /// Stage an object creation; returns the server-allocated serial
+        /// and the auto-increment values assigned into the staged payload.
+        pub fn create(self: RemoteTxn, class_id: u64, layout_version: u32, payload: []const u8) !CreateResult {
             const a = self.client.arena_state.allocator();
             var enc = protocol.Encoder.init();
             try enc.u64v(a, self.txn_id);
@@ -176,8 +186,18 @@ pub const Client = struct {
             const body = try self.client.request(.create_object, enc.buf.items);
             var dec = protocol.Decoder.init(body);
             const serial = try dec.u64v();
+            const count = try dec.u32v();
+            // Sanity-cap against corrupt frames: each pair is 12 bytes,
+            // so a count beyond the remaining body is corruption, not a
+            // plausible allocation.
+            if (count > (dec.buf.len - dec.pos) / 12) return error.CorruptionDetected;
+            const assigned = try a.alloc(transaction_mod.AssignedProp, count);
+            for (assigned) |*ap| {
+                ap.property_id = try dec.u32v();
+                ap.value = try dec.u64v();
+            }
             try self.client.pending_writes.put(self.client.arena_state.allocator(), serial, self.txn_id);
-            return serial;
+            return .{ .serial = serial, .assigned = assigned };
         }
 
         pub fn update(self: RemoteTxn, serial: u64, class_id: u64, layout_version: u32, payload: []const u8) !void {

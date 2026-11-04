@@ -94,6 +94,25 @@ pub const OpenOptions = struct {
     limits: Limits = .{},
 };
 
+/// Counter identity for auto-increment properties (spec "Metadata and
+/// schema registry", `auto_increment`): (declaring class, property,
+/// owner serial). Owner serial 0 is the global scope; scoped counters
+/// use the `per` reference's serial. Serials are never reused (INV-02),
+/// so an identity is stable forever. Inherited auto properties pass the
+/// DECLARING class id, so base and subclass creates share a counter.
+pub const AutoIdKey = struct {
+    class_id: u64,
+    property_id: u32,
+    owner_serial: u64,
+};
+
+/// In-memory reserved range of one auto-id counter: values are handed
+/// out from a durably reserved block (next..upto inclusive).
+const AutoIdRange = struct { next: u64, upto: u64 };
+
+/// How many counter values one durable reservation covers.
+const auto_id_reserve: u64 = 64;
+
 /// An opened database authority.
 ///
 /// Thread-affinity: the embedded slice is single-process. Commits and serial
@@ -141,6 +160,11 @@ pub const Database = struct {
     /// Prepared-statement cache for the WRITER connection's hot commit
     /// paths (guarded by `mutex`; SQL literals hash by content).
     stmt_cache: std.StringHashMapUnmanaged(sqlite.Stmt) = .empty,
+    /// Reserved ranges of auto-increment counters, keyed by counter
+    /// identity (mirrors the serial reservation pattern; guarded by
+    /// `mutex`). Lazy: a counter loads its durable high-water mark on
+    /// first allocation after open.
+    auto_id_ranges: std.AutoHashMapUnmanaged(AutoIdKey, AutoIdRange) = .empty,
 
     pub fn open(allocator: std.mem.Allocator, path: [:0]const u8, options: OpenOptions) Error!*Database {
         // INV: pin a supported backend version; a vendor bump cannot pass
@@ -226,6 +250,7 @@ pub const Database = struct {
         var cit = self.stmt_cache.valueIterator();
         while (cit.next()) |stmt| stmt.finalize();
         self.stmt_cache.deinit(self.allocator);
+        self.auto_id_ranges.deinit(self.allocator);
         self.registry.deinit();
         self.shared_transients.deinit(self.shared_arena_state.allocator());
         self.shared_arena_state.deinit();
@@ -320,6 +345,109 @@ pub const Database = struct {
         return self.serial_next;
     }
 
+    /// Allocate the next auto-increment value of one counter (spec
+    /// "Auto-increment properties"): strictly monotone per scope,
+    /// starting at 1, NEVER reused across abort/rollback/crash — the
+    /// durable high-water mark in `auto_id_counters` advances before
+    /// values are handed out, so only gaps can be lost, never reissued
+    /// (extends the INV-02 philosophy).
+    pub fn allocateAutoId(self: *Database, class_id: u64, property_id: u32, owner_serial: u64) Error!u64 {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        const key = AutoIdKey{ .class_id = class_id, .property_id = property_id, .owner_serial = owner_serial };
+        const gop = self.auto_id_ranges.getOrPut(self.allocator, key) catch return error.OutOfMemory;
+        if (!gop.found_existing or gop.value_ptr.next > gop.value_ptr.upto) {
+            gop.value_ptr.* = try self.reserveAutoIdRangeLocked(key);
+        }
+        const value = gop.value_ptr.next;
+        gop.value_ptr.next += 1;
+        self.event_log.log(
+            "auto_id_alloc",
+            "class={d} prop={d} owner={d} value={d}",
+            .{ class_id, property_id, owner_serial, value },
+        );
+        return value;
+    }
+
+    /// Advance one counter's durable high-water mark past `value`
+    /// (explicit import at create, or migration priming via
+    /// `primeAutoIdCounter`). Crash-safe: the durable row moves BEFORE
+    /// the caller stages the explicit value, so it is never reissued —
+    /// not even after a crash between the two. Reserved-but-unissued
+    /// values at or below `value` are burned (gaps allowed). Values that
+    /// cannot be represented durably (>= 2^63) are rejected.
+    pub fn advanceAutoIdHwm(self: *Database, class_id: u64, property_id: u32, owner_serial: u64, value: u64) Error!void {
+        if (value > std.math.maxInt(i64)) return error.StorageError;
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        const key = AutoIdKey{ .class_id = class_id, .property_id = property_id, .owner_serial = owner_serial };
+        const current = try self.autoIdHwmLocked(key);
+        if (value > current) {
+            try self.durableSetAutoIdHwmLocked(key, value);
+            self.event_log.log(
+                "auto_id_bump",
+                "class={d} prop={d} owner={d} upto={d}",
+                .{ class_id, property_id, owner_serial, value },
+            );
+            // Keep any cached range consistent with the durable mark.
+            if (self.auto_id_ranges.getPtr(key)) |range| {
+                range.upto = value;
+                if (range.next <= value) range.next = value + 1;
+            }
+        } else if (self.auto_id_ranges.getPtr(key)) |range| {
+            // At or below the durable mark already, but never reissue an
+            // explicit import: skip the in-memory cursor past it.
+            if (value >= range.next) range.next = value + 1;
+        }
+    }
+
+    /// Migration helper: prime one counter so future allocations start
+    /// above `value` (re-importing pre-existing manually-numbered data
+    /// primes its own counters; this covers the rest).
+    pub fn primeAutoIdCounter(self: *Database, class_id: u64, property_id: u32, owner_serial: u64, value: u64) Error!void {
+        return self.advanceAutoIdHwm(class_id, property_id, owner_serial, value);
+    }
+
+    fn reserveAutoIdRangeLocked(self: *Database, key: AutoIdKey) Error!AutoIdRange {
+        const current = try self.autoIdHwmLocked(key);
+        const new_upto = current + auto_id_reserve;
+        try self.durableSetAutoIdHwmLocked(key, new_upto);
+        self.event_log.log(
+            "auto_id_reserve",
+            "class={d} prop={d} owner={d} upto={d}",
+            .{ key.class_id, key.property_id, key.owner_serial, new_upto },
+        );
+        return .{ .next = current + 1, .upto = new_upto };
+    }
+
+    fn autoIdHwmLocked(self: *Database, key: AutoIdKey) Error!u64 {
+        var stmt = try self.writer.prepare(
+            "SELECT reserved_upto FROM auto_id_counters WHERE class_id = ? AND property_id = ? AND owner_serial = ?;",
+        );
+        defer stmt.finalize();
+        try stmt.bindInt(1, @intCast(key.class_id));
+        try stmt.bindInt(2, @intCast(key.property_id));
+        try stmt.bindInt(3, @intCast(key.owner_serial));
+        if (try stmt.step() != .row) return 0;
+        return @intCast(@max(stmt.columnInt(0), 0));
+    }
+
+    fn durableSetAutoIdHwmLocked(self: *Database, key: AutoIdKey, upto: u64) Error!void {
+        try self.writer.exec("BEGIN IMMEDIATE;");
+        errdefer self.writer.exec("ROLLBACK;") catch {};
+        var stmt = try self.writer.prepare(
+            "INSERT OR REPLACE INTO auto_id_counters(class_id, property_id, owner_serial, reserved_upto) VALUES(?, ?, ?, ?);",
+        );
+        defer stmt.finalize();
+        try stmt.bindInt(1, @intCast(key.class_id));
+        try stmt.bindInt(2, @intCast(key.property_id));
+        try stmt.bindInt(3, @intCast(key.owner_serial));
+        try stmt.bindInt(4, @intCast(upto));
+        const step = try stmt.step();
+        std.debug.assert(step == .done);
+        try self.writer.exec("COMMIT;");
+    }
+
     /// Look up a durable commit outcome (idempotency records).
     /// Returns null when no commit with this key was recorded.
     pub fn lookupOutcome(
@@ -349,6 +477,14 @@ pub const Database = struct {
 
     /// Register a class's relationship metadata (idempotency is per
     /// duplicate id: re-registering the same class id errors).
+    ///
+    /// Contract: payload-only classes work unregistered, but REGISTER
+    /// EVERY PERSISTENT CLASS — relationships (inverses, member-key
+    /// dictionaries), deletion policies, inheritance casts, and
+    /// commit-time reference validation resolve through the registry;
+    /// an unregistered relationship field fails the commit with
+    /// InvalidReference. Subclasses require their ancestors registered
+    /// first (ParentNotRegistered).
     pub fn registerClass(self: *Database, comptime T: type) Error!void {
         try self.registry.registerClass(T);
         const def = comptime schema.classDefOf(T);

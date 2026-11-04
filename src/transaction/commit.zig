@@ -637,6 +637,10 @@ pub fn planDeletions(tx: *Transaction) Error!void {
                 .nullify => try nullIncomingEdge(tx, r.from, d),
                 .cascade => {
                     if (tx.created.contains(r.from)) {
+                        if (tx.created.get(r.from).?.flags & types.flag_immutable != 0) {
+                            tx.db.event_log.log("cascade_frozen", "parent={d} child={d}", .{ d, r.from });
+                            return error.ImmutableViolation;
+                        }
                         // Discard the same-transaction creation; routing
                         // the serial through `deleted` also purges its
                         // staged collection memberships at apply time.
@@ -647,6 +651,31 @@ pub fn planDeletions(tx: *Transaction) Error!void {
                         continue;
                     }
                     if (!tx.deleted.contains(r.from)) {
+                        // Frozen objects are never mutated — cascade
+                        // included (zom_issues.md #10): destroying frozen
+                        // history requires an explicit authority thaw
+                        // (`Database.thaw`) first, never a silent side
+                        // effect of deleting the owner. Deterministic
+                        // error at mutation time, not a conflict. Flags
+                        // are read on the WRITER connection (planner
+                        // discipline, AGENTS rule 3): a mid-transaction
+                        // authority thaw is the sanctioned unlock and
+                        // must be visible here even though the
+                        // transaction's snapshot predates it. Objects
+                        // staged in `updated` are only frozen BY this
+                        // transaction (committed frozen objects reject
+                        // updates), so their durable base is unfrozen.
+                        if (!tx.updated.contains(r.from)) {
+                            var fstmt = try tx.db.writer.prepare(
+                                "SELECT flags FROM objects WHERE serial = ?;",
+                            );
+                            defer fstmt.reset();
+                            try fstmt.bindInt(1, @intCast(r.from));
+                            if (try fstmt.step() == .row) {
+                                const flags: u32 = @intCast(std.math.clamp(fstmt.columnInt(0), 0, std.math.maxInt(u32)));
+                                try requireMutable(flags);
+                            }
+                        }
                         cascaded += 1;
                         if (cascaded > CASCADE_LIMIT) {
                             tx.db.event_log.log("cascade_limit", "limit={d}", .{CASCADE_LIMIT});

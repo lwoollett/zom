@@ -146,13 +146,59 @@ const as_dog = try tx.cast(as_animal, Dog);      // runtime hierarchy check
 try std.testing.expect(as_dog != null);
 ```
 
+### Auto ids & auto-increment (opt-in)
+
+With `auto_ids = true`, class/property/relationship ids are derived
+comptime from names (own FNV-1a 64 + splitmix64 — never `std.hash` —
+pinned by golden tests). Every struct field becomes a property;
+`property_ids` becomes a partial-override/collision hatch; explicit
+values always win. The trade: **renaming a class or field changes its
+derived id** — that is a schema change (bump `layout_version`).
+
+```zig
+const Lot = struct {
+    pub const zom = .{
+        .auto_ids = true,                        // derive omitted ids
+        .layout_version = 1,
+        .relationships = .{
+            .house = .{                           // rel id derived (global scope)
+                .on_delete = .restrict,
+                .member_key = .{ .field = .lot_no, .unique = true },
+            },
+        },
+        .auto_increment = .{
+            .lot_no = .{ .per = .house },        // per-owner counter
+            .qty = .{},                          // global per-(class, prop)
+        },
+    };
+    lot_no: u64 = 0,                             // 0 at create = "assign me"
+    qty: i64 = 0,
+    house: ?zom.Ref(House) = null,
+};
+
+const lot = try tx.create(Lot, .{ .house = house });
+try std.testing.expectEqual(@as(u64, 1), try tx.get(lot, .lot_no));
+```
+
+Auto-increment values assign at **create time** (embedded read-your-
+writes immediately; remote `create` responses carry the assigned
+`(property_id, value)` pairs). Counters are strictly monotone per
+scope, **never reused** across abort/rollback/crash (durable range
+reservations, gaps allowed — the same discipline as serials). A
+non-zero value at create is an explicit import that advances the
+counter's durable mark first (the migration path; see also
+`db.primeAutoIdCounter`). Values are immutable afterwards (`set` →
+`AutoIdImmutable`); a null `.per` scope at create is
+`AutoIdScopeRequired`.
+
 Remote mode is the same semantics over TCP:
 
 ```zig
 const server = try zom.Server.start(alloc, db, auth_token);
 const client = try zom.Client.connect(alloc, "127.0.0.1", server.port(), auth_token);
 const tx = try client.begin(.read_write);
-const serial = try tx.create(class_id, layout, payload_bytes);
+const res = try tx.create(class_id, layout, payload_bytes);
+// res.serial: server-allocated; res.assigned: auto-increment values
 const result = try tx.commit(.{ .client_id = id, .request_id = rid, .request_seq = 1 });
 ```
 
@@ -181,6 +227,26 @@ Two rules that are easy to miss:
   `zom.wallClockMillis()` for calendar facts (closure dates, sale
   timestamps). Both are exported from the root module — applications
   never hand-roll `clock_gettime` bindings.
+- **When `registerClass` matters.** Payload-only classes (plain
+  properties, collections keyed by element class) work without it, but
+  **register every persistent class**: relationships (inverses,
+  member-key dictionaries), deletion policies, inheritance casts, and
+  commit-time reference validation all resolve through the registry —
+  an unregistered relationship field fails the commit with
+  `InvalidReference`.
+- **Supported field types.** `bool`, `i8..i64`, `u8..u64`, `f32`, `f64`,
+  `[]const u8`, `Ref(T)`/`?Ref(T)`. Narrow ints encode in the canonical
+  8-byte form; `f32` widens to `f64` (exact) — one payload shape for
+  all widths. Collection dict KEYS stay `i64`/`u64`/`[]const u8`.
+- **String lifetimes.** `tx.get` returns slices owned by the
+  transaction arena — valid until the transaction ends. Copy
+  (`dupe`) anything that outlives it.
+- **Entropy.** `zom.fillRandomBytes(buf)` — platform-fallback crypto
+  bytes; Zig 0.17 has no `std.crypto.random` without an `Io`, so get
+  yours here instead of re-declaring the externs.
+- **Collection handles persist by serial.** Store the oid's serial
+  (e.g. as an `i64` property) and reconstruct with
+  `tx.collectionFromSerial(zom.SeqRef(T), serial)` — no internals.
 - **Method bodies get scratch memory.** A registered method's
   `run(tx, input, out_alloc)` should allocate intermediate structures
   (key arrays, candidate lists) with `tx.arena()` — transaction-lifetime

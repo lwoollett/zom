@@ -29,6 +29,7 @@ pub const user_class_id: u64 = 23003;
 pub const window_class_id: u64 = 23004;
 
 pub const rel_house_lots: u32 = 300;
+pub const lot_no_prop: u32 = 5; // Lot.lot_no (auto-increment per house)
 pub const rel_lot_bids: u32 = 301;
 pub const rel_lot_winner: u32 = 302;
 pub const rel_house_users: u32 = 303;
@@ -64,10 +65,9 @@ pub const House = struct {
     pub const zom = .{
         .class_id = house_class_id,
         .layout_version = 1,
-        .property_ids = .{ .name = 1, .next_lot_no = 2 },
+        .property_ids = .{ .name = 1 },
     };
     name: []const u8 = "phillips",
-    next_lot_no: i64 = 1,
 };
 
 pub const Lot = struct {
@@ -79,11 +79,14 @@ pub const Lot = struct {
             .description = 2,
             .reserve_cents = 3,
             .status = 4,
-            .lot_no = 5,
+            .lot_no = lot_no_prop,
             .created_ms = 6,
             .winner_bid = 7,
             .hammer_cents = 8,
             .house = 9,
+        },
+        .auto_increment = .{
+            .lot_no = .{ .per = .house },
         },
         .relationships = .{
             .house = .{
@@ -445,7 +448,7 @@ pub fn placeBid(
             .lot = refFor(Lot, client.database_id, lot.serial),
         };
         const payload = try encodePayload(Bid, arena, &value);
-        const bid_serial = try tx.create(bid_class_id, 1, payload);
+        const bid_serial = (try tx.create(bid_class_id, 1, payload)).serial;
         // Bids are immutable from birth: freeze within the same
         // transaction that creates them.
         try tx.freeze(bid_serial);
@@ -494,24 +497,21 @@ pub fn createLot(
         const tx = try client.begin(.read_write);
         defer tx.abort() catch {};
 
-        const house_entry = try tx.read(house_serial);
-        var house = try zom.codec.decode(House, house_entry.payload, arena);
-        const lot_no = house.next_lot_no;
-        house.next_lot_no += 1;
-        try tx.update(house_serial, house_class_id, 1, try encodePayload(House, arena, &house));
-
         const now: i64 = @intCast(@divTrunc(zom.monotonicNanos(), std.time.ns_per_ms));
-        const value = Lot{
+        var value = Lot{
             .title = title,
             .description = description,
             .reserve_cents = reserve_cents,
-            .lot_no = lot_no,
+            .lot_no = 0, // assign-me: the authority numbers the lot per house
             .created_ms = now,
             .house = refFor(House, client.database_id, house_serial),
         };
-        const lot_serial = try tx.create(lot_class_id, 1, try encodePayload(Lot, arena, &value));
+        const res = try tx.create(lot_class_id, 1, try encodePayload(Lot, arena, &value));
+        for (res.assigned) |ap| {
+            if (ap.property_id == lot_no_prop) value.lot_no = @intCast(ap.value);
+        }
         switch (try tx.commit(null)) {
-            .committed => return .{ .created = .{ .serial = lot_serial, .lot = value } },
+            .committed => return .{ .created = .{ .serial = res.serial, .lot = value } },
             .conflict => {},
         }
     }
@@ -553,7 +553,6 @@ pub fn settleLot(client: *zom.Client, lot_serial: u64) !SettleResult {
     return error.ConflictExhausted;
 }
 
-/// Delete a lot and (via the cascade policy) all of its bids.
 // ---------------------------------------------------------------------------
 // Paddles (web bidders)
 // ---------------------------------------------------------------------------
@@ -781,12 +780,20 @@ pub fn noteExtend(db: *zom.Database, lot_no: i64, closes_ms: i64) !void {
     return error.Raced;
 }
 
+/// Delete a lot and (via the cascade policy) all of its bids.
+/// Bids are frozen at birth (immutable audit trail) and cascade
+/// refuses frozen children (spec "Deletion and ownership"), so the
+/// whole cascade set is authority-thawed first — the sanctioned way to
+/// destroy frozen history.
 pub fn removeLot(client: *zom.Client, lot_serial: u64) !void {
     var attempt: u8 = 0;
     while (attempt < 6) : (attempt += 1) {
         if (attempt > 0) sleepMs(10 * attempt);
         const tx = try client.begin(.read_write);
         defer tx.abort() catch {};
+        const bid_serials = try tx.inverseOf(rel_lot_bids, lot_serial);
+        for (bid_serials) |s| try client.thaw(s);
+        try client.thaw(lot_serial);
         try tx.delete(lot_serial);
         switch (try tx.commit(null)) {
             .committed => return,
