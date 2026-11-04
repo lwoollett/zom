@@ -1,7 +1,3 @@
-Yes. Below is an implementation-oriented specification for a **JADE-inspired object-management runtime written in Zig**, rather than a new programming language or a binary-compatible JADE replacement. It prioritises the ZOM-like capabilities: object identity, persistence, transactions, caching, collections, inverses, distributed access, schema evolution, and diagnostics.
-
-The key adaptation is **explicit managed references and mutation APIs**, not transparent interception of ordinary struct access: Zig deliberately avoids hidden control flow and provides compile-time reflection rather than an automatic object runtime. [ziglang](https://ziglang.org/intro/overview/)
-
 # Managed Object Runtime Specification
 
 **Document version:** 0.1  
