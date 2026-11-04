@@ -5,3 +5,4 @@ zig-out/
 *.db-shm
 *.events.log
 .DS_Store
+.playwright-cli/
