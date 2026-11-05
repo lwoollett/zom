@@ -66,6 +66,10 @@ pub const ConflictKind = enum {
     reference_conflict,
     /// One collection entry (per key) changed since it was read.
     entry_conflict,
+    /// The extent (live-instance set) of a class changed since a
+    /// class-extent read (`allInstances`): instances were created or
+    /// deleted concurrently.
+    instance_conflict,
 };
 
 pub const Conflict = struct {

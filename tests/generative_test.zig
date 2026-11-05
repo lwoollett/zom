@@ -318,8 +318,8 @@ fn verifyModel(
         var it2 = try tx.setIter(zom.SetRef(Customer).fromOid(set_oid));
         var seen: std.AutoHashMapUnmanaged(u64, void) = .empty;
         var count: u64 = 0;
-        while (it2.next()) |member| {
-            try seen.put(std.testing.allocator, member.oid.serial, {});
+        while (it2.next()) |entry| {
+            try seen.put(std.testing.allocator, entry.member.oid.serial, {});
             count += 1;
         }
         defer seen.deinit(std.testing.allocator);

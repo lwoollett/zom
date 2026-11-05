@@ -150,9 +150,9 @@ test "T-11 assign child to parent: both endpoints agree after commit" {
         const order = Ref(Order).fromOid(o_oid);
         try std.testing.expectEqual(@as(u64, 1), try tx.inverseCount(customer, Order, .customer));
         var it = try tx.inverseOf(customer, Order, .customer);
-        const member = it.next().?;
+        const entry = it.next().?;
         try std.testing.expect(it.next() == null);
-        try std.testing.expectEqual(o_oid.serial, member.oid.serial);
+        try std.testing.expectEqual(o_oid.serial, entry.member.oid.serial);
         // Canonical endpoint agrees with the derived inverse.
         try std.testing.expect((try tx.get(order, .customer)).?.oid.eql(c_oid));
     }
@@ -393,6 +393,114 @@ test "T-17 cascade: deleting the owner deletes children atomically" {
         try std.testing.expectError(error.NotFound, tx.readEdition(Ref(Customer).fromOid(asm_oid)));
         try std.testing.expectError(error.NotFound, tx.readEdition(Ref(Part).fromOid(p1_oid)));
         try std.testing.expectError(error.NotFound, tx.readEdition(Ref(Part).fromOid(p2_oid)));
+    }
+}
+
+test "T-34 created-then-deleted parent: same-tx cascade children never commit (zom_issues #1)" {
+    var tdb = try TestDb.init();
+    defer tdb.deinit();
+
+    const db = try tdb.open();
+    defer db.close();
+    var session = db.session();
+    defer session.deinit();
+
+    // Parent and children created and the parent deleted within one
+    // transaction: the children are discarded with the parent (same
+    // semantics as a committed parent), never committed as orphans.
+    var p1_oid: zom.Oid = undefined;
+    var p2_oid: zom.Oid = undefined;
+    {
+        var tx = try session.begin(.read_write);
+        defer tx.deinit();
+        const assembly = try tx.create(Customer, .{ .name = "Assembly", .credit_limit = 0 });
+        const p1 = try tx.create(Part, .{ .label = "p1", .assembly = assembly });
+        const p2 = try tx.create(Part, .{ .label = "p2", .assembly = assembly });
+        p1_oid = p1.oid;
+        p2_oid = p2.oid;
+        try tx.delete(assembly);
+        // The discard of the same-tx children materialises at commit
+        // (commit-time planner); read-your-writes still shows them here.
+        _ = try expectCommitted(try tx.commit());
+    }
+    {
+        var tx = try session.begin(.read_only);
+        defer tx.deinit();
+        try std.testing.expectError(error.NotFound, tx.readEdition(Ref(Part).fromOid(p1_oid)));
+        try std.testing.expectError(error.NotFound, tx.readEdition(Ref(Part).fromOid(p2_oid)));
+        try std.testing.expectEqual(@as(u64, 0), try tx.allInstancesCount(Customer));
+    }
+
+    // Deep chains: grandchild cascade-discards transitively.
+    {
+        var tx = try session.begin(.read_write);
+        defer tx.deinit();
+        const root = try tx.create(Node, .{ .label = "root" });
+        const mid = try tx.create(Node, .{ .label = "mid", .parent = root });
+        _ = try tx.create(Node, .{ .label = "leaf", .parent = mid });
+        try tx.delete(root);
+        _ = try expectCommitted(try tx.commit());
+    }
+    {
+        var tx = try session.begin(.read_only);
+        defer tx.deinit();
+        try std.testing.expectEqual(@as(u64, 0), try tx.allInstancesCount(Node));
+    }
+}
+
+test "created-then-deleted target: same-tx nullify child commits cleared" {
+    var tdb = try TestDb.init();
+    defer tdb.deinit();
+
+    const db = try tdb.open();
+    defer db.close();
+    var session = db.session();
+    defer session.deinit();
+
+    var order_oid: zom.Oid = undefined;
+    {
+        var tx = try session.begin(.read_write);
+        defer tx.deinit();
+        const customer = try tx.create(Customer, .{ .name = "Gone", .credit_limit = 0 });
+        const order = try tx.create(Order, .{ .order_number = 1, .amount = 1.0, .customer = customer });
+        order_oid = order.oid;
+        try tx.delete(customer);
+        // Nullification of the same-tx child materialises at commit
+        // (commit-time planner); read-your-writes still shows the edge.
+        try std.testing.expect((try tx.get(order, .customer)) != null);
+        _ = try expectCommitted(try tx.commit());
+    }
+    {
+        var tx = try session.begin(.read_only);
+        defer tx.deinit();
+        const order = Ref(Order).fromOid(order_oid);
+        try std.testing.expectEqual(@as(i64, 1), try tx.get(order, .order_number));
+        try std.testing.expect((try tx.get(order, .customer)) == null);
+    }
+}
+
+test "created-then-deleted target: same-tx restrict referrer rejects the commit" {
+    var tdb = try TestDb.init();
+    defer tdb.deinit();
+
+    const db = try tdb.open();
+    defer db.close();
+    var session = db.session();
+    defer session.deinit();
+
+    {
+        var tx = try session.begin(.read_write);
+        defer tx.deinit();
+        const customer = try tx.create(Customer, .{ .name = "Kept", .credit_limit = 0 });
+        _ = try tx.create(Invoice, .{ .number = 1, .customer = customer });
+        try tx.delete(customer);
+        try std.testing.expectError(error.DeleteRestricted, tx.commit());
+    }
+    {
+        var tx = try session.begin(.read_only);
+        defer tx.deinit();
+        try std.testing.expectEqual(@as(u64, 0), try tx.allInstancesCount(Customer));
+        try std.testing.expectEqual(@as(u64, 0), try tx.allInstancesCount(Invoice));
     }
 }
 

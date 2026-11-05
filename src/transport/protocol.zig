@@ -8,11 +8,10 @@
 
 const std = @import("std");
 
-/// 2: `create_object` responses carry assigned auto-increment
-/// (property_id, value) pairs after the serial (spec "Auto-increment
-/// properties"); new error categories auto_id_scope_required /
-/// auto_id_immutable.
-pub const protocol_version: u32 = 2;
+/// 3: `all_instances` (class-extent scan) and the `instance_conflict`
+/// conflict kind; version 2 added `create_object` assigned auto-increment
+/// pairs and the auto-id error categories.
+pub const protocol_version: u32 = 3;
 pub const max_frame_len: u32 = 1 << 20;
 
 pub const Op = enum(u16) {
@@ -52,6 +51,7 @@ pub const Op = enum(u16) {
     read_outbox = 34,
     ack_outbox = 35,
     allocate_ids = 36,
+    all_instances = 37,
 };
 
 /// Stable error categories (spec.md "Error model"). Values never change.
@@ -163,6 +163,7 @@ pub const ConflictKindCode = enum(u16) {
     duplicate_key = 6,
     reference_conflict = 7,
     entry_conflict = 8,
+    instance_conflict = 9,
 };
 
 pub fn conflictCode(kind: anytype) ConflictKindCode {
@@ -184,6 +185,7 @@ pub fn conflictKindFromCode(code: ConflictKindCode) @import("../transaction/tran
         .duplicate_key => .duplicate_key,
         .reference_conflict => .reference_conflict,
         .entry_conflict => .entry_conflict,
+        .instance_conflict => .instance_conflict,
     };
 }
 

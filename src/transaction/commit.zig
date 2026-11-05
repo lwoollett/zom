@@ -64,6 +64,7 @@ pub fn validateOnly(tx: *Transaction) Error!CommitResult {
     if (try validateRootDep(tx, db.writer)) |c| return rollbackConflict(tx, c);
     if (try validateEdgeReadSet(tx, db.writer)) |c| return rollbackConflict(tx, c);
     if (try validateEntryReadSet(tx, db.writer)) |c| return rollbackConflict(tx, c);
+    if (try validateClassReadSet(tx, db.writer)) |c| return rollbackConflict(tx, c);
     try db.writer.exec("COMMIT;");
     tx.state = .committed;
     tx.db.event_log.log("txn_validated", "mode={s} seq={d}", .{ @tagName(tx.mode), seq_now });
@@ -150,6 +151,7 @@ pub fn commitWrite(tx: *Transaction) Error!CommitResult {
     if (try validateRootDep(tx, db.writer)) |c| return rollbackConflict(tx, c);
     if (try validateEdgeReadSet(tx, db.writer)) |c| return rollbackConflict(tx, c);
     if (try validateEntryReadSet(tx, db.writer)) |c| return rollbackConflict(tx, c);
+    if (try validateClassReadSet(tx, db.writer)) |c| return rollbackConflict(tx, c);
     if (try validateDeltaCollections(tx, db.writer)) |c| return rollbackConflict(tx, c);
     try validateReferences(tx, db.writer);
 
@@ -158,6 +160,12 @@ pub fn commitWrite(tx: *Transaction) Error!CommitResult {
         new_seq,                      tx.created.count(),       tx.updated.count(), tx.deleted.count(),
         tx.collection_deltas.count(), tx.root_writes.items.len,
     });
+
+    // Maintain the class-extent version tokens (spec "Read set":
+    // enumerate class): bump before the apply phase so deleted objects'
+    // rows are still readable for their class ids. Same-token discipline
+    // as the edge versions below (value = new commit sequence).
+    try bumpClassExtentVersions(tx, new_seq);
 
     // Apply objects (INV-05: single storage transaction).
     try applyCreated(tx, db.writer, new_seq);
@@ -847,6 +855,90 @@ pub fn validateEdgeReadSet(tx: *Transaction, conn: sqlite.Conn) Error!?Conflict 
         }
     }
     return null;
+}
+
+/// Validate class-extent dependencies (`allInstances` reads): the
+/// live-instance version of each scanned class must be unchanged since
+/// the read. `Conflict.serial` carries the class id.
+pub fn validateClassReadSet(tx: *Transaction, conn: sqlite.Conn) Error!?Conflict {
+    _ = conn; // statements resolve through the db-level cache
+    var stmt = try tx.db.prepareCached("SELECT version FROM class_instance_versions WHERE class_id = ?;");
+    defer stmt.reset();
+    var it = tx.class_read_set.iterator();
+    while (it.next()) |entry| {
+        const class_id = entry.key_ptr.*;
+        const expected = entry.value_ptr.*;
+        stmt.reset();
+        try stmt.bindInt(1, @intCast(class_id));
+        const found: u64 = if (try stmt.step() == .row)
+            @intCast(@max(stmt.columnInt(0), 0))
+        else
+            0;
+        if (found != expected) {
+            tx.db.event_log.log("instance_conflict", "class={d} expected={d} found={d}", .{ class_id, expected, found });
+            return Conflict{
+                .kind = .instance_conflict,
+                .serial = class_id,
+                .expected_edition = expected,
+                .found_edition = found,
+            };
+        }
+    }
+    return null;
+}
+
+/// Bump the class-extent version of every class whose live-instance set
+/// this commit changes: the class of each staged creation, and the class
+/// of each deleted object that exists committed (read on the WRITER
+/// connection inside the open write transaction — planner discipline,
+/// AGENTS rule 3). Ancestors are bumped too, so a base-typed extent scan
+/// conflicts when a subclass instance appears or disappears. Runs inside
+/// the storage transaction; the token value is the new commit sequence,
+/// mirroring `ref_edge_versions`.
+pub fn bumpClassExtentVersions(tx: *Transaction, new_seq: u64) Error!void {
+    const a = tx.arena();
+    var classes: std.AutoHashMapUnmanaged(u64, void) = .empty;
+
+    {
+        var it = tx.created.iterator();
+        while (it.next()) |e| {
+            try classes.put(a, e.value_ptr.class_id, {});
+        }
+    }
+    {
+        var stmt = try tx.db.prepareCached("SELECT class_id FROM objects WHERE serial = ?;");
+        defer stmt.reset();
+        var it = tx.deleted.iterator();
+        while (it.next()) |e| {
+            const serial = e.key_ptr.*;
+            stmt.reset();
+            try stmt.bindInt(1, @intCast(serial));
+            if (try stmt.step() == .row) {
+                try classes.put(a, @intCast(@max(stmt.columnInt(0), 0)), {});
+            }
+        }
+    }
+
+    var bump = try tx.db.prepareCached(
+        "INSERT INTO class_instance_versions(class_id, version) VALUES(?, ?) ON CONFLICT(class_id) DO UPDATE SET version = excluded.version;",
+    );
+    defer bump.reset();
+    var it = classes.iterator();
+    while (it.next()) |e| {
+        var class_id = e.key_ptr.*;
+        var hops: usize = 0;
+        while (hops < 256) : (hops += 1) {
+            bump.reset();
+            try bump.bindInt(1, @intCast(class_id));
+            try bump.bindInt(2, @intCast(new_seq));
+            _ = try bump.step();
+            tx.db.event_log.log("class_extent_bump", "class={d} version={d}", .{ class_id, new_seq });
+            // Roots store parent id 0 in the registry; stop there.
+            const parent = tx.db.registry.parentClassIdOf(class_id) orelse break;
+            if (parent == 0) break;
+            class_id = parent;
+        }
+    }
 }
 
 /// Validate that every reference in final staged payloads resolves to a
