@@ -91,6 +91,13 @@ pub const Transaction = struct {
     // (spec "dependency_versions"): serial -> expected version, 0 = none.
     edge_read_set: std.AutoHashMapUnmanaged(u64, u64) = .empty,
 
+    // Class-extent reads (`allInstances`) depend on per-class
+    // live-instance versions (spec "Read set": enumerate class):
+    // class_id -> expected version, 0 = none. Bumped for the class and
+    // every ancestor whenever a commit creates or deletes an instance,
+    // so concurrent membership changes conflict.
+    class_read_set: std.AutoHashMapUnmanaged(u64, u64) = .empty,
+
     // Fine-grained collection deps (P3 "finer-grained collection conflict
     // tracking"): "coll-LE ++ canonical-key bytes" -> expected member
     // serial (0 = absent). Point reads validate exactly the entry read;
@@ -204,6 +211,7 @@ pub const Transaction = struct {
         self.deleted_collections.deinit(self.arena());
         self.root_writes.deinit(self.arena());
         self.edge_read_set.deinit(self.arena());
+        self.class_read_set.deinit(self.arena());
         self.entry_read_set.deinit(self.arena());
         self.events.deinit(self.arena());
         self.arena_state.deinit();
@@ -523,8 +531,10 @@ pub const Transaction = struct {
     }
 
     /// Delete a persistent object. Deleting an object created in this same
-    /// transaction discards it (its serial is still burned). Deleting a
-    /// snapshot object records the read dependency first.
+    /// transaction discards it (its serial is still burned) and routes the
+    /// serial through the commit-time planner, so same-transaction
+    /// referrers receive full cascade / nullify / restrict semantics.
+    /// Deleting a snapshot object records the read dependency first.
     pub fn delete(self: *Transaction, ref: anytype) Error!void {
         try self.requireActive();
         try self.requireWrite();
@@ -533,12 +543,19 @@ pub const Transaction = struct {
 
         if (self.created.contains(serial)) {
             _ = self.created.remove(serial);
-            // An object created and deleted in this transaction is simply
-            // never persisted; no absence dependency can be violated because
+            // An object created and deleted in this transaction is never
+            // persisted; no absence dependency can be violated because
             // its serial is never reused. Its staged collection memberships
             // must not commit either (dangling member rows otherwise do —
             // caught by the generative reference model).
             staging.purgeStagedMemberAdds(self, serial);
+            // The serial is routed through `deleted` so the commit-time
+            // planner gives it the SAME deletion semantics as a committed
+            // object (zom_issues #1): same-tx children referencing it via
+            // cascade are discarded with it, nullify children are cleared,
+            // restrict referrers fail the commit. Without this, children
+            // created in this transaction committed as orphans.
+            try self.deleted.put(self.arena(), serial, {});
             return;
         }
 
@@ -1011,10 +1028,91 @@ pub const Transaction = struct {
     pub fn inverseContains(self: *Transaction, target_ref: anytype, member: anytype, comptime Source: type, comptime field_sel: anytype) Error!bool {
         var it = try self.inverseOf(target_ref, Source, field_sel);
         _ = &it;
-        while (it.next()) |m| {
-            if (m.oid.serial == member.oid.serial) return true;
+        while (it.next()) |entry| {
+            if (entry.member.oid.serial == member.oid.serial) return true;
         }
         return false;
+    }
+
+    // ---- class-extent scans ----------------------------------------------
+    // `allInstances` enumerates every live instance of a class — including
+    // registered-subclass instances — without requiring a member-key
+    // dictionary or a collection (spec "Read set": enumerate class). The
+    // dependency is the class-extent version token, bumped in the same
+    // commit that creates or deletes an instance, so concurrent
+    // membership changes conflict deterministically.
+
+    /// Record a class-extent dependency: the CURRENT COMMITTED version of
+    /// the class's live-instance token, read on the snapshot connection
+    /// (never the write overlay — AGENTS rule 5).
+    fn recordClassDep(self: *Transaction, class_id: u64) Error!void {
+        const conn = self.read_conn.?;
+        var stmt = try conn.prepare("SELECT version FROM class_instance_versions WHERE class_id = ?;");
+        defer stmt.finalize();
+        try stmt.bindInt(1, @intCast(class_id));
+        const version: u64 = if (try stmt.step() == .row)
+            @intCast(@max(stmt.columnInt(0), 0))
+        else
+            0;
+        try self.class_read_set.put(self.arena(), class_id, version);
+        if (self.class_read_set.count() > self.limits.max_reads) {
+            return error.ResourceLimitExceeded;
+        }
+    }
+
+    /// Every live instance of `T` in deterministic serial order, including
+    /// instances of registered subclasses (base-typed extent). Reflects
+    /// the transaction's staged final state (read-your-writes): instances
+    /// created earlier in this transaction appear; instances deleted in it
+    /// do not. Records a class-extent dependency: a concurrent commit that
+    /// creates or deletes an instance of `T` (or a subclass) conflicts
+    /// this transaction with `.instance_conflict`.
+    pub fn allInstances(self: *Transaction, comptime T: type) Error!SetIterator(T) {
+        const def = comptime schema.classDefOf(T);
+        const members = try self.allInstancesRaw(def.class_id, self.arena());
+        return .{ .db_id = self.db.db_id, .members = members, .i = 0 };
+    }
+
+    /// Number of live instances of `T` (same dependency semantics as
+    /// `allInstances`).
+    pub fn allInstancesCount(self: *Transaction, comptime T: type) Error!u64 {
+        var it = try self.allInstances(T);
+        _ = &it;
+        return it.members.len;
+    }
+
+    /// Class-extent scan by class id: committed instances of the class and
+    /// its registered subclasses (snapshot connection), merged with this
+    /// transaction's staged creations, minus staged deletions. Caller owns
+    /// the returned slice; deterministic serial order.
+    pub fn allInstancesRaw(self: *Transaction, class_id: u64, alloc: std.mem.Allocator) Error![]u64 {
+        try self.requireActive();
+        try self.chargeIterator();
+        try self.recordClassDep(class_id);
+        const a = self.arena();
+        var members: std.ArrayList(u64) = .empty;
+        {
+            const conn = self.read_conn.?;
+            for (try self.db.registry.descendantsOf(class_id, a)) |cid| {
+                var stmt = try conn.prepare("SELECT serial FROM objects WHERE class_id = ?;");
+                defer stmt.finalize();
+                try stmt.bindInt(1, @intCast(cid));
+                while (try stmt.step() == .row) {
+                    const serial: u64 = @intCast(@max(stmt.columnInt(0), 0));
+                    if (self.deleted.contains(serial)) continue;
+                    try members.append(a, serial);
+                }
+            }
+        }
+        {
+            var it = self.created.iterator();
+            while (it.next()) |e| {
+                if (!self.db.registry.isSubclassOf(e.value_ptr.class_id, class_id)) continue;
+                try members.append(a, e.key_ptr.*);
+            }
+        }
+        std.mem.sort(u64, members.items, {}, std.sort.asc(u64));
+        return alloc.dupe(u64, members.items) catch return error.OutOfMemory;
     }
 
     // ---- member-key dictionaries ---------------------------------------------
@@ -1859,8 +1957,12 @@ pub const Transaction = struct {
         if (self.created.contains(serial)) {
             _ = self.created.remove(serial);
             // Same rule as the typed delete: staged memberships of a
-            // created-then-deleted object are purged, never committed.
+            // created-then-deleted object are purged, never committed, and
+            // the serial is routed through the commit-time planner so
+            // same-tx referrers get full cascade/nullify/restrict
+            // semantics (zom_issues #1).
             staging.purgeStagedMemberAdds(self, serial);
+            try self.deleted.put(self.arena(), serial, {});
             return;
         }
         const r = try staging.resolveSerial(self, serial);
@@ -2275,6 +2377,13 @@ pub const Transaction = struct {
 
     // ---- commit -----------------------------------------------------------
 
+    /// Apply the transaction. Returns `Error!CommitResult`: OPTIMISTIC
+    /// CONFLICTS ARE VALUES (`.conflict` with kind/serial/expected/found),
+    /// deterministic rule violations are errors. Because the result is an
+    /// error union wrapping a result union, `switch (tx.commit())` does
+    /// not compile — bind first: `const r = tx.commit() catch |e| return e;`
+    /// then `switch (r)` (README "Practical notes"). Every conflict-returning
+    /// path rolls the storage transaction back before returning.
     pub fn commit(self: *Transaction) Error!CommitResult {
         try self.requireActive();
         const age_ms: u64 = @intCast(@max(

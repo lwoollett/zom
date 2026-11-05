@@ -40,6 +40,15 @@ var session: zom.Session = undefined;
 var dicts: [columns.len]zom.Oid = undefined;
 var next_pos: i64 = 1;
 
+// Concurrency contract (see README "Concurrency"): concurrent
+// `session.begin()` on one Session is runtime-safe (each transaction
+// gets a private snapshot connection and arena; commits serialise on
+// the database's writer mutex), but application-level read-modify-write
+// sequences — `next_pos`, find-then-move — are NOT protected by the
+// runtime. Mutating handlers serialise on this mutex; logical
+// invariants the runtime cannot see are the application's job.
+var write_mutex: zom.Mutex = .{};
+
 fn setupDatabase() !void {
     var tx = try session.begin(.read_write);
     defer tx.deinit();
@@ -174,13 +183,14 @@ fn respondStatus(conn: http.Conn, code: u16, msg: []const u8) !void {
 // API handlers
 // ---------------------------------------------------------------------------
 
-fn formValue(body: []const u8, key: []const u8) ?[]const u8 {
-    // Minimal application/x-www-form-urlencoded parsing.
+fn formValue(alloc: std.mem.Allocator, body: []const u8, key: []const u8) ?[]const u8 {
+    // Minimal application/x-www-form-urlencoded parsing; the decoded
+    // value lives in the per-request arena (freed with the connection).
     var it = std.mem.splitScalar(u8, body, '&');
     while (it.next()) |pair| {
         const eq_pos = std.mem.indexOfScalar(u8, pair, '=') orelse continue;
         if (std.mem.eql(u8, pair[0..eq_pos], key)) {
-            return urlDecodeAlloc(std.heap.page_allocator, pair[eq_pos + 1 ..]) catch null;
+            return urlDecodeAlloc(alloc, pair[eq_pos + 1 ..]) catch null;
         }
     }
     return null;
@@ -266,9 +276,12 @@ fn boardJson(alloc: std.mem.Allocator) ![]const u8 {
 }
 
 fn handleMove(conn: http.Conn, alloc: std.mem.Allocator, body: []const u8) !void {
-    const title = formValue(body, "title") orelse return respondStatus(conn, 400, "missing title");
-    const to = formValue(body, "to") orelse return respondStatus(conn, 400, "missing to");
+    const title = formValue(alloc, body, "title") orelse return respondStatus(conn, 400, "missing title");
+    const to = formValue(alloc, body, "to") orelse return respondStatus(conn, 400, "missing to");
     const to_idx = columnIndex(to) orelse return respondStatus(conn, 400, "unknown column");
+
+    write_mutex.lock();
+    defer write_mutex.unlock();
 
     var tx = try session.begin(.read_write);
     defer tx.deinit();
@@ -290,9 +303,12 @@ fn handleMove(conn: http.Conn, alloc: std.mem.Allocator, body: []const u8) !void
 }
 
 fn handleAdd(conn: http.Conn, alloc: std.mem.Allocator, body: []const u8) !void {
-    const title = formValue(body, "title") orelse return respondStatus(conn, 400, "missing title");
-    const column = formValue(body, "column") orelse return respondStatus(conn, 400, "missing column");
+    const title = formValue(alloc, body, "title") orelse return respondStatus(conn, 400, "missing title");
+    const column = formValue(alloc, body, "column") orelse return respondStatus(conn, 400, "missing column");
     const col_idx = columnIndex(column) orelse return respondStatus(conn, 400, "unknown column");
+
+    write_mutex.lock();
+    defer write_mutex.unlock();
 
     var tx = try session.begin(.read_write);
     defer tx.deinit();

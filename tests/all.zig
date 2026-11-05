@@ -18,6 +18,7 @@ comptime {
     _ = @import("remote_collections_test.zig");
     _ = @import("p3_test.zig");
     _ = @import("sequence_test.zig");
+    _ = @import("instance_scan_test.zig");
     _ = @import("remote_parity_test.zig");
     _ = @import("protocol_fuzz_test.zig");
 }

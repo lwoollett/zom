@@ -670,3 +670,15 @@ test "collectionFromSerial reconstructs typed handles without internals" {
         try std.testing.expectEqual(seq_serial, stored);
     }
 }
+
+test "process utilities: randomBelow bounds and sleepMs export" {
+    // zom_issues #4/#8: bounded draws and sleeping come from the module,
+    // not per-app extern re-declarations.
+    for ([_]u32{ 1, 2, 3, 7, 1 << 16, std.math.maxInt(u32) }) |n| {
+        var i: usize = 0;
+        while (i < 64) : (i += 1) {
+            try std.testing.expect(zom.randomBelow(n) < n);
+        }
+    }
+    zom.sleepMs(1); // returns promptly; exercised for coverage
+}

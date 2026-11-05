@@ -301,7 +301,8 @@ test "T-31 end-to-end: derived ids drive payload, inverse, and member-key reads"
         try std.testing.expectEqual(@as(u64, 1), try tx.inverseCount(studio, Tool, .backup));
         const member = blk: {
             var inv_it = try tx.inverseOf(studio, Tool, .studio);
-            break :blk inv_it.next() orelse return error.TestUnexpectedResult;
+            const e = inv_it.next() orelse return error.TestUnexpectedResult;
+            break :blk e.member;
         };
         try std.testing.expectEqual(tool_oid.serial, member.oid.serial);
 

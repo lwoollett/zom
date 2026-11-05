@@ -78,6 +78,10 @@ pub fn initOrRecover(db: *Database) Error!void {
             \\  serial INTEGER PRIMARY KEY,
             \\  version INTEGER NOT NULL
             \\);
+            \\CREATE TABLE class_instance_versions(
+            \\  class_id INTEGER PRIMARY KEY,
+            \\  version INTEGER NOT NULL
+            \\);
             \\CREATE TABLE migration_shadow(
             \\  serial INTEGER PRIMARY KEY,
             \\  payload BLOB NOT NULL,
@@ -202,6 +206,10 @@ pub fn initOrRecover(db: *Database) Error!void {
         \\CREATE INDEX IF NOT EXISTS reference_edges_by_target ON reference_edges(to_serial, relationship_id);
         \\CREATE TABLE IF NOT EXISTS ref_edge_versions(
         \\  serial INTEGER PRIMARY KEY,
+        \\  version INTEGER NOT NULL
+        \\);
+        \\CREATE TABLE IF NOT EXISTS class_instance_versions(
+        \\  class_id INTEGER PRIMARY KEY,
         \\  version INTEGER NOT NULL
         \\);
         \\CREATE TABLE IF NOT EXISTS migration_shadow(
@@ -336,4 +344,28 @@ pub fn fillRandomBytes(buf: []u8) void {
             }
         },
     }
+}
+
+extern fn arc4random_uniform(upper: u32) u32;
+
+/// Unbiased uniform draw from `[0, n)` — the bounded-integer companion to
+/// `fillRandomBytes` (shuffles, dice, sampling). `n` MUST be > 0.
+pub fn randomBelow(n: u32) u32 {
+    std.debug.assert(n > 0);
+    return switch (@import("builtin").os.tag) {
+        .macos, .freebsd, .netbsd, .openbsd, .dragonfly => arc4random_uniform(n),
+        // Rejection sampling over `fillRandomBytes`: reject the lowest
+        // `2^32 mod n` values so the accepted range is an exact multiple
+        // of `n` and `v % n` is unbiased (arc4random_uniform's method;
+        // `maxInt % n + 1` is `2^32 mod n` in u32 arithmetic).
+        else => blk: {
+            const threshold: u32 = std.math.maxInt(u32) % n + 1;
+            while (true) {
+                var b: [4]u8 = undefined;
+                fillRandomBytes(&b);
+                const v = std.mem.readInt(u32, &b, .little);
+                if (v >= threshold) break :blk v % n;
+            }
+        },
+    };
 }

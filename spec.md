@@ -156,7 +156,25 @@ Network failures may add failure modes, but MUST NOT silently weaken transaction
 
 A session MUST NOT implicitly mean an OS thread.
 
-Sessions and transactions MUST have documented thread-affinity or synchronisation rules. P0 transactions SHOULD be single-thread-affine.
+Sessions and transactions MUST have documented thread-affinity or
+synchronisation rules. P0 transactions SHOULD be single-thread-affine.
+
+zom's concrete contract (embedded slice):
+
+- One `Database` MAY be shared across threads; commits and serial /
+  auto-increment allocation serialise on the database's writer mutex.
+- `Session.begin` MAY be called concurrently from any number of threads
+  on one `Session`: each transaction opens a private snapshot connection
+  and arena and touches no mutable session state. Session-local
+  transient methods (`createTransient`, transient reads) are NOT
+  synchronised: use one session per thread for transients.
+- A `Transaction` (and any view, iterator, or slice it produced) is
+  single-thread-affine: it MUST NOT cross threads.
+- A `Session` / `Database` MUST NOT be destroyed while transactions
+  begun from it are live.
+- Application-level read-modify-write invariants across transactions are
+  NOT protected by the runtime: serialise them (a `zom.Mutex`) or rely on
+  optimistic conflicts and retry.
 
 ## Fundamental invariants
 
@@ -269,6 +287,29 @@ Persistent objects:
 - May reference persistent objects in the same database.
 - Are deleted explicitly or through configured ownership rules.
 - Are not deleted merely because they are unreachable from application variables.
+
+### Class-extent enumeration (`allInstances`)
+
+Enumerating the instances of a class MUST NOT require a member-key
+dictionary, collection, or any schema shape dictated by the query.
+
+`allInstances(T)` returns every live instance of `T` — including
+instances of REGISTERED subclasses (the base-typed extent) — in
+deterministic serial order, merged with the reading transaction's staged
+creations and minus its staged deletions. Unregistered subclasses are
+invisible to a base-typed extent.
+
+The read records a dependency on the class-extent version token of `T`
+(the committed value at the transaction's snapshot). Every commit that
+creates or deletes an instance of a class MUST bump that class's token
+AND every registered ancestor's token in the same commit; an unchanged
+token at validation time proves the extent unchanged. Concurrent
+instance creation/deletion conflicts the scanning transaction with
+`instance_conflict` (a VALUE, never an error). Updates that do not change
+membership MUST NOT bump the token.
+
+The wire surface mirrors this as `AllInstances` (class id in, serial list
+out) with the same server-side dependency recording.
 
 ### Process-local transients
 
@@ -950,6 +991,12 @@ Requirements:
 - No raw persistent entry pointers.
 - Defined behaviour after local mutation.
 
+Every membership iterator yields an ENTRY STRUCT with a `member` field
+holding a typed ref — sequence iterators add `position`, keyed iterators
+add `key`. No iterator yields a bare ref: one call convention for all
+membership iteration (`setIter`, `seqIter`, `dictIter`, `mkIter`,
+`inverseOf`, `allInstances`).
+
 P0 SHOULD invalidate an iterator when its transaction mutates the same collection.
 
 Server-side cursors MUST have time and resource limits.
@@ -1143,6 +1190,18 @@ Each strong relationship MUST define one of:
 P1 MUST maintain an indexed inventory of incoming strong references.
 
 Deletion MUST NOT require scanning the entire object database.
+
+Deletion policies apply uniformly to committed AND same-transaction
+state. Deleting an object created earlier in the same transaction routes
+the (never-persisted, still-burned) serial through the commit-time
+planner, so references from objects staged in that same transaction
+receive full policy semantics: cascade children are discarded with it,
+nullify children commit with cleared references, and restrict referrers
+fail the commit. A same-transaction cascade is transitive.
+
+Deletion policies are finalised at commit time (the planner runs inside
+the commit): read-your-writes inside the deleting transaction may still
+observe staged children until the commit applies.
 
 ### Ownership graph
 
@@ -1384,6 +1443,7 @@ GetCommitOutcome
 SubscribeChanges
 GetMetadata
 ExecuteRegisteredMethod
+AllInstances
 ```
 
 Remote transactions MUST have maximum lifetime, read-set size, staged-byte size, and cursor count.
@@ -1853,6 +1913,8 @@ These tests define release gates, not optional examples.
 | T-30 | Oversized cascade or remote request | Predictable resource-limit failure |
 | T-31 | Class with `auto_ids`: derive class/property/relationship ids, partial override, inheritance | Deterministic ids, overrides win, inherited ids retained; rename documented as schema change |
 | T-32 | Auto-increment property: per-owner + global scopes, abort/restart, explicit import | Monotone never-reused values; imports prime counters durably; later changes rejected as `AutoIdImmutable` |
+| T-33 | Class-extent scan (`allInstances`): base + subclass instances, read-your-writes, concurrent create/delete | Deterministic serial-order extent; concurrent membership changes conflict as `instance_conflict`; updates do not conflict |
+| T-34 | Delete a parent created in the same transaction (cascade / nullify / restrict children staged in that transaction) | Cascade children never commit; nullify children commit cleared; restrict rejects the commit |
 
 ### Generative testing
 

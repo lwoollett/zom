@@ -221,6 +221,40 @@ Two rules that are easy to miss:
   the same transaction is visible immediately, never served stale from
   the committed index.
 
+## Iterators: one entry shape
+
+Every membership iterator yields an entry struct whose `.member` is a
+typed ref — no bare-ref iterators, no per-API conventions:
+
+| Call | `it.next()` yields |
+|---|---|
+| `tx.allInstances(T)` | `?struct { member: Ref(T) }` |
+| `tx.inverseOf(target, S, .f)` / `tx.setIter(set)` | `?struct { member: Ref(T) }` |
+| `tx.seqIter(seq)` | `?struct { position: u64, member: Ref(T) }` |
+| `tx.dictIter(dict)` / `tx.mkIter(owner, S, .f)` | `?struct { key: K, member: Ref(T) }` |
+
+`allInstances(T)` enumerates the class extent (base class + registered
+subclasses, deterministic serial order, read-your-writes) with no
+member-key or collection in sight; concurrent instance creation/deletion
+conflicts the scanning transaction with `.instance_conflict`.
+
+## Concurrency (embedded)
+
+- One `Database` may be shared across threads; commits and serial /
+  auto-increment allocation serialise on the database's internal writer
+  mutex.
+- `session.begin(...)` is safe to call concurrently from many threads on
+  ONE `Session` — each transaction owns a private snapshot connection
+  and arena. Session-local transients (`createTransient` and friends)
+  are unsynchronized: use one session per thread if you use transients.
+- A `Transaction`, its iterators, and its slices are
+  **single-thread-affine** — never cross threads with them.
+- Don't `deinit` a `Session`/`Database` while its transactions are live.
+- The runtime does NOT protect application-level read-modify-write
+  invariants spanning transactions (e.g. `next_pos = max + 1`):
+  serialise them with a `zom.Mutex`, or lean on optimistic conflicts and
+  retry. See `examples/kanban-web` for the pattern.
+
 ## Practical notes & gotchas
 
 - **Clocks.** `zom.monotonicNanos()` for elapsed-time domains;
@@ -243,7 +277,15 @@ Two rules that are easy to miss:
   (`dupe`) anything that outlives it.
 - **Entropy.** `zom.fillRandomBytes(buf)` — platform-fallback crypto
   bytes; Zig 0.17 has no `std.crypto.random` without an `Io`, so get
-  yours here instead of re-declaring the externs.
+  yours here instead of re-declaring the externs. For bounded draws use
+  `zom.randomBelow(n)` (unbiased `[0, n)`; shuffles, dice, sampling).
+- **Sleeping.** `zom.sleepMs(ms)` — the libc `usleep` wrapper the
+  runtime itself uses; `std.Thread.sleep` does not exist in 0.17, so
+  don't re-declare the extern per app.
+- **`@intCast` into `anytype` parameters.** `tx.set(ref, .field,
+  @intCast(x))` cannot compile (an `anytype` parameter gives the cast no
+  result type). Write `@as(FieldType, @intCast(x))` — usually
+  `@as(i64, @intCast(x))` or `@as(u64, @intCast(x))`.
 - **Collection handles persist by serial.** Store the oid's serial
   (e.g. as an `i64` property) and reconstruct with
   `tx.collectionFromSerial(zom.SeqRef(T), serial)` — no internals.
@@ -259,6 +301,19 @@ Two rules that are easy to miss:
   const result = tx.commit(null) catch |err| return err;
   switch (result) { .committed => ..., .conflict => |c| ... }
   ```
+
+  The embedded `tx.commit()` has the same shape (`Error!CommitResult`):
+  `switch (try tx.commit())` works when conflicts propagate as errors,
+  but handling a conflict VALUE requires binding first. Conflicts are
+  values by design — they are expected outcomes with structured
+  payloads (kind / serial / expected / found), not exceptional control
+  flow, so every `catch {}` that silently discards one is a bug.
+- **Deleting a created object runs the full planner at commit.** Create,
+  create children, delete the parent in one transaction: cascade
+  children are discarded with it, nullify children commit cleared,
+  restrict referrers reject the commit (T-34). The serial is burned;
+  read-your-writes may still show staged children until the commit —
+  the planner finalises inside `commit()`.
 
 - **`Server.stop()` waits for clients.** Every connected `zom.Client`
   must be `close()`d before `stop()` returns — the server waits for all

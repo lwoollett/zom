@@ -258,6 +258,12 @@ pub fn dispatch(state: *Server.ConnState, hdr: protocol.RequestHeader, dec: *pro
             const members = try tx.inverseOfRaw(target, rel_id, a);
             try encodeSerialList(enc, a, members);
         },
+        .all_instances => {
+            const tx = try txnFor(state, try dec.u64v());
+            const class_id = try dec.u64v();
+            const serials = try tx.allInstancesRaw(class_id, a);
+            try encodeSerialList(enc, a, serials);
+        },
         .mk_entries => {
             const tx = try txnFor(state, try dec.u64v());
             const rel_id = try dec.u32v();

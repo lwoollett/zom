@@ -120,8 +120,8 @@ test "set: add, contains, count, iterate, remove, persist" {
         const first = it.next().?;
         const second = it.next().?;
         try std.testing.expect(it.next() == null);
-        try std.testing.expectEqual(o1.oid.serial, first.oid.serial);
-        try std.testing.expectEqual(o2.oid.serial, second.oid.serial);
+        try std.testing.expectEqual(o1.oid.serial, first.member.oid.serial);
+        try std.testing.expectEqual(o2.oid.serial, second.member.oid.serial);
 
         _ = try expectCommitted(try tx.commit());
     }
@@ -137,9 +137,9 @@ test "set: add, contains, count, iterate, remove, persist" {
         try std.testing.expectEqual(@as(u64, 2), try tx.setCount(set));
         var it = try tx.setIter(set);
         const first = it.next().?;
-        try std.testing.expectEqual(@as(i64, 1), try tx.get(first, .order_number));
+        try std.testing.expectEqual(@as(i64, 1), try tx.get(first.member, .order_number));
         const second = it.next().?;
-        try std.testing.expectEqual(@as(i64, 2), try tx.get(second, .order_number));
+        try std.testing.expectEqual(@as(i64, 2), try tx.get(second.member, .order_number));
         try std.testing.expect(it.next() == null);
     }
 }
@@ -474,7 +474,7 @@ test "deleting a member removes its collection memberships" {
         const set = zom.SetRef(Customer).fromOid(set_oid);
         try std.testing.expectEqual(@as(u64, 1), try tx.setCount(set));
         var it = try tx.setIter(set);
-        try std.testing.expectEqual(b_oid.serial, it.next().?.oid.serial);
+        try std.testing.expectEqual(b_oid.serial, it.next().?.member.oid.serial);
         try std.testing.expect(it.next() == null);
     }
 }

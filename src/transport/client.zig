@@ -466,6 +466,25 @@ pub const Client = struct {
             return out;
         }
 
+        /// Class-extent scan (spec "Read set": enumerate class): every
+        /// live instance of the class and its registered subclasses, in
+        /// serial order, reflecting this transaction's staged state.
+        /// Records a class-extent dependency server-side; concurrent
+        /// instance creations/deletions surface as `.instance_conflict`
+        /// at commit.
+        pub fn allInstances(self: RemoteTxn, class_id: u64) ![]u64 {
+            const a = self.client.arena_state.allocator();
+            var enc = protocol.Encoder.init();
+            try enc.u64v(a, self.txn_id);
+            try enc.u64v(a, class_id);
+            const body = try self.client.request(.all_instances, enc.buf.items);
+            var dec = protocol.Decoder.init(body);
+            const count = try dec.u32v();
+            const out = try a.alloc(u64, count);
+            for (out) |*m| m.* = try dec.u64v();
+            return out;
+        }
+
         pub fn mkEntries(self: RemoteTxn, rel_id: u32, owner: u64) ![]RawEntry {
             const a = self.client.arena_state.allocator();
             var enc = protocol.Encoder.init();

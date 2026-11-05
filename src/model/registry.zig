@@ -239,6 +239,21 @@ pub const Registry = struct {
         return false;
     }
 
+    /// The registered class-extent id set for `ancestor_id`: the class
+    /// itself plus every registered subclass (class-extent scans — spec
+    /// "Read set": enumerate class). Caller owns the returned slice.
+    /// Unregistered classes appear only when another registered class
+    /// names them as an ancestor.
+    pub fn descendantsOf(self: *const Registry, ancestor_id: u64, alloc: std.mem.Allocator) std.mem.Allocator.Error![]u64 {
+        var out: std.ArrayList(u64) = .empty;
+        errdefer out.deinit(alloc);
+        var it = self.by_class.iterator();
+        while (it.next()) |e| {
+            if (self.isSubclassOf(e.key_ptr.*, ancestor_id)) try out.append(alloc, e.key_ptr.*);
+        }
+        return out.toOwnedSlice(alloc);
+    }
+
     /// Define (or redefine) a dynamic property descriptor. Applications
     /// re-declare descriptors at startup alongside registerClass; VALUES
     /// persist in object payloads across restarts.

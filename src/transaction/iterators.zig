@@ -10,13 +10,19 @@ pub fn SetIterator(comptime T: type) type {
         i: usize = 0,
 
         const Self = @This();
-        pub const Element = ids.Ref(T);
+        pub const Entry = struct { member: ids.Ref(T) };
+        pub const Element = Entry;
 
-        pub fn next(self: *Self) ?ids.Ref(T) {
+        /// Unified iterator shape (spec "Iterators"): every membership
+        /// iterator yields an entry struct with a `.member` field —
+        /// `seqIter` adds `.position`, `dictIter`/`mkIter` add `.key`.
+        pub fn next(self: *Self) ?Entry {
             if (self.i >= self.members.len) return null;
-            const r = ids.Ref(T).fromOid(.{ .database_id = self.db_id, .serial = self.members[self.i] });
+            const e = Entry{
+                .member = ids.Ref(T).fromOid(.{ .database_id = self.db_id, .serial = self.members[self.i] }),
+            };
             self.i += 1;
-            return r;
+            return e;
         }
     };
 }
