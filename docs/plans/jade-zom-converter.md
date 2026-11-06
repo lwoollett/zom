@@ -235,7 +235,17 @@ each JADE seed method (stub, hand-filled), and S4.6 is optional.
   ratingByUser/time utils), schema-faithful field names (speaker_*,
   agenda_title, user_account on RatingInfo), and Time/TimeStamp
   blessed scalars wrap at call sites (`.{ .millis = ... }`). Remaining:
-  JadeStudio ×2 at their regenerations.
+  JadeStudio ×2 — **scoped as the next arc: the multi-schema case**.
+  The hand models merge JadeStudioModelSchema (TAF framework + 4
+  domain classes: User, Album, Photo + JadeStudioRootObject) and
+  JadeStudioOrbSchema (routes + Controller/HomeController — the
+  controller there is `HomeController`, NOT `ModelController`).
+  Needs converter support for multi-schema emit: merge IRs (union
+  classes, single synthetic Root keyed by the ORB schema's
+  controller, cross-schema refs resolve, class-name collision =
+  error unless identical), then the usual regeneration arc (TAF
+  glue stays app-side — zom transactions replace it wholesale, per
+  the hand port's header notes).
 
   | scm | ir hash | classes | routes | first golden diff |
   | --- | --- | --- | --- | --- |
