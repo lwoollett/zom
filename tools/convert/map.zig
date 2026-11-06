@@ -227,6 +227,13 @@ pub const DictInfo = struct {
     controller_owned: bool,
 };
 
+pub const DictView = struct {
+    class: *const ir.Class,
+    elem: []const u8,
+    keys: []const []const u8,
+    where_pred: []const u8,
+};
+
 pub const Analysis = struct {
     alloc: std.mem.Allocator,
     schema: *const ir.Schema,
@@ -240,6 +247,10 @@ pub const Analysis = struct {
     /// schema-derived fields (port-added state the JADE schema lacks —
     /// timers, turn tracking).
     overlay_fields: std.StringHashMapUnmanaged([]const []const u8) = .empty,
+    /// Controller attr-keyed dicts whose key is a blessed scalar (not
+    /// member-key material): they emit sorted-iteration helpers
+    /// (`<name>(tx, root, alloc)`) instead of mkGet lookups.
+    sorted_key_dicts: std.ArrayListUnmanaged(DictView) = .empty,
 
     pub fn roleOf(self: *const Analysis, c: *const ir.Class) Role {
         for (self.schema.classes, self.roles) |*cc, r| {
