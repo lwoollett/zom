@@ -225,7 +225,7 @@ pub fn dispatch(state: *Server.ConnState, hdr: protocol.RequestHeader, dec: *pro
         },
         .set_members => {
             const tx = try txnFor(state, try dec.u64v());
-            const members = try tx.setCountRaw(try dec.u64v(), a);
+            const members = try tx.setMembersRaw(try dec.u64v(), a);
             try encodeSerialList(enc, a, members);
         },
         .dict_put => {

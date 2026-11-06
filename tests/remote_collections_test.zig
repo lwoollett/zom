@@ -272,6 +272,21 @@ test "subscription: long-poll delivers commits made by another client" {
     }
 }
 
+test "remote createDict: bad key kind surfaces as InvalidArgument" {
+    var env = try Env.init();
+    defer env.deinit();
+    const c = try env.client();
+    defer c.close();
+
+    const tx = try c.begin(.read_write);
+    defer tx.abort() catch {};
+
+    // The server maps the embedded error through its wire category and the
+    // client raises the symmetric error — never folded into storage_error.
+    try std.testing.expectError(error.InvalidArgument, tx.createDict(9202, 0, true));
+    try std.testing.expectError(error.InvalidArgument, tx.createDict(9202, 4, true));
+}
+
 // ---- helpers --------------------------------------------------------------
 
 fn encodeCustomer(alloc: std.mem.Allocator, name: []const u8, credit: i64) ![]const u8 {

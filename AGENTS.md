@@ -97,10 +97,12 @@ loudly.
 
 ## Extension procedure (per capability)
 
-1. **Storage first** — add tables to BOTH schema sites in
-   `src/runtime/schema.zig`'s `initOrRecover` (fresh-create block and the
-   idempotent recovery block). Column additions go through a
-   `pragma_table_info` check + `ALTER`.
+1. **Storage first** — append an entry to the `schema_ddl` list in
+   `src/runtime/schema.zig`: the fresh-create DDL and the idempotent
+   `IF NOT EXISTS` recovery DDL are both GENERATED from that single
+   list (mark an entry `.fresh_only = true` only if it must not be
+   created on reopen, like `meta`/`objects`/`commit_outcomes`). Column
+   additions go through a `pragma_table_info` check + `ALTER`.
 2. **Transaction layer** — the layer is split across
    `src/transaction/`: the public API and typed methods live on
    `Transaction` in `transaction.zig`; shared value/staging types in

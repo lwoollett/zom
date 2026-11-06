@@ -84,6 +84,7 @@ pub const ErrorCode = enum(u16) {
     immutable_violation = 25,
     auto_id_scope_required = 26,
     auto_id_immutable = 27,
+    invalid_argument = 28,
 };
 
 /// Map an embedded-runtime error to its wire category.
@@ -91,6 +92,7 @@ pub fn codeFor(err: anyerror) ErrorCode {
     return switch (err) {
         error.NotFound => .not_found,
         error.ClassMismatch => .class_mismatch,
+        error.InvalidArgument => .invalid_argument,
         error.SchemaMismatch => .schema_mismatch,
         error.TransactionClosed => .transaction_closed,
         error.WriteToReadOnly => .write_to_read_only,
@@ -126,6 +128,7 @@ pub fn errorFor(code: ErrorCode) anyerror {
         .ok => error.Unexpected,
         .not_found => error.NotFound,
         .class_mismatch => error.ClassMismatch,
+        .invalid_argument => error.InvalidArgument,
         .schema_mismatch => error.SchemaMismatch,
         .transaction_closed => error.TransactionClosed,
         .write_to_read_only => error.WriteToReadOnly,
