@@ -156,6 +156,68 @@ pub const Schema = struct {
     sources: []const Source = &.{},
 };
 
+/// F4 (multi-schema emit): merge two parsed schemas into one. Framework
+////builtin class shadows (each schema re-exports the JADE stdlib) dedupe
+/// silently; a DOMAIN-name collision is a hard error — the tool must
+/// never silently drop a class. Everything else unions in order (a then
+/// b), so emission stays deterministic.
+pub fn merge(alloc: std.mem.Allocator, a: Schema, b: Schema) !Schema {
+    var classes: std.ArrayListUnmanaged(Class) = .empty;
+    try classes.appendSlice(alloc, a.classes);
+    var seen: std.StringHashMapUnmanaged(usize) = .empty;
+    for (a.classes, 0..) |*c, i| {
+        try seen.put(alloc, c.name, i);
+    }
+    for (b.classes) |*c| {
+        if (seen.get(c.name)) |ai| {
+            // Existing class with this name: allow only if BOTH are
+            // non-domain (framework shadows re-imported by the second
+            // schema). A domain collision is ambiguous app content.
+            const a_domain = a.classes[ai].attrs.len > 0 or a.classes[ai].refs.len > 0;
+            const b_domain = c.attrs.len > 0 or c.refs.len > 0;
+            if (a_domain and b_domain) return error.DomainClassCollision;
+            continue;
+        }
+        try classes.append(alloc, c.*);
+        try seen.put(alloc, c.name, classes.items.len - 1);
+    }
+
+    var inverses: std.ArrayListUnmanaged(Inverse) = .empty;
+    try inverses.appendSlice(alloc, a.inverses);
+    try inverses.appendSlice(alloc, b.inverses);
+    var routes: std.ArrayListUnmanaged(Route) = .empty;
+    try routes.appendSlice(alloc, a.routes);
+    try routes.appendSlice(alloc, b.routes);
+    var templates: std.ArrayListUnmanaged(Template) = .empty;
+    try templates.appendSlice(alloc, a.templates);
+    try templates.appendSlice(alloc, b.templates);
+    var vdirs: std.ArrayListUnmanaged(VirtualDir) = .empty;
+    try vdirs.appendSlice(alloc, a.virtual_dirs);
+    try vdirs.appendSlice(alloc, b.virtual_dirs);
+    var sources: std.ArrayListUnmanaged(Source) = .empty;
+    try sources.appendSlice(alloc, a.sources);
+    try sources.appendSlice(alloc, b.sources);
+    var consts: std.ArrayListUnmanaged(Const) = .empty;
+    try consts.appendSlice(alloc, a.consts);
+    try consts.appendSlice(alloc, b.consts);
+
+    return .{
+        .jade_version = if (a.jade_version.len > 0) a.jade_version else b.jade_version,
+        .name = if (a.name.len > 0) a.name else b.name,
+        .parent_schema = a.parent_schema,
+        .locale = a.locale,
+        .imports = a.imports,
+        .interfaces = a.interfaces,
+        .classes = try classes.toOwnedSlice(alloc),
+        .consts = try consts.toOwnedSlice(alloc),
+        .inverses = try inverses.toOwnedSlice(alloc),
+        .routes = try routes.toOwnedSlice(alloc),
+        .templates = try templates.toOwnedSlice(alloc),
+        .virtual_dirs = try vdirs.toOwnedSlice(alloc),
+        .sources = try sources.toOwnedSlice(alloc),
+    };
+}
+
 // ---------------------------------------------------------------------------
 // Canonical JSON dump (stable order, no timestamps — byte-reproducible).
 // Wire form avoids Zig enums/unions in JSON: enums become strings, the

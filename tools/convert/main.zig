@@ -105,6 +105,7 @@ fn run(
         var overlay_path: ?[]const u8 = null;
         var scm: ?[]const u8 = null;
         var skip: ?[]const u8 = null;
+        var extra_positionals: std.ArrayListUnmanaged([]const u8) = .empty;
         for (args) |a| {
             if (skip) |flag| {
                 if (std.mem.eql(u8, flag, "--out")) out_path = a;
@@ -116,11 +117,26 @@ fn run(
                 skip = a;
                 continue;
             }
-            scm = a;
+            if (scm == null) {
+                scm = a;
+            } else {
+                try extra_positionals.append(arena, a);
+            }
         }
-        if (scm == null) return usageErr(err_out);
-        const src = try readFileAlloc(arena, io, scm.?);
-        const schema = parse.parse(arena, scm.?, src) catch |e| return parseFail(err_out, e);
+        var scm_list: std.ArrayListUnmanaged([]const u8) = .empty;
+        if (scm) |x| try scm_list.append(arena, x);
+        // extra positionals beyond the first are F4 multi-schema inputs
+        for (extra_positionals.items) |x| try scm_list.append(arena, x);
+        if (scm_list.items.len == 0) return usageErr(err_out);
+        var schema = parse.parse(arena, scm_list.items[0], try readFileAlloc(arena, io, scm_list.items[0])) catch |e| return parseFail(err_out, e);
+        for (scm_list.items[1..]) |p| {
+            const next = parse.parse(arena, p, try readFileAlloc(arena, io, p)) catch |e| return parseFail(err_out, e);
+            schema = ir.merge(arena, schema, next) catch {
+                try err_out.print("domain class name collision merging {s}\n", .{p});
+                try err_out.flush();
+                return error.Usage;
+            };
+        }
         var analysis = try map.analyze(arena, &schema);
         if (overlay_path) |op| {
             const overlay_src = readFileAlloc(arena, io, op) catch {
@@ -250,7 +266,12 @@ const goldens = [_]struct { scm_stem: []const u8, app: []const u8 }{
     .{ .scm_stem = "DealerSchema", .app = "dealer" },
     .{ .scm_stem = "JvsCutSchema", .app = "jvsummit" },
     .{ .scm_stem = "JadeStudioModelSchema", .app = "jadestudio" },
-    .{ .scm_stem = "JadeStudioOrbSchema", .app = "jadestudio" },
+};
+
+/// F4 multi-schema goldens: the app's models come from MERGING the
+/// listed schemas (first is primary). Unlisted siblings are subsumed.
+const merged_goldens = [_]struct { primary_stem: []const u8, siblings: []const []const u8, app: []const u8 }{
+    .{ .primary_stem = "JadeStudioModelSchema", .siblings = &.{"JadeStudioOrbSchema"}, .app = "jadestudio" },
 };
 
 fn goldenAppFor(stem: []const u8) ?[]const u8 {
@@ -278,12 +299,42 @@ fn corpus(
 
     for (paths.items) |path| {
         const src = try readFileAlloc(arena, io, path);
-        const schema = parse.parse(arena, path, src) catch {
+        var schema = parse.parse(arena, path, src) catch {
             try err_out.print("FAIL {s}: {s}\n", .{ path, parse.last_error });
             try err_out.flush();
             return error.ParseFailed;
         };
+        // F4: merged goldens pull in their sibling schemas (same dir).
+        const stem_m = fileStem(path);
+        for (merged_goldens) |mg| {
+            if (!std.mem.eql(u8, mg.primary_stem, stem_m)) continue;
+            for (mg.siblings) |sib| {
+                var found: ?[]const u8 = null;
+                for (paths.items) |p2| {
+                    if (std.mem.eql(u8, fileStem(p2), sib)) found = p2;
+                }
+                const sib_path = found orelse continue;
+                const next = parse.parse(arena, sib_path, try readFileAlloc(arena, io, sib_path)) catch {
+                    try err_out.print("FAIL sibling {s}\n", .{sib_path});
+                    try err_out.flush();
+                    return error.ParseFailed;
+                };
+                schema = try ir.merge(arena, schema, next);
+            }
+        }
         var analysis = try map.analyze(arena, &schema);
+        const stem0 = fileStem(path);
+        if (golden_root) |gr0| {
+            if (goldenAppFor(stem0)) |app0| {
+                const op = std.fmt.allocPrintSentinel(arena, "{s}/{s}/convert.overlay", .{ gr0, app0 }, 0) catch null;
+                if (op) |opp| {
+                    if (std.Io.Dir.cwd().access(io, opp, .{})) |_| {
+                        const overlay_src = readFileAlloc(arena, io, opp) catch null;
+                        if (overlay_src) |osrc| try emit.applyOverlay(arena, &analysis, osrc);
+                    } else |_| {}
+                }
+            }
+        }
         const text = try emit.emitModels(arena, &analysis);
         const h = try ir.hash(arena, &schema);
 
