@@ -13,6 +13,7 @@
 
 const std = @import("std");
 const ids = @import("ids.zig");
+const scalars = @import("scalars.zig");
 const schema = @import("schema.zig");
 
 pub const Tag = enum(u8) {
@@ -23,6 +24,11 @@ pub const Tag = enum(u8) {
     float = 4,
     string = 5,
     reference = 6,
+    /// S4.3 blessed scalars: 8-byte little-endian units / epoch-ms.
+    decimal = 7,
+    date = 8,
+    time = 9,
+    timestamp = 10,
 };
 
 pub const Error = error{
@@ -85,7 +91,20 @@ pub fn encodePropertyParts(comptime FT: type, value: FT, alloc: std.mem.Allocato
     if (FT == []const u8) {
         return .{ .tag = .string, .value = value };
     }
-    if (comptime ids.isRefType(FT)) {
+    if (FT == scalars.Decimal) {
+        var raw: [8]u8 = undefined;
+        std.mem.writeInt(u64, &raw, @bitCast(value.units), .little);
+        return .{ .tag = .decimal, .value = try alloc.dupe(u8, &raw) };
+    }
+    if (FT == scalars.Date or FT == scalars.Time or FT == scalars.TimeStamp) {
+        var raw: [8]u8 = undefined;
+        std.mem.writeInt(u64, &raw, @bitCast(value.millis), .little);
+        return .{
+            .tag = if (FT == scalars.Date) .date else if (FT == scalars.Time) .time else .timestamp,
+            .value = try alloc.dupe(u8, &raw),
+        };
+    }
+    if (comptime (ids.isRefType(FT) or ids.isCollectionRefType(FT))) {
         var raw: [24]u8 = undefined;
         @memcpy(raw[0..16], &value.oid.database_id);
         std.mem.writeInt(u64, raw[16..24], value.oid.serial, .little);
@@ -118,7 +137,17 @@ fn encodeValue(comptime FT: type, v: FT, alloc: std.mem.Allocator, out: *std.Arr
         try appendTag(out, alloc, .string);
         try appendU32(out, alloc, @intCast(v.len));
         try append(out, alloc, v);
-    } else if (comptime ids.isRefType(FT)) {
+    } else if (FT == scalars.Decimal) {
+        try appendTag(out, alloc, .decimal);
+        var b: [8]u8 = undefined;
+        std.mem.writeInt(u64, &b, @bitCast(v.units), .little);
+        try append(out, alloc, &b);
+    } else if (FT == scalars.Date or FT == scalars.Time or FT == scalars.TimeStamp) {
+        try appendTag(out, alloc, if (FT == scalars.Date) .date else if (FT == scalars.Time) .time else .timestamp);
+        var b: [8]u8 = undefined;
+        std.mem.writeInt(u64, &b, @bitCast(v.millis), .little);
+        try append(out, alloc, &b);
+    } else if (comptime (ids.isRefType(FT) or ids.isCollectionRefType(FT))) {
         try appendTag(out, alloc, .reference);
         try append(out, alloc, &v.oid.database_id);
         var b: [8]u8 = undefined;
@@ -222,12 +251,28 @@ fn decodeValue(comptime FT: type, tag: Tag, cur: *Cursor, alloc: std.mem.Allocat
             return @constCast(try alloc.dupe(u8, bytes));
         },
         .reference => {
-            if (comptime !ids.isRefType(FT)) return error.CorruptionDetected;
+            if (comptime !ids.isRefType(FT) and !ids.isCollectionRefType(FT)) return error.CorruptionDetected;
             var oid: ids.Oid = undefined;
             const db_bytes = try cur.takeSlice(16);
             @memcpy(&oid.database_id, db_bytes);
             oid.serial = try cur.takeU64();
             return FT{ .oid = oid };
+        },
+        .decimal => {
+            if (FT != scalars.Decimal) return error.CorruptionDetected;
+            return scalars.Decimal{ .units = @bitCast(try cur.takeU64()) };
+        },
+        .date => {
+            if (FT != scalars.Date) return error.CorruptionDetected;
+            return scalars.Date{ .millis = @bitCast(try cur.takeU64()) };
+        },
+        .time => {
+            if (FT != scalars.Time) return error.CorruptionDetected;
+            return scalars.Time{ .millis = @bitCast(try cur.takeU64()) };
+        },
+        .timestamp => {
+            if (FT != scalars.TimeStamp) return error.CorruptionDetected;
+            return scalars.TimeStamp{ .millis = @bitCast(try cur.takeU64()) };
         },
         .null => return error.CorruptionDetected, // non-optional field encoded null
     }
@@ -243,6 +288,7 @@ fn skipValue(tag: Tag, cur: *Cursor) Error!void {
             _ = try cur.takeSlice(len);
         },
         .reference => _ = try cur.takeSlice(24),
+        .decimal, .date, .time, .timestamp => _ = try cur.takeU64(),
     }
 }
 
@@ -377,7 +423,7 @@ const Cursor = struct {
 
     fn takeTag(self: *Cursor) Error!Tag {
         const b = try self.takeByte();
-        if (b > @backingInt(Tag.reference)) return error.CorruptionDetected;
+        if (b > @backingInt(Tag.timestamp)) return error.CorruptionDetected;
         return @fromBackingInt(@intCast(b));
     }
 };

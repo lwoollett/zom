@@ -103,6 +103,10 @@ loudly.
    list (mark an entry `.fresh_only = true` only if it must not be
    created on reopen, like `meta`/`objects`/`commit_outcomes`). Column
    additions go through a `pragma_table_info` check + `ALTER`.
+   ORDERING TRAP: recovery DDL runs BEFORE column migrations — a new
+   index on a to-be-ALTERed column fails every legacy reopen. Make
+   such index entries `.fresh_only = true` and create them inside the
+   migration, after the ALTERs (the `collections_owner` precedent).
 2. **Transaction layer** — the layer is split across
    `src/transaction/`: the public API and typed methods live on
    `Transaction` in `transaction.zig`; shared value/staging types in

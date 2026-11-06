@@ -444,6 +444,33 @@ P0 value kinds SHOULD include:
 
 Collection properties refer to managed collection objects rather than embedding an unbounded array in the owner record.
 
+### Blessed scalar kinds (S4.3)
+
+Fixed-point decimals and civil time are codec-native property kinds with
+ONE canonical mapping for JADE ports:
+
+- `zom.Decimal` — `units: i64` in the declaration's scale (a per-field
+  convention, documented at the field; `Decimal[3,1]` stores tenths).
+  Formatting is explicit-scale (`format(2, buf)` → "N.nn", truncation
+  semantics).
+- `zom.Date` / `zom.Time` / `zom.TimeStamp` — `millis: i64` (UTC
+  midnight of the date / ms since UTC midnight / epoch ms) with
+  ISO-formatting helpers.
+
+Codec tags `decimal=7, date=8, time=9, timestamp=10` (8-byte
+little-endian payloads); dynamic properties carry kinds 6–9 over the
+wire (protocol v4). These kinds are NOT eligible as member-key or
+collection-key fields (keys stay i64/u64/text/ref-serial).
+
+### In-place sequence operations (S4.4)
+
+`seqSetAt(seq, position, member)` replaces the member at a position and
+`seqSwap(seq, a, b)` exchanges two positions — constant staged-op
+count, no shifting of other entries (the dealer rebuild-shuffle becomes
+a fallback pattern). Raw variants carry the wire ops `seq_set_at=38`
+and `seq_swap=39` (protocol v4). Insert/remove keep their shifting
+semantics and linear staged-op cost.
+
 ### Compile-time and runtime metadata
 
 Generated Zig APIs MAY use compile-time reflection. Runtime metadata MUST be an ordinary data representation that inspectors, migration tools, and servers can read without recovering Zig compiler types.
@@ -1091,6 +1118,33 @@ A -> B -> C
 
 must not leave stale membership in B.
 
+
+
+### Compound member keys and reference keys (S4.2)
+
+A relationship's member key may declare an ORDERED field list —
+`.member_key = .{ .fields = &.{ .status, .name }, .unique = ... }` —
+and key fields may be non-optional `Ref(T)` fields (encoded as the
+member serial, unsigned order). `.field` remains single-field sugar.
+
+Canonical compound encoding: components concatenate in declaration
+order; i64/u64/ref-serial components are 8-byte big-endian, `[]const u8`
+components are a u32-LE length frame followed by the bytes. The
+encoding is reversible (`mkIter` yields tuple keys) and deterministic;
+note the ordering is LENGTH-then-content per string component, not pure
+content order. Single-field string keys keep their historical RAW byte
+encoding (index compatibility).
+
+Lookups pass a positional tuple in declaration order
+(`tx.mkGet(owner, T, .rel, .{ user, status })`); uniqueness compares the
+full composite blob (existing machinery). The certifier reproduces
+composite keys from payloads in both directions, as for single keys.
+
+A corpus pattern worth naming: JADE compound dictionaries whose FIRST
+key is the owning relationship collapse to a member key on that
+relationship keyed by the REMAINING fields (requires ref keys) — the
+converter maps them this way.
+
 ## Member-key maintenance
 
 A member-key dictionary derives keys from registered member properties.
@@ -1231,6 +1285,38 @@ Deleting a member MUST remove its maintained memberships.
 Deleting an owner MUST remove or delete its owned collection objects according to metadata.
 
 Empty collections MAY remain until their owner is deleted.
+
+### Owned collections (collection-valued properties)
+
+A collection-valued property is a struct field typed `?SeqRef(T)`,
+`?SetRef(T)`, or `?DictRef(T, K)` (optional or not). The payload
+encoding is byte-identical to a reference (database id + serial); the
+DECLARED field type carries the ownership semantics. Such a property is
+an OWNERSHIP link, not a relationship: no reference edge, no inverse,
+no member-key interaction, no `.on_delete` policy of its own.
+
+The ownership principle: an owned collection's lifetime is bound to a
+non-null property value.
+
+- Attaching (`tx.set(owner, .p, coll)`) validates at commit — inside
+  the write transaction, on the final staged payload — that the target
+  exists, matches the declared element class and key kind, and is not
+  owned by a different owner property. Violations are deterministic
+  errors (`InvalidReference`, `CollectionAlreadyOwned`), not conflicts.
+- Deleting the owner (directly, by cascade, or created-then-deleted in
+  one transaction) deletes the owned collection object and its entries
+  in the same commit. MEMBERS ARE NEVER deleted — member lifetimes ride
+  their own relationships.
+- Replacing or nulling the property deletes the previously owned
+  collection at commit. Values displaced mid-transaction (attached and
+  replaced before commit) die equally: their deaths are recorded at the
+  mutation site, never inferred from committed payloads alone.
+- Ownership is exclusive: handover requires two commits (detach, then
+  attach the freed collection).
+- The `collections` owner columns (`owner_serial`, `owner_property_id`;
+  0/0 = unowned) are authoritative; the certifier verifies agreement in
+  BOTH directions with owner payloads. A mid-transaction frozen owner
+  still cannot be deleted, transitively protecting its collections.
 
 ### Garbage collection
 

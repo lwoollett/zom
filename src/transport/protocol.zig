@@ -11,7 +11,10 @@ const std = @import("std");
 /// 3: `all_instances` (class-extent scan) and the `instance_conflict`
 /// conflict kind; version 2 added `create_object` assigned auto-increment
 /// pairs and the auto-id error categories.
-pub const protocol_version: u32 = 3;
+/// v4: `create_collection` gains kind=2 (sequence) — owned-collection
+/// properties (S4.1). Old servers silently route unknown kinds to the
+/// dict branch, so the bump gates v4 clients away from v3 servers.
+pub const protocol_version: u32 = 4;
 pub const max_frame_len: u32 = 1 << 20;
 
 pub const Op = enum(u16) {
@@ -52,6 +55,9 @@ pub const Op = enum(u16) {
     ack_outbox = 35,
     allocate_ids = 36,
     all_instances = 37,
+    /// S4.4 in-place sequence ops (protocol v4).
+    seq_set_at = 38,
+    seq_swap = 39,
 };
 
 /// Stable error categories (spec.md "Error model"). Values never change.

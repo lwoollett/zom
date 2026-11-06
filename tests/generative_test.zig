@@ -9,15 +9,19 @@
 const std = @import("std");
 const zom = @import("zom");
 const Ref = zom.Ref;
+const SeqRef = zom.SeqRef;
 
 const Customer = struct {
     pub const zom = .{
         .class_id = 6001,
         .layout_version = 1,
-        .property_ids = .{ .name = 1, .credit_limit = 2 },
+        .property_ids = .{ .name = 1, .credit_limit = 2, .log = 3 },
     };
     name: []const u8,
     credit_limit: i64,
+    /// Owned seq (S4.1): the model exercises attach/replace/detach
+    /// and the owner-death cascade.
+    log: ?SeqRef(Customer) = null,
 };
 
 /// Auto-increment coverage (spec "Auto-increment properties"): `number`
@@ -33,7 +37,7 @@ const Ticket = struct {
     number: i64 = 0,
 };
 
-const OpKind = enum { create, create_ticket, set_credit, delete, set_add, set_remove, dict_put, dict_remove, set_root, remove_root };
+const OpKind = enum { create, create_ticket, set_credit, delete, set_add, set_remove, dict_put, dict_remove, set_root, remove_root, attach_log, detach_log };
 
 const Op = struct {
     kind: OpKind,
@@ -42,6 +46,9 @@ const Op = struct {
     credit: i64 = 0,
     key: i64 = 0,
     root_idx: u2 = 0,
+    /// attach_log members (k ≤ 2): members appended to the new seq.
+    member_a: u64 = 0,
+    member_b: u64 = 0,
 };
 
 const Model = struct {
@@ -57,6 +64,12 @@ const Model = struct {
     /// Predicts the runtime's global counter INCLUDING burned values
     /// (aborted creates advance it too — never-reuse semantics).
     auto_next: u64 = 1,
+    /// Owned-collection model (S4.1): owner -> seq serial, seq -> length,
+    /// and seqs whose death the runtime must prove (owner delete /
+    /// replace / detach).
+    owned_log: std.AutoHashMapUnmanaged(u64, u64) = .empty,
+    seq_members: std.AutoHashMapUnmanaged(u64, std.ArrayListUnmanaged(u64)) = .empty,
+    dead_seqs: std.ArrayList(u64) = .empty,
 
     /// Replay one committed operation (sequential replay is equivalent to
     /// the runtime's coalesced final-state semantics).
@@ -75,6 +88,8 @@ const Model = struct {
             .delete => {
                 _ = self.live.remove(op.serial);
                 _ = self.tickets.remove(op.serial);
+                self.memberDeleted(op.serial);
+                try self.killOwned(op.serial);
                 _ = self.set_members.remove(op.serial);
                 var it = self.dict_entries.iterator();
                 var stale: [16]i64 = undefined;
@@ -94,6 +109,48 @@ const Model = struct {
             .dict_remove => _ = self.dict_entries.remove(op.key),
             .set_root => self.roots[op.root_idx] = op.serial,
             .remove_root => self.roots[op.root_idx] = null,
+            .attach_log => {
+                // Replace semantics: a prior owned seq dies with the slot.
+                if (self.owned_log.get(op.serial)) |old| {
+                    try self.dead_seqs.append(self.alloc, old);
+                    _ = self.seq_members.remove(old);
+                }
+                const seq_serial: u64 = @intCast(op.key);
+                var members: std.ArrayListUnmanaged(u64) = .empty;
+                if (op.counter >= 1) try members.append(self.alloc, op.member_a);
+                if (op.counter >= 2) try members.append(self.alloc, op.member_b);
+                try self.owned_log.put(self.alloc, op.serial, seq_serial);
+                try self.seq_members.put(self.alloc, seq_serial, members);
+            },
+            .detach_log => {
+                if (self.owned_log.get(op.serial)) |old| {
+                    try self.dead_seqs.append(self.alloc, old);
+                    _ = self.seq_members.remove(old);
+                }
+                _ = self.owned_log.remove(op.serial);
+            },
+        }
+    }
+
+    fn killOwned(self: *Model, owner: u64) !void {
+        if (self.owned_log.get(owner)) |old| {
+            try self.dead_seqs.append(self.alloc, old);
+            _ = self.seq_members.remove(old);
+        }
+        _ = self.owned_log.remove(owner);
+    }
+
+    /// Member deletion: the runtime's member-deletion propagation removes
+    /// the entry from every collection — model every seq's member list.
+    fn memberDeleted(self: *Model, serial: u64) void {
+        var it = self.seq_members.valueIterator();
+        while (it.next()) |list| {
+            var i: usize = 0;
+            while (i < list.items.len) {
+                if (list.items[i] == serial) {
+                    _ = list.orderedRemove(i);
+                } else i += 1;
+            }
         }
     }
 };
@@ -114,7 +171,14 @@ test "generative reference model: random op sequences match committed state" {
     for (seeds) |seed| {
         try runRound(seed);
     }
+    // Owned-collection paths exercised across ALL seeds (per-seed
+    // steady-state can sit low: deletes and detaches reclaim owners).
+    try std.testing.expect(total_attached > 8);
+    try std.testing.expect(total_dead > 4);
 }
+
+var total_attached: usize = 0;
+var total_dead: usize = 0;
 
 fn runRound(seed: u64) !void {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
@@ -133,6 +197,7 @@ fn runRound(seed: u64) !void {
 
     const db = try zom.Database.open(std.testing.allocator, path, .{ .event_log = .off });
     defer db.close();
+    try db.registerClass(Customer);
     try db.registerClass(Ticket);
     var session = db.session();
     defer session.deinit();
@@ -171,7 +236,7 @@ fn runRound(seed: u64) !void {
         var failures: usize = 0;
 
         for (0..op_count) |_| {
-            const pick: u32 = rnd.uintLessThan(u32, 100);
+            const pick: u32 = rnd.uintLessThan(u32, 110);
             if (pick < 18 or tx_live.items.len == 0) {
                 // create
                 name_counter += 1;
@@ -235,11 +300,33 @@ fn runRound(seed: u64) !void {
                 const idx: u2 = if (rnd.boolean()) 0 else 1;
                 try tx.setRoot(if (idx == 0) "r0" else "r1", Ref(Customer).fromOid(.{ .database_id = db.db_id, .serial = serial }));
                 try ops.append(alloc, .{ .kind = .set_root, .serial = serial, .root_idx = idx });
-            } else {
+            } else if (pick < 100) {
                 // remove_root
                 const idx: u2 = if (rnd.boolean()) 0 else 1;
                 try tx.removeRoot(if (idx == 0) "r0" else "r1");
                 try ops.append(alloc, .{ .kind = .remove_root, .root_idx = idx });
+            } else if (pick < 106) {
+                // attach_log (S4.1): fresh seq, optional members, own it.
+                const serial = tx_live.items[rnd.uintLessThan(usize, tx_live.items.len)];
+                const seq = try tx.createSeq(Customer);
+                var k: u64 = 0;
+                var member_a: u64 = 0;
+                var member_b: u64 = 0;
+                const want: u32 = rnd.uintLessThan(u32, 3);
+                for (0..want) |_| {
+                    if (tx_live.items.len == 0) break;
+                    const member = tx_live.items[rnd.uintLessThan(usize, tx_live.items.len)];
+                    try tx.seqAppend(seq, Ref(Customer).fromOid(.{ .database_id = db.db_id, .serial = member }));
+                    if (k == 0) member_a = member else member_b = member;
+                    k += 1;
+                }
+                try tx.set(Ref(Customer).fromOid(.{ .database_id = db.db_id, .serial = serial }), .log, seq);
+                try ops.append(alloc, .{ .kind = .attach_log, .serial = serial, .key = @intCast(seq.oid.serial), .counter = k, .member_a = member_a, .member_b = member_b });
+            } else {
+                // detach_log (S4.1): null the slot; the seq dies at commit.
+                const serial = tx_live.items[rnd.uintLessThan(usize, tx_live.items.len)];
+                try tx.set(Ref(Customer).fromOid(.{ .database_id = db.db_id, .serial = serial }), .log, null);
+                try ops.append(alloc, .{ .kind = .detach_log, .serial = serial });
             }
         }
 
@@ -271,6 +358,8 @@ fn runRound(seed: u64) !void {
     // transactions, and no value was ever reused (predicted == stored
     // for every committed ticket implies uniqueness by monotonicity).
     try std.testing.expect(model.auto_next > model.tickets.count());
+    total_attached += model.owned_log.count() + model.dead_seqs.items.len;
+    total_dead += model.dead_seqs.items.len;
 }
 
 fn verifyModel(
@@ -302,6 +391,40 @@ fn verifyModel(
         while (tit.next()) |e| {
             const tref = Ref(Ticket).fromOid(.{ .database_id = db.db_id, .serial = e.key_ptr.* });
             try std.testing.expectEqual(e.value_ptr.*, try tx.get(tref, .number));
+        }
+    }
+
+    // Owned collections (S4.1): every modeled attach reads back its seq
+    // with the modeled length; every dead seq's row is GONE.
+    {
+        var oit = model.owned_log.iterator();
+        while (oit.next()) |e| {
+            const owner_ref = Ref(Customer).fromOid(.{ .database_id = db.db_id, .serial = e.key_ptr.* });
+            const got = (try tx.get(owner_ref, .log)) orelse return error.OwnedSeqMissing;
+            try std.testing.expectEqual(e.value_ptr.*, got.oid.serial);
+            const want_len = model.seq_members.get(e.value_ptr.*).?.items.len;
+            const got_len = try tx.seqCount(got);
+            if (want_len != got_len) {
+                std.debug.print("SEQLEN mismatch owner={d} seq={d} model={d} runtime={d}\n", .{ e.key_ptr.*, e.value_ptr.*, want_len, got_len });
+                dumpOps();
+                return error.SeqLenMismatch;
+            }
+        }
+        for (model.dead_seqs.items) |serial| {
+            var stmt = try db.writer.prepare("SELECT count(*) FROM collections WHERE serial = ?;");
+            defer stmt.finalize();
+            try stmt.bindInt(1, @intCast(serial));
+            if (try stmt.step() != .row) return error.StorageError;
+            if (stmt.columnInt(0) != 0) {
+                std.debug.print("DEADSEQ row survived serial={d}\n", .{serial});
+                dumpOps();
+                return error.DeadSeqRowSurvived;
+            }
+            var estmt = try db.writer.prepare("SELECT count(*) FROM collection_entries WHERE collection_serial = ?;");
+            defer estmt.finalize();
+            try estmt.bindInt(1, @intCast(serial));
+            if (try estmt.step() != .row) return error.StorageError;
+            try std.testing.expectEqual(@as(i64, 0), estmt.columnInt(0));
         }
     }
 

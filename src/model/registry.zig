@@ -15,6 +15,7 @@ const ids = @import("ids.zig");
 const schema = @import("schema.zig");
 const codec = @import("codec.zig");
 const auto_id = @import("auto_id.zig");
+const coll = @import("../collection/collections.zig");
 
 pub const Error = error{
     DuplicateClassId,
@@ -59,10 +60,12 @@ pub const RelationshipDesc = struct {
     cardinality: Cardinality,
     policy: Policy,
     condition: ?Condition = null,
-    /// Member-key dictionary (spec "Member-key maintenance"): key property
-    /// on the SOURCE (member) class; zero property id when not keyed.
-    member_key_property_id: u32 = 0,
-    member_key_field: ?[]const u8 = null,
+    /// Member-key dictionary (spec "Member-key maintenance"): key
+    /// properties on the SOURCE (member) class, declaration order; empty
+    /// when not keyed. Single-field `.field` declarations are one-element
+    /// slices (S4.2 generalised the shape).
+    member_key_property_ids: []const u32 = &.{},
+    member_key_fields: []const []const u8 = &.{},
     member_key_unique: bool = false,
 };
 
@@ -112,7 +115,20 @@ pub const ClassVTable = struct {
     null_edge: *const fn (payload: []const u8, property_id: u32, alloc: std.mem.Allocator) Error!?[]const u8,
     /// Canonical member-key bytes for one property id of this class, or
     /// null when the property is absent from the payload.
-    key_of: *const fn (payload: []const u8, property_id: u32, alloc: std.mem.Allocator) Error!?[]const u8,
+    key_of: *const fn (payload: []const u8, property_ids: []const u32, alloc: std.mem.Allocator) Error!?[]const u8,
+    /// Collection-valued properties reachable from this class (own +
+    /// inherited — classDefOf merges parent props): targets of the
+    /// owned-collection lifetime rule (S4.1).
+    collection_props: []const CollectionPropDesc = &.{},
+};
+
+/// Runtime metadata for one collection-valued property (S4.1): what the
+/// commit-time ownership validation checks a non-null property value
+/// against — the target collection's element class and key kind.
+pub const CollectionPropDesc = struct {
+    property_id: u32,
+    element_class_id: u64,
+    key_kind: coll.KeyKind,
 };
 
 pub const DynamicValueKind = enum(u8) {
@@ -121,6 +137,11 @@ pub const DynamicValueKind = enum(u8) {
     int_unsigned = 3,
     text = 4,
     reference = 5,
+    /// S4.3 blessed scalars (wire codes 6-9; protocol v4).
+    decimal = 6,
+    date = 7,
+    time = 8,
+    timestamp = 9,
 };
 
 /// Descriptor-backed runtime property (spec "Dynamic properties"): stable
@@ -398,33 +419,56 @@ pub fn ownRelDescs(comptime T: type) []const RelationshipDesc {
                 if (!pid_found) {
                     @compileError("relationship field " ++ @typeName(T) ++ "." ++ rname ++ " must appear in zom.property_ids");
                 }
-                var mk_pid: u32 = 0;
-                var mk_field: ?[]const u8 = null;
+                var mk_pids: []const u32 = &.{};
+                var mk_fields: []const []const u8 = &.{};
                 var mk_unique = false;
                 if (@hasField(RT, "member_key")) {
                     const mk = rel.member_key;
                     const MK = @TypeOf(mk);
-                    if (!@hasField(MK, "field")) {
-                        @compileError("member_key of " ++ @typeName(T) ++ "." ++ rname ++ " must declare .field");
-                    }
-                    // The key property lives on the MEMBER (source) class:
-                    // Customer.ordersByNumber keys by Order.order_number.
-                    const kname = schema.fieldName(mk.field);
-                    var found = false;
-                    for (def.props) |tp| {
-                        if (std.mem.eql(u8, tp.name, kname)) {
-                            mk_pid = tp.id;
-                            found = true;
+                    // `.field` is single-field sugar; `.fields` is the
+                    // ordered compound list (S4.2). Exactly one applies.
+                    const names: []const []const u8 = blk: {
+                        if (@hasField(MK, "fields")) {
+                            if (@hasField(MK, "field")) {
+                                @compileError("member_key of " ++ @typeName(T) ++ "." ++ rname ++ " declares both .field and .fields; pick one");
+                            }
+                            var ns: []const []const u8 = &.{};
+                            for (mk.fields) |f| {
+                                ns = ns ++ &[_][]const u8{schema.fieldName(f)};
+                            }
+                            if (ns.len == 0) {
+                                @compileError("member_key .fields of " ++ @typeName(T) ++ "." ++ rname ++ " is empty");
+                            }
+                            break :blk ns;
+                        }
+                        if (!@hasField(MK, "field")) {
+                            @compileError("member_key of " ++ @typeName(T) ++ "." ++ rname ++ " must declare .field or .fields");
+                        }
+                        break :blk &[_][]const u8{schema.fieldName(mk.field)};
+                    };
+                    // Key properties live on the MEMBER (source) class;
+                    // ref-typed keys encode the member serial (S4.2).
+                    var pids: []const u32 = &.{};
+                    for (names) |kname| {
+                        var found = false;
+                        for (def.props) |tp| {
+                            if (std.mem.eql(u8, tp.name, kname)) {
+                                pids = pids ++ &[_]u32{tp.id};
+                                found = true;
+                            }
+                        }
+                        if (!found) {
+                            @compileError("member_key field \"" ++ kname ++ "\" is not a declared property of " ++ @typeName(T));
+                        }
+                        const KT = @FieldType(T, kname);
+                        const key_ok = (KT == i64 or KT == u64 or KT == []const u8 or
+                            (ids.isRefType(KT) and @typeInfo(KT) != .optional));
+                        if (!key_ok) {
+                            @compileError("member_key field " ++ @typeName(T) ++ "." ++ kname ++ " must be i64, u64, []const u8, or a non-optional Ref");
                         }
                     }
-                    if (!found) {
-                        @compileError("member_key field \"" ++ kname ++ "\" is not a declared property of " ++ @typeName(T));
-                    }
-                    const KT = @FieldType(T, kname);
-                    if (KT != i64 and KT != u64 and KT != []const u8) {
-                        @compileError("member_key field " ++ @typeName(T) ++ "." ++ kname ++ " must be i64, u64, or []const u8");
-                    }
-                    mk_field = kname;
+                    mk_pids = pids;
+                    mk_fields = names;
                     mk_unique = @hasField(MK, "unique") and mk.unique;
                 }
                 var cond: ?Condition = null;
@@ -469,8 +513,8 @@ pub fn ownRelDescs(comptime T: type) []const RelationshipDesc {
                     .target_class_id = schema.classDefOf(target).class_id,
                     .cardinality = cardinality,
                     .policy = policy,
-                    .member_key_property_id = mk_pid,
-                    .member_key_field = mk_field,
+                    .member_key_property_ids = mk_pids,
+                    .member_key_fields = mk_fields,
                     .member_key_unique = mk_unique,
                     .condition = cond,
                 };
@@ -634,7 +678,38 @@ pub fn classVTable(comptime T: type) ClassVTable {
             .edges_of = edgesOfFn(T),
             .null_edge = nullEdgeFn(T),
             .key_of = keyOfFn(T),
+            .collection_props = collectionPropsOf(T),
         };
+    }
+}
+
+/// Comptime-derived collection-prop descriptors: one per field whose
+/// declared type is a collection handle (SetRef/SeqRef/DictRef, optional
+/// or not). Inherited fields included via classDefOf's merged props.
+fn collectionPropsOf(comptime T: type) []const CollectionPropDesc {
+    const def = comptime schema.classDefOf(T);
+    comptime {
+        var out: [def.props.len]CollectionPropDesc = undefined;
+        var n: usize = 0;
+        for (def.props) |p| {
+            var FT = @FieldType(T, p.name);
+            if (@typeInfo(FT) == .optional) FT = @typeInfo(FT).optional.child;
+            if (!ids.isCollectionRefType(FT)) continue;
+            const elem_def = schema.classDefOf(FT.zom_element);
+            out[n] = .{
+                .property_id = p.id,
+                .element_class_id = elem_def.class_id,
+                .key_kind = switch (FT.zom_collection) {
+                    .set => coll.KeyKind.set,
+                    .sequence => coll.KeyKind.sequence,
+                    .dict => coll.KeyTypeFor(FT.zom_key),
+                    else => @compileError("unknown zom_collection marker on " ++ @typeName(FT)),
+                },
+            };
+            n += 1;
+        }
+        const final = out[0..n].*;
+        return &final;
     }
 }
 
@@ -699,32 +774,63 @@ fn conditionKey(comptime FT: type, comptime equals: anytype) []const u8 {
 
 const collections_mod = @import("../collection/collections.zig");
 
-fn keyOfFn(comptime T: type) *const fn ([]const u8, u32, std.mem.Allocator) Error!?[]const u8 {
+/// Canonical key bytes for the listed property ids, in order (S4.2:
+/// one id = classic single key, several = compound). Components:
+/// i64/u64 8-byte big-endian (u64 order), Ref fields the serial as u64,
+/// []const u8 a u32-LE length frame + bytes. Reversible, deterministic
+/// component-wise total order, exact-blob uniqueness.
+fn keyOfFn(comptime T: type) *const fn ([]const u8, []const u32, std.mem.Allocator) Error!?[]const u8 {
     return struct {
-        fn keyOf(payload: []const u8, property_id: u32, alloc: std.mem.Allocator) Error!?[]const u8 {
+        fn keyOf(payload: []const u8, property_ids: []const u32, alloc: std.mem.Allocator) Error!?[]const u8 {
             const def = comptime schema.classDefOf(T);
             const value = try codec.decode(T, payload, alloc);
-            inline for (def.props) |p| {
-                if (p.id == property_id) {
-                    const FT = @FieldType(T, p.name);
-                    const raw = @field(value, p.name);
-                    if (FT == i64 or FT == u64) {
-                        var buf: [8]u8 = undefined;
-                        const enc = if (FT == i64)
-                            collections_mod.encodeKey(i64, raw, &buf)
-                        else
-                            collections_mod.encodeKey(u64, raw, &buf);
-                        return alloc.dupe(u8, enc) catch return error.OutOfMemory;
-                    } else if (FT == bool) {
-                        return alloc.dupe(u8, &[_]u8{@intFromBool(raw)}) catch return error.OutOfMemory;
-                    } else if (FT == []const u8) {
-                        if (raw.len > collections_mod.max_key_len) return error.CorruptionDetected;
-                        return alloc.dupe(u8, raw) catch return error.OutOfMemory;
+            var out: std.ArrayListUnmanaged(u8) = .empty;
+            var matched: usize = 0;
+            // Outer loop over property_ids (runtime order): components
+            // concatenate in DECLARATION order (encodeMemberKey agrees);
+            // the inner loop is comptime so each branch is typed.
+            for (property_ids) |want| {
+                inline for (def.props) |p| {
+                    if (p.id == want) {
+                        matched += 1;
+                        const FT = @FieldType(T, p.name);
+                        const raw = @field(value, p.name);
+                        if (FT == i64) {
+                            var buf: [8]u8 = undefined;
+                            const enc = collections_mod.encodeKey(i64, raw, &buf);
+                            try out.appendSlice(alloc, enc);
+                        } else if (FT == u64) {
+                            var buf: [8]u8 = undefined;
+                            const enc = collections_mod.encodeKey(u64, raw, &buf);
+                            try out.appendSlice(alloc, enc);
+                        } else if (comptime ids.isRefType(FT)) {
+                            var buf: [8]u8 = undefined;
+                            const enc = collections_mod.encodeKey(u64, raw.oid.serial, &buf);
+                            try out.appendSlice(alloc, enc);
+                        } else if (FT == []const u8) {
+                            if (raw.len > collections_mod.max_key_len) return error.CorruptionDetected;
+                            if (property_ids.len == 1) {
+                                // Single-field string keys keep the historical
+                                // RAW byte encoding (existing index rows and
+                                // mkGet's encodeKey agree on it); framing
+                                // applies only inside compound keys.
+                                try out.appendSlice(alloc, raw);
+                            } else {
+                                var lb: [4]u8 = undefined;
+                                std.mem.writeInt(u32, &lb, @intCast(raw.len), .little);
+                                try out.appendSlice(alloc, &lb);
+                                try out.appendSlice(alloc, raw);
+                            }
+                        } else if (FT == bool) {
+                            // Conditions (not member keys) still route through
+                            // key_of with a single id; keep the 1-byte form.
+                            try out.append(alloc, @intFromBool(raw));
+                        }
                     }
-                    return error.InvalidRelationshipDeclaration;
                 }
             }
-            return null;
+            if (matched != property_ids.len) return null; // a key property absent from this payload
+            return out.toOwnedSlice(alloc) catch return error.OutOfMemory;
         }
     }.keyOf;
 }

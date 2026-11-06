@@ -109,3 +109,13 @@ pub fn isRefType(comptime T: type) bool {
     if (info != .@"struct") return false;
     return @hasDecl(T, "zom_ref_target") and @TypeOf(T.zom_ref_target) == type;
 }
+
+/// True when `T` is a collection handle type (SetRef/SeqRef/DictRef —
+/// owned-collection property fields, S4.1). Recognised via the
+/// `zom_collection` marker carried by the handle types; the payload
+/// encoding is byte-identical to a reference (database_id + serial).
+pub fn isCollectionRefType(comptime T: type) bool {
+    const info = @typeInfo(T);
+    if (info != .@"struct") return false;
+    return @hasDecl(T, "zom_collection") and @hasDecl(T, "zom_element");
+}

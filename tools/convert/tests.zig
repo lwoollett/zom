@@ -1,0 +1,217 @@
+//! Converter test root (plan P0, S6): self-contained — every fixture is
+//! vendored under testdata/. The full 5-file corpus regression and the
+//! golden diff run via the opt-in CLI (`zig build convert-run -- corpus
+//! …`), never inside `zig build test`.
+//!
+//! Parser/IR/emitter tests allocate on per-test arenas (the parser
+//! borrows token text from the source but owns its containers), so the
+//! leak checker sees one arena free per test.
+//!
+//! NOTE (plan S2): the IR JSON round-trip test (dump → load → equal) is
+//! pending a loader; dump determinism is pinned below in the meantime.
+
+const std = @import("std");
+const lex = @import("lex.zig");
+const ir = @import("ir.zig");
+const parse = @import("parse.zig");
+const map = @import("map.zig");
+const emit = @import("emit.zig");
+const diffmod = @import("diff.zig");
+
+test {
+    std.testing.refAllDecls(lex);
+    std.testing.refAllDecls(ir);
+    std.testing.refAllDecls(parse);
+    std.testing.refAllDecls(map);
+    std.testing.refAllDecls(emit);
+    std.testing.refAllDecls(diffmod);
+}
+
+const mini_src = @embedFile("testdata/mini.scm");
+
+test "parse mini.scm: structure" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var schema = try parse.parse(alloc, "mini.scm", mini_src);
+
+    try std.testing.expectEqualStrings("MiniSchema", schema.name);
+    try std.testing.expectEqualStrings("25.0.01", schema.jade_version);
+    // 23 typeHeaders entries + 9 engine/schema classes listed only in
+    // typeDefinitions (resolved lazily) = 32.
+    try std.testing.expectEqual(@as(usize, 32), schema.classes.len);
+
+    const content = map.findClass(&schema, "Content").?;
+    try std.testing.expectEqual(@as(usize, 10), content.attrs.len);
+    // rating is the 7th attr alphabetically (addedOn..weight); the first
+    // decimal-scaled attr is  — find it by name.
+    var rating: ?ir.Attr = null;
+    for (content.attrs) |at| {
+        if (std.mem.eql(u8, at.name, "rating")) rating = at;
+    }
+    try std.testing.expect(rating != null);
+    try std.testing.expectEqual(ir.JadeType.decimal_scaled, rating.?.jade_type);
+    try std.testing.expectEqual(@as(u32, 3), rating.?.precision);
+    try std.testing.expectEqual(@as(u32, 1), rating.?.scale);
+
+    const user = map.findClass(&schema, "User").?;
+    try std.testing.expectEqualStrings("Stored in plain text, very insecure.", std.mem.trimEnd(u8, user.doc, "\n"));
+    const watching = user.refs[1];
+    try std.testing.expectEqualStrings("allWatching", watching.name);
+    try std.testing.expectEqualStrings("ContentState", watching.where_class);
+    try std.testing.expectEqualStrings("isWatching", watching.where_pred);
+
+    const cs = map.findClass(&schema, "ContentState").?;
+    try std.testing.expectEqual(@as(usize, 2), cs.methods.len);
+    try std.testing.expect(cs.methods[0].condition);
+    try std.testing.expect(cs.methods[1].updating);
+    try std.testing.expectEqual(@as(usize, 3), cs.methods[1].params.len);
+
+    // Compound member key
+    const cscu = map.findClass(&schema, "ContentStateByContentAndUser").?;
+    try std.testing.expectEqual(@as(usize, 2), cscu.member_key_fields.len);
+
+    // Inverses
+    try std.testing.expectEqual(@as(usize, 6), schema.inverses.len);
+
+    // Routes harvested from typeSources
+    try std.testing.expectEqual(@as(usize, 4), schema.routes.len);
+    try std.testing.expectEqualStrings("/", schema.routes[0].pattern);
+    try std.testing.expectEqualStrings("RouteHome", schema.routes[0].handler_class);
+    try std.testing.expectEqualStrings("VIEW", schema.routes[1].verb);
+    try std.testing.expectEqual(@as(usize, 1), schema.routes[1].params.len);
+    try std.testing.expectEqualStrings("username", schema.routes[1].params[0]);
+    try std.testing.expectEqualStrings("GET", schema.routes[2].verb);
+    try std.testing.expect(schema.routes[3].live);
+    try std.testing.expectEqualStrings("/activity", schema.routes[3].pattern);
+
+    try std.testing.expectEqual(@as(usize, 1), schema.templates.len);
+    try std.testing.expectEqualStrings("base", schema.templates[0].name);
+    try std.testing.expectEqual(@as(usize, 1), schema.virtual_dirs.len);
+    try std.testing.expectEqualStrings("/assets", schema.virtual_dirs[0].mount);
+
+    // Method sources captured: init, render, and the two dict create
+    // bodies (which also set membership).
+    try std.testing.expectEqual(@as(usize, 4), schema.sources.len);
+    try std.testing.expectEqualStrings("init", schema.sources[0].method);
+    // setMembership harvest: the authoritative elem for the dyna dict.
+    const abt = map.findClass(&schema, "ActivityByTimeAdded").?;
+    try std.testing.expectEqualStrings("Activity", abt.elem_class);
+}
+
+test "parse determinism + dump hash canary" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var a = try parse.parse(alloc, "mini.scm", mini_src);
+    var b = try parse.parse(alloc, "mini.scm", mini_src);
+
+    const da = try ir.dumpJson(alloc, &a);
+    const db = try ir.dumpJson(alloc, &b);
+    try std.testing.expectEqualStrings(da, db);
+
+    // IR shape canary: any grammar/IR change moves this hash and must
+    // be re-pinned consciously (corpus regression uses the same hash;
+    // the 5-file baseline lives in docs/plans/jade-zom-converter.md).
+    const h = ir.fnv1a64(da);
+    try std.testing.expectEqual(@as(u64, 0x85f290be9c2470c0), h);
+}
+
+test "fail loud on unknown section" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const bad = "jadeVersionNumber \"25.0.01\";\nschemaDefinition\nX subschemaOf RootSchema completeDefinition;\nweirdSection\n\tfoo;\n";
+    try std.testing.expectError(error.UnexpectedToken, parse.parse(arena.allocator(), "bad.scm", bad));
+    try std.testing.expect(std.mem.indexOf(u8, parse.last_error, "unknown top-level section 'weirdSection'") != null);
+}
+
+test "fail loud on unknown modifier" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const bad = "jadeVersionNumber \"1\";\nschemaDefinition\nX subschemaOf RootSchema completeDefinition;\ntypeHeaders\n\tA subclassOf Object fizzy;\n";
+    try std.testing.expectError(error.UnexpectedToken, parse.parse(arena.allocator(), "bad.scm", bad));
+    try std.testing.expect(std.mem.indexOf(u8, parse.last_error, "unknown typeHeaders modifier 'fizzy'") != null);
+}
+
+test "emit mini.scm matches pinned expected output" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var schema = try parse.parse(alloc, "mini.scm", mini_src);
+    var analysis = try map.analyze(alloc, &schema);
+    const text = try emit.emitModels(alloc, &analysis);
+    const expected = @embedFile("testdata/expected_models.zig");
+    try std.testing.expectEqualStrings(expected, text);
+}
+
+test "diff engine sanity" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const d = try diffmod.diffLines(alloc, "a\nb\nc\n", "a\nx\nc\n");
+    try std.testing.expectEqual(@as(usize, 1), d.adds.len);
+    try std.testing.expectEqual(@as(usize, 1), d.removes.len);
+    try std.testing.expectEqual(@as(usize, 2), d.common);
+}
+
+// ---------------------------------------------------------------------------
+// Emitted-shape compile + runtime check against the real zom API: the
+// pinned expected output must compile and its generated helpers must
+// work against a real database exactly like a consumer app's models.
+// ---------------------------------------------------------------------------
+
+const models = @import("testdata/expected_models.zig");
+const zom = @import("zom");
+
+test "emitted models compile and run against zom" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const db_path = try std.fmt.allocPrintSentinel(alloc, ".zig-cache/tmp/{s}/t.db", .{tmp.sub_path}, 0);
+    defer alloc.free(db_path);
+
+    {
+        const db = try zom.Database.open(alloc, db_path, .{ .event_log = .off });
+        defer db.close();
+        try models.registerAll(db);
+        var session = db.session();
+        defer session.deinit();
+        var tx = try session.begin(.read_write);
+        defer tx.deinit();
+
+        const root = try models.ensureRoot(&tx);
+        const u = try tx.create(models.User, .{ .username = "luke" });
+        try tx.set(u, .root, root);
+        const got = try models.userByUsername(&tx, root, "luke");
+        try std.testing.expect(got != null);
+        try std.testing.expectEqual(u.oid.serial, got.?.oid.serial);
+
+        const c = try tx.create(models.Content, .{ .id = "abc-123", .title = "T" });
+        try tx.set(c, .root, root);
+        const got_c = try models.contentById(&tx, root, "abc-123");
+        try std.testing.expect(got_c != null);
+
+        // Rating helpers over the inverse path
+        _ = try tx.create(models.ContentState, .{ .user = u, .content = c, .rating = 8 });
+        const rv = try models.ratingValue(&tx, c);
+        try std.testing.expectEqual(@as(i64, 80), rv);
+
+        switch (try tx.commit()) {
+            .committed => {},
+            .conflict => return error.UnexpectedConflict,
+        }
+    }
+    // Reopen: the root persists, the member-key lookup still works.
+    {
+        const db = try zom.Database.open(alloc, db_path, .{ .event_log = .off });
+        defer db.close();
+        try models.registerAll(db);
+        var session = db.session();
+        defer session.deinit();
+        var tx = try session.begin(.read_only);
+        defer tx.deinit();
+        const root = try models.ensureRoot(&tx);
+        const got = try models.userByUsername(&tx, root, "luke");
+        try std.testing.expect(got != null);
+    }
+}
