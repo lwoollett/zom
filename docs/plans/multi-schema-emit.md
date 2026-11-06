@@ -134,3 +134,13 @@ the first `zig build`); regeneration never overwrites the file.
 Dogfood: apps/scaffold-demo (conversion repo) is 100% converter
 output — builds, tests green, serves the route table (TODO 501s),
 regen byte-stable (pinned by a converter-suite determinism test).
+
+## P3 parity harness (same shift)
+
+`zom-orb-conversion/scripts/parity.sh` — the corpus smoke bar: build,
+boot (fresh data), the app's live sequence, teardown; bounded curls,
+real-binary pids. 5/5 PASS tonight (anylist/dealer/jvsummit/
+jadestudio/scaffold-demo). Found + fixed along the way: the anylist
+smoke endpoints are the `/submit` forms; SSE liveness = the 15s
+keepalive heartbeat (content creates don't touch the activity feed —
+state actions do).
