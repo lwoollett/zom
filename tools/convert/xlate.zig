@@ -494,7 +494,7 @@ fn chainTail(ctx: *ExprCtx, owner_zig: []const u8, owner_cls: *const ir.Class, r
         // membership ops on dict-typed refs
         if (dictAccessor(ctx.alloc, ctx.a, owner_cls, seg_name)) |acc| {
             const seq_zig = std.fmt.allocPrint(ctx.alloc, "try models.{s}(tx, {s})", .{ acc, owner_zig }) catch return failExpr(ctx, "oom");
-            const arg_e = argList(ctx, rest[2 .. close]);
+            const arg_e = argList(ctx, rest[2..close]);
             if (arg_e.len != 1) return failExpr(ctx, "membership op arity");
             if (std.mem.eql(u8, seg_name, "add") or std.mem.eql(u8, seg_name, "remove")) {
                 const z = std.fmt.allocPrint(ctx.alloc, "try xlateSeq{s}(tx, {s}, {s})", .{ if (std.mem.eql(u8, seg_name, "add")) "Append" else "Remove", seq_zig, arg_e[0].zig }) catch return failExpr(ctx, "oom");
@@ -644,7 +644,7 @@ fn createParamFields(ctx: *ExprCtx, cls: *const ir.Class) ?[]const []const u8 {
             const assign = std.mem.indexOf(u8, line, ":=") orelse continue;
             const lhs = std.mem.trim(u8, line[0..assign], " \t\r");
             const rhs = std.mem.trim(u8, line[assign + 2 ..], " \t\r;");
-            if (!std.mem.endsWith(u8, lhs, "" )) {}
+            if (!std.mem.endsWith(u8, lhs, "")) {}
             // strip "self." prefix
             if (lhs.len <= 5) continue;
             const field = lhs[5..];
