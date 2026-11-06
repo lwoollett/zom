@@ -17,6 +17,7 @@ const parse = @import("parse.zig");
 const map = @import("map.zig");
 const emit = @import("emit.zig");
 const scaffold = @import("scaffold.zig");
+const xlate = @import("xlate.zig");
 const diffmod = @import("diff.zig");
 
 test {
@@ -97,7 +98,7 @@ test "parse mini.scm: structure" {
 
     // Method sources captured: init, render, and the two dict create
     // bodies (which also set membership).
-    try std.testing.expectEqual(@as(usize, 4), schema.sources.len);
+    try std.testing.expectEqual(@as(usize, 5), schema.sources.len);
     try std.testing.expectEqualStrings("init", schema.sources[0].method);
     // setMembership harvest: the authoritative elem for the dyna dict.
     const abt = map.findClass(&schema, "ActivityByTimeAdded").?;
@@ -119,7 +120,7 @@ test "parse determinism + dump hash canary" {
     // be re-pinned consciously (corpus regression uses the same hash;
     // the 5-file baseline lives in docs/plans/jade-zom-converter.md).
     const h = ir.fnv1a64(da);
-    try std.testing.expectEqual(@as(u64, 0x67c232dc6d6cb8b8), h);
+    try std.testing.expectEqual(@as(u64, 0x83361133c6e6b1ba), h);
 }
 
 test "scaffold routes from mini.scm match pinned table" {
@@ -138,6 +139,38 @@ test "scaffold routes from mini.scm match pinned table" {
         ".{ .method = \"POST\", .path = \"/content-submit\", .handler = \"ContentSubmitRoute\" },") != null);
     try std.testing.expect(std.mem.indexOf(u8, text,
         ".{ .method = \"GET\", .path = \"/user\", .handler = \"RouteUser\" },") != null);
+}
+
+test "xlate: mini toggleWatching translates fully (pinned)" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var schema = try parse.parse(alloc, "mini.scm", mini_src);
+    var analysis = try map.analyze(alloc, &schema);
+    // find ContentState + the method + its body
+    const cs = analysis.classByName("ContentState").?;
+    var m2: ir.Method = .{ .name = "toggleWatching", .params = &.{
+        .{ .name = "user", .jade_type = "User" },
+    } };
+    var body: []const u8 = "";
+    for (schema.sources) |src| {
+        if (std.mem.eql(u8, src.class, "ContentState") and std.mem.eql(u8, src.method, "toggleWatching")) {
+            body = src.body;
+        }
+    }
+    try std.testing.expect(body.len > 0);
+    const x = try xlate.translateMethod(alloc, &analysis, cs, &m2, body);
+    try std.testing.expect(x.full()); // every statement translated
+    // the pinned shape: vars typed, txn comments, membership via the
+    // generated accessor, the toggle branches, the return
+    try std.testing.expect(std.mem.indexOf(u8, x.body, "var ret: bool = false;") != null);
+    try std.testing.expect(std.mem.indexOf(u8, x.body, "caller owns the zom transaction") != null);
+    try std.testing.expect(std.mem.indexOf(u8, x.body, "xlateSeqContains(tx, try models.allContentState(tx, user), self)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, x.body, "xlateSeqRemove(tx, try models.allContentState(tx, user), self);") != null);
+    try std.testing.expect(std.mem.indexOf(u8, x.body, "xlateSeqAppend(tx, try models.allContentState(tx, user), self);") != null);
+    try std.testing.expect(std.mem.indexOf(u8, x.body, "ret = true;") != null);
+    try std.testing.expect(std.mem.indexOf(u8, x.body, "ret = false;") != null);
+    try std.testing.expect(std.mem.indexOf(u8, x.body, "return ret;") != null);
 }
 
 test "scaffold app emission is deterministic" {

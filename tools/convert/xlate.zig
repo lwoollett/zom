@@ -330,6 +330,20 @@ fn translatePrimary(ctx: *ExprCtx, toks: []const Tok) XExpr {
         if (ctx.localType(w) != null or ctx.isLoopVar(w) != null) {
             return .{ .zig = map.snake(ctx.alloc, w) catch return failExpr(ctx, "oom"), .kind = .ref };
         }
+        // schema-level constant (emitted class-prefixed or bare)
+        for (ctx.a.schema.consts) |k| {
+            if (std.mem.eql(u8, k.name, w)) {
+                const z = std.fmt.allocPrint(ctx.alloc, "models.{s}", .{map.snake(ctx.alloc, w) catch return failExpr(ctx, "oom")}) catch return failExpr(ctx, "oom");
+                return .{ .zig = z, .kind = .value };
+            }
+        }
+        // the method's own class const (unqualified reference)
+        for (ctx.cls.consts) |k| {
+            if (std.mem.eql(u8, k.name, w)) {
+                const z = std.fmt.allocPrint(ctx.alloc, "models.{s}_{s}", .{ map.snake(ctx.alloc, ctx.cls.name) catch return failExpr(ctx, "oom"), map.snake(ctx.alloc, w) catch return failExpr(ctx, "oom") }) catch return failExpr(ctx, "oom");
+                return .{ .zig = z, .kind = .value };
+            }
+        }
         return failExpr(ctx, "unknown identifier");
     }
 
@@ -891,6 +905,41 @@ fn translateStmt(ctx: *ExprCtx, loopvars: *std.ArrayListUnmanaged(Local), line_i
         }
         try out.print(alloc, "    // JADE {s}: {s}\n", .{ toks[0].text, line });
         return true;
+    }
+
+    // bare call `name(args)` — a method declared on exactly one domain
+    // class: dispatch to its engine fn with self of THAT class. The
+    // receiver is implicit in JADE; when the method is on our own
+    // class, self dispatch.
+    if (toks.len >= 4 and toks[0].kind == .ident and toks[1].kind == .op and
+        std.mem.eql(u8, toks[1].text, "(") and ctx.localType(toks[0].text) == null and
+        ctx.isLoopVar(toks[0].text) == null)
+    {
+        const mname = toks[0].text;
+        const close = matchParen(toks[1..]) orelse return failStmt(alloc, out, line, "unbalanced bare call");
+        if (1 + close + 1 == toks.len) {
+            const args = argList(ctx, toks[2 .. 1 + close]);
+            var argz: std.ArrayListUnmanaged(u8) = .empty;
+            var args_ok = true;
+            for (args, 0..) |aa, ai| {
+                if (aa.kind == .unknown) args_ok = false;
+                if (ai > 0) argz.appendSlice(alloc, ", ") catch {};
+                argz.appendSlice(alloc, aa.zig) catch {};
+            }
+            if (args_ok) {
+                // our own class first (implicit self)
+                for (ctx.cls.methods) |*mm| {
+                    if (std.mem.eql(u8, mm.name, mname)) {
+                        const z = std.fmt.allocPrint(alloc, "try {s}_{s}(tx, self{s}{s})", .{ map.snake(alloc, ctx.cls.name) catch return failStmt(alloc, out, line, "oom"), map.snake(alloc, mname) catch return failStmt(alloc, out, line, "oom"), if (argz.items.len > 0) ", " else "", argz.items }) catch return failStmt(alloc, out, line, "oom");
+                        try out.print(alloc, "    {s};\n", .{z});
+                        return true;
+                    }
+                }
+                // Cross-class receivers are implicit in JADE and not
+                // derivable — TODO (the engine fn needs self: Ref(Owner)).
+                return failStmt(alloc, out, line, "cross-class implicit receiver");
+            }
+        }
     }
 
     // expression statement (e.g. a membership mutation call)

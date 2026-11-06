@@ -325,6 +325,31 @@ render
 render(executeResult: Integer): Binary;
 }
 	)
+	ContentState (
+	jadeMethodSources
+toggleWatching
+{
+toggleWatching(user : User) : Boolean updating;
+
+vars
+	ret : Boolean;
+
+begin
+	beginTransaction;
+	if user.allContentState.includes(self) then
+		user.allContentState.remove(self);
+		ret := false;
+	else
+		user.allContentState.add(self);
+		ret := true;
+	endif;
+	commitTransaction;
+
+	return ret;
+epilog
+end;
+}
+	)
 	ActivityByTimeAdded (
 	jadeMethodSources
 create
