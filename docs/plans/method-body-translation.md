@@ -1,6 +1,16 @@
 # Method-body translation (JADE → Zig)
 
-**Status: planned — Phase A implementing.** The last converter frontier:
+**Status: Phases A+B DELIVERED (75f7304); C partial.** The
+translated bodies COMPILE — the scaffold's comptime import is the
+gate. Coverage (domain statements): jvsummit **78%** (6 methods
+fully translated; `upvote` matches the hand port's shape), dealer
+52%, anylist 56%, jadestudio-merged 32%. Dogfood:
+`apps/xlate-demo` (jvsummit scaffold, 76→78% translated bodies)
+builds and passes its tests. The mini fixture pins a full toggle
+translation (`ContentState.toggleWatching`, IR hash re-pinned to
+`83361133c6e6b1ba`). `zom-convert translate <schemas...>` reports
+per-method coverage + a TODO-reason histogram; `--dump Class.method`
+shows raw vs translated. The last converter frontier:
 translate the JADE method bodies (typeSources) into Zig engine-function
 bodies against the generated models, replacing the P2 TODO stubs.
 
