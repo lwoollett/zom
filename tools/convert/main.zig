@@ -28,6 +28,8 @@ const usage =
     \\modes:
     \\  parse <file.scm>                    parse, dump IR JSON + hash
     \\  emit  <file.scm> [--out <path>]     emit models.zig
+    \\  scaffold <a.scm> [b.scm ..] --out <dir>
+    \\                                     emit routes.generated.zig (P2)
     \\  diff  <file.scm> --golden <path> [--report <path>]
     \\  corpus <dir> [--golden-root <dir>] [--out <dir>] [--report <path>]
     \\
@@ -98,6 +100,36 @@ fn run(
         const json = try ir.dumpJson(arena, &schema);
         const h = ir.fnv1a64(json);
         try out.print("ir_hash={x:0>16} ir_version={d}\n{s}", .{ h, ir.ir_version, json });
+        return;
+    }
+    if (std.mem.eql(u8, mode, "scaffold")) {
+        var out_dir: ?[]const u8 = null;
+        var scm_s: ?[]const u8 = null;
+        var skip_s: ?[]const u8 = null;
+        var extra_s: std.ArrayListUnmanaged([]const u8) = .empty;
+        for (args) |arg| {
+            if (skip_s) |flag| {
+                if (std.mem.eql(u8, flag, "--out")) out_dir = arg;
+                skip_s = null;
+                continue;
+            }
+            if (std.mem.eql(u8, arg, "--out")) {
+                skip_s = arg;
+                continue;
+            }
+            if (scm_s == null) scm_s = arg else try extra_s.append(arena, arg);
+        }
+        if (scm_s == null or out_dir == null) return usageErr(err_out);
+        var schema_s = parse.parse(arena, scm_s.?, try readFileAlloc(arena, io, scm_s.?)) catch |e| return parseFail(err_out, e);
+        for (extra_s.items) |p| {
+            const next = parse.parse(arena, p, try readFileAlloc(arena, io, p)) catch |e| return parseFail(err_out, e);
+            schema_s = try ir.merge(arena, schema_s, next);
+        }
+        var analysis_s = try map.analyze(arena, &schema_s);
+        const routes_text = try emit.emitRoutes(arena, &analysis_s);
+        const rp = try std.fmt.allocPrintSentinel(arena, "{s}/routes.generated.zig", .{out_dir.?}, 0);
+        try writeFile(io, rp, routes_text);
+        try out.print("wrote {s} ({d} bytes, {d} routes)\n", .{ rp, routes_text.len, schema_s.routes.len });
         return;
     }
     if (std.mem.eql(u8, mode, "emit")) {

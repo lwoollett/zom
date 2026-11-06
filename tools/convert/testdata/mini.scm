@@ -307,6 +307,8 @@ begin
 	endif;
 
 	Orb@init(appContext);
+	Orb@addView("/", LoginViewRoute);
+	Orb@addRoute("POST", "/content-submit", ContentSubmitRoute);
 	Orb@addVirtualDirectory("/assets", Root & "/assets");
 	Orb@addHtmlTemplate("base", Root & "/base.html");
 	Orb@addView("/", RouteHome);

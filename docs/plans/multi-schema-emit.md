@@ -100,3 +100,16 @@ Merge semantics (IR level, before Analysis):
   assert 0 diff against the committed models).
 - JadeStudio: golden converge (0 diff), app suite green, HTTP smoke
   (the gallery app: login → albums → photos → SSE).
+
+## P2 scaffold (first slice, landed same shift)
+
+`zom-convert scaffold <schemas...> --out <dir>` emits
+`routes.generated.zig` — the route table from the IR (JADE
+`Orb@addView`/`addRoute`/`addLiveRoute` registrations harvested from
+method bodies; VIEW maps to GET). The app's main.zig names its
+handler fns after the JADE route classes and dispatches on the
+table. Pinned by a mini-fixture test (6 routes; IR hash re-pinned
+consciously to `67c232dc6d6cb8b8`).
+
+Next P2 slices: engine stubs from typeSources method signatures,
+main.zig + build.zig skeleton, test skeletons, README gen.

@@ -75,7 +75,7 @@ test "parse mini.scm: structure" {
     try std.testing.expectEqual(@as(usize, 6), schema.inverses.len);
 
     // Routes harvested from typeSources
-    try std.testing.expectEqual(@as(usize, 4), schema.routes.len);
+    try std.testing.expectEqual(@as(usize, 6), schema.routes.len);
     try std.testing.expectEqualStrings("/", schema.routes[0].pattern);
     try std.testing.expectEqualStrings("RouteHome", schema.routes[0].handler_class);
     try std.testing.expectEqualStrings("VIEW", schema.routes[1].verb);
@@ -114,7 +114,25 @@ test "parse determinism + dump hash canary" {
     // be re-pinned consciously (corpus regression uses the same hash;
     // the 5-file baseline lives in docs/plans/jade-zom-converter.md).
     const h = ir.fnv1a64(da);
-    try std.testing.expectEqual(@as(u64, 0x85f290be9c2470c0), h);
+    try std.testing.expectEqual(@as(u64, 0x67c232dc6d6cb8b8), h);
+}
+
+test "scaffold routes from mini.scm match pinned table" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var schema = try parse.parse(alloc, "mini.scm", mini_src);
+    var analysis = try map.analyze(alloc, &schema);
+    const text = try emit.emitRoutes(alloc, &analysis);
+    // The mini fixture registers 6 routes (VIEW /, POST /content-submit
+    // added at the P2 scaffold landing; the pre-existing RouteHome/
+    // RouteUser/live entries). VIEW maps to GET.
+    try std.testing.expect(std.mem.indexOf(u8, text,
+        ".{ .method = \"GET\", .path = \"/\", .handler = \"LoginViewRoute\" },") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text,
+        ".{ .method = \"POST\", .path = \"/content-submit\", .handler = \"ContentSubmitRoute\" },") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text,
+        ".{ .method = \"GET\", .path = \"/user\", .handler = \"RouteUser\" },") != null);
 }
 
 test "fail loud on unknown section" {
