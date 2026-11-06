@@ -668,3 +668,26 @@ test "event log: database events are written to the logfile" {
     try std.testing.expect(std.mem.indexOf(u8, content, "inc=1 ") != null);
     try std.testing.expect(std.mem.indexOf(u8, content, "inc=2 ") != null);
 }
+
+test "createDictRaw: out-of-range key kind is InvalidArgument, not ClassMismatch" {
+    // 3002 = Order's class id in this suite; raw creates do not require a
+    // registered class.
+    var tdb = try TestDb.init();
+    defer tdb.deinit();
+
+    const db = try tdb.open();
+    defer db.close();
+    var session = db.session();
+    defer session.deinit();
+    var tx = try session.begin(.read_write);
+    defer tx.deinit();
+
+    // 0 = set and 4 = sequence are real key kinds but not dict-addressable;
+    // the range guard is argument validation and must not surface as
+    // ClassMismatch.
+    try std.testing.expectError(error.InvalidArgument, tx.createDictRaw(3002, 0, true));
+    try std.testing.expectError(error.InvalidArgument, tx.createDictRaw(3002, 4, true));
+    // In-range kind (1 = int_signed) still stages a dict. The txn is never
+    // committed; deinit aborts it.
+    _ = try tx.createDictRaw(3002, 1, true);
+}

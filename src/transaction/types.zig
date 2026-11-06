@@ -8,6 +8,7 @@ const std = @import("std");
 pub const Mode = enum { read_only, read_write };
 
 pub const Error = error{
+    InvalidArgument,
     TransactionClosed,
     WriteToReadOnly,
     NotFound,

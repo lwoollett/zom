@@ -25,6 +25,10 @@ const staging = @import("staging.zig");
 const commit_mod = @import("commit.zig");
 
 pub const Mode = types.Mode;
+/// types.Error carries every transaction-layer failure; InvalidArgument
+/// (argument-validation failures, e.g. createDictRaw's key-kind range
+/// check) lives there alongside ClassMismatch, which stays reserved for
+/// stored-vs-declared class disagreement.
 pub const Error = types.Error;
 pub const ConflictKind = types.ConflictKind;
 pub const Conflict = types.Conflict;
@@ -2124,7 +2128,9 @@ pub const Transaction = struct {
     pub fn createDictRaw(self: *Transaction, element_class_id: u64, key_kind: u8, unique: bool) Error!u64 {
         try self.requireActive();
         try self.requireWrite();
-        if (key_kind < 1 or key_kind > 3) return error.ClassMismatch;
+        // Argument validation: 1..3 are the dict key kinds (set = 0 and
+        // sequence = 4 are not dict-addressable). Not a class mismatch.
+        if (key_kind < 1 or key_kind > 3) return error.InvalidArgument;
         const serial = self.db.allocateSerial() catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => return error.StorageError,
@@ -2183,7 +2189,7 @@ pub const Transaction = struct {
         return result;
     }
 
-    pub fn setCountRaw(self: *Transaction, coll_serial: u64, alloc: std.mem.Allocator) Error![]u64 {
+    pub fn setMembersRaw(self: *Transaction, coll_serial: u64, alloc: std.mem.Allocator) Error![]u64 {
         try self.requireActive();
         _ = try self.checkCollection(.set, coll_serial);
         const a = self.arena();

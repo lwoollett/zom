@@ -26,7 +26,7 @@ const std = @import("std");
 
 /// zom semantic version. Protocol-level compatibility is gated by
 /// `protocol.protocol_version` (wire handshake), not this string.
-pub const version = "0.5.0";
+pub const version = "0.5.1";
 
 pub const ids = @import("model/ids.zig");
 pub const Oid = ids.Oid;
@@ -103,8 +103,8 @@ pub const Mutex = @import("runtime/mutex.zig").Mutex;
 /// Platform-fallback entropy (`arc4random_buf` / `getrandom`) — Zig
 /// 0.17 has no `std.crypto.random` without an `Io`, so consumers get
 /// theirs here instead of re-declaring the externs.
-pub const fillRandomBytes = @import("runtime/schema.zig").fillRandomBytes;
-pub const randomBelow = @import("runtime/schema.zig").randomBelow;
+pub const fillRandomBytes = @import("runtime/entropy.zig").fillRandomBytes;
+pub const randomBelow = @import("runtime/entropy.zig").randomBelow;
 pub const Method = @import("transport/server.zig").Method;
 pub const protocol = @import("transport/protocol.zig");
 pub const Server = @import("transport/server.zig").Server;

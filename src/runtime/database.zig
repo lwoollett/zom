@@ -25,6 +25,11 @@ pub const Error = error{
     OutOfMemory,
     KeyTooLong,
     ClassMismatch,
+    // Argument-validation failure: a caller-supplied argument is out of
+    // range or otherwise unusable (e.g. createDictRaw's key-kind range
+    // check). ClassMismatch stays reserved for stored-vs-declared class
+    // disagreement.
+    InvalidArgument,
     SchemaMismatch,
     NotFound,
     CorruptionDetected,
@@ -202,22 +207,28 @@ pub const Database = struct {
         try self.writer.exec("PRAGMA synchronous=FULL;");
         try self.writer.exec("PRAGMA busy_timeout=5000;");
 
-        try schema_mod.initOrRecover(self);
-
         // Structured event log (best-effort; failure to open disables it).
+        // Opened BEFORE initOrRecover so schema-recovery events (e.g.
+        // schema_migrate_outcomes_request_seq) reach the file; those early
+        // lines carry the provisional incarnation 0 until the real one is
+        // determined below.
         switch (options.event_log) {
             .off => {},
             .default => {
                 const log_path = std.fmt.allocPrintSentinel(allocator, "{s}.events.log", .{path}, 0) catch return error.OutOfMemory;
                 defer allocator.free(log_path);
-                self.event_log = EventLog.open(log_path, self.incarnation);
+                self.event_log = EventLog.open(log_path, 0);
             },
             .path => |lp| {
                 const log_path = std.fmt.allocPrintSentinel(allocator, "{s}", .{lp}, 0) catch return error.OutOfMemory;
                 defer allocator.free(log_path);
-                self.event_log = EventLog.open(log_path, self.incarnation);
+                self.event_log = EventLog.open(log_path, 0);
             },
         }
+
+        try schema_mod.initOrRecover(self);
+        self.event_log.incarnation = self.incarnation;
+
         self.event_log.log("db_open", "fresh={any} incarnation={d} commit_seq={d} sqlite={s}", .{
             self.incarnation == 1, self.incarnation, self.commit_seq, sqlite.libVersionString(),
         });
