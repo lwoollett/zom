@@ -405,7 +405,7 @@ pub fn emitModels(alloc: std.mem.Allocator, a: *map.Analysis) ![]u8 {
 
 // ---------------------------------------------------------------------------
 
-fn domainClasses(alloc: std.mem.Allocator, a: *map.Analysis) ![]const *const ir.Class {
+pub fn domainClasses(alloc: std.mem.Allocator, a: *map.Analysis) ![]const *const ir.Class {
     var out: std.ArrayListUnmanaged(*const ir.Class) = .empty;
     for (a.schema.classes) |*c| {
         if (a.roleOf(c) != .domain) continue;

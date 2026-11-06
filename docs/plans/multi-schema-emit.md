@@ -113,3 +113,24 @@ consciously to `67c232dc6d6cb8b8`).
 
 Next P2 slices: engine stubs from typeSources method signatures,
 main.zig + build.zig skeleton, test skeletons, README gen.
+
+## P2 scaffold — COMPLETE app emission (same shift, slice 2)
+
+`zom-convert scaffold <schemas...> --out <dir> --name <app>` emits a
+**compiling, runnable app** (8 files): models.zig, routes.generated.zig,
+engine_stubs.generated.zig (JADE method bodies as TODO stubs with
+faithful signatures — params typed String/Integer/refs/Date/…,
+condition methods `!bool`, zero-value returns), main.zig (db open,
+registerAll, ensureRoot, route dispatch over the table; unique
+handler stubs → 501 TODO; the stubs are compile-checked via a
+comptime import), src/tests.zig (smoke: open/register/root — green),
+build.zig (apps-dir convention; zom carries its SQLite), README.md
+(regen command + route table).
+
+**build.zig.zon is FIRST-GENERATION ONLY**: zig 0.17
+registry-validates the package fingerprint (paste the suggestion from
+the first `zig build`); regeneration never overwrites the file.
+
+Dogfood: apps/scaffold-demo (conversion repo) is 100% converter
+output — builds, tests green, serves the route table (TODO 501s),
+regen byte-stable (pinned by a converter-suite determinism test).
