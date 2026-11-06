@@ -21,6 +21,9 @@ pub const Error = error{
     CascadeLimitExceeded,
     OwnershipCycle,
     InvalidReference,
+    /// Attaching a collection already owned by a different owner
+    /// property (S4.1; deterministic application-rule violation).
+    CollectionAlreadyOwned,
     DuplicateKey,
     RequestExpired,
     InjectedFault,
@@ -129,6 +132,19 @@ pub const StagedObject = struct {
     payload: []const u8,
     base_edition: u64,
     flags: u32 = 0,
+};
+
+/// Identity of one collection-valued property slot (S4.1): the owner
+/// object plus the property id.
+pub const SlotKey = struct { owner: u64, prop: u32 };
+
+/// One validated collection-ownership attach (S4.1), produced by the
+/// commit-time walk over final staged payloads and applied as the
+/// collections owner-column write.
+pub const OwnedAttach = struct {
+    serial: u64,
+    owner_serial: u64,
+    property_id: u32,
 };
 
 /// Object flag bits (objects.flags column).

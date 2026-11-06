@@ -4,6 +4,7 @@
 const std = @import("std");
 const zom = @import("zom");
 const Ref = zom.Ref;
+const SeqRef = zom.SeqRef;
 
 const Customer = struct {
     pub const zom = .{
@@ -34,6 +35,17 @@ const Order = struct {
     customer: ?Ref(Customer) = null,
 };
 
+/// S4.1 owned-collection holder (payload-level remote test).
+const Holder = struct {
+    pub const zom = .{
+        .class_id = 9203,
+        .layout_version = 1,
+        .property_ids = .{ .name = 1, .items = 2 },
+    };
+    name: []const u8,
+    items: ?SeqRef(Customer) = null,
+};
+
 const token = [16]u8{ 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7 };
 
 const Env = struct {
@@ -49,6 +61,7 @@ const Env = struct {
         errdefer db.close();
         try db.registerClass(Customer);
         try db.registerClass(Order);
+        try db.registerClass(Holder);
         const server = try zom.Server.start(std.testing.allocator, db, token);
         return .{ .path = path, .tmp = tmp, .db = db, .server = server };
     }
@@ -311,4 +324,80 @@ fn encodeOrder(alloc: std.mem.Allocator, order_number: i64, amount: f64, custome
     var buf: std.ArrayList(u8) = .empty;
     try zom.codec.encode(Order, alloc, &value, &buf);
     return buf.items;
+}
+
+test "remote owned collections: createSeq (v4), payload attach, owner-delete cascade" {
+    var env = try Env.init();
+    defer env.deinit();
+    const client = try env.client();
+    defer client.close();
+
+    var tx = try client.begin(.read_write);
+    defer tx.abort() catch {};
+
+    // Payload-level create of the holder (property 2 = items, reference
+    // tag carries the collection serial).
+    var buf: [64]u8 = undefined;
+    var n: usize = 0;
+    // Canonical payload: prop 1 (name string), prop 2 (reference, 24B).
+    const seq_serial = try tx.createSeq(9201); // Customer class id
+    try std.testing.expect(seq_serial > 0);
+
+    // property 1: string "holder"
+    std.mem.writeInt(u32, buf[n..][0..4], 1, .little);
+    n += 4;
+    buf[n] = 5; // tag = string
+    n += 1;
+    std.mem.writeInt(u32, buf[n..][0..4], "holder".len, .little);
+    n += 4;
+    @memcpy(buf[n..][0.."holder".len], "holder");
+    n += "holder".len;
+    // property 2: reference to the sequence
+    std.mem.writeInt(u32, buf[n..][0..4], 2, .little);
+    n += 4;
+    buf[n] = 6; // tag = reference
+    n += 1;
+    @memcpy(buf[n..][0..16], &env.db.db_id);
+    n += 16;
+    std.mem.writeInt(u64, buf[n..][0..8], seq_serial, .little);
+    n += 8;
+
+    const created = try tx.create(9203, 1, buf[0..n]);
+    const holder_serial = created.serial;
+    try std.testing.expect(created.serial > 0);
+
+    switch (try tx.commit(null)) {
+        .committed => {},
+        .conflict => return error.TestUnexpectedConflict,
+    }
+
+    // The attach landed: owner columns on the collections row.
+    {
+        var stmt = try env.db.writer.prepare(
+            "SELECT owner_serial, owner_property_id FROM collections WHERE serial = ?;",
+        );
+        defer stmt.finalize();
+        try stmt.bindInt(1, @intCast(seq_serial));
+        if (try stmt.step() != .row) return error.StorageError;
+        try std.testing.expectEqual(@as(i64, @intCast(holder_serial)), stmt.columnInt(0));
+        try std.testing.expectEqual(@as(i64, 2), stmt.columnInt(1));
+    }
+
+    // Owner delete cascades the collection over the wire.
+    {
+        var tx2 = try client.begin(.read_write);
+        defer tx2.abort() catch {};
+        try tx2.delete(holder_serial);
+        switch (try tx2.commit(null)) {
+            .committed => {},
+            .conflict => return error.TestUnexpectedConflict,
+        }
+    }
+    {
+        var stmt = try env.db.writer.prepare("SELECT count(*) FROM collections WHERE serial = ?;");
+        defer stmt.finalize();
+        try stmt.bindInt(1, @intCast(seq_serial));
+        if (try stmt.step() != .row) return error.StorageError;
+        try std.testing.expectEqual(@as(i64, 0), stmt.columnInt(0));
+    }
 }

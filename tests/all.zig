@@ -22,4 +22,8 @@ comptime {
     _ = @import("event_log_sweep_test.zig");
     _ = @import("remote_parity_test.zig");
     _ = @import("protocol_fuzz_test.zig");
+    _ = @import("collection_props_test.zig");
+    _ = @import("compound_member_key_test.zig");
+    _ = @import("blessed_scalars_test.zig");
+    _ = @import("seq_inplace_test.zig");
 }

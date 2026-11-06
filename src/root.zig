@@ -26,7 +26,7 @@ const std = @import("std");
 
 /// zom semantic version. Protocol-level compatibility is gated by
 /// `protocol.protocol_version` (wire handshake), not this string.
-pub const version = "0.5.1";
+pub const version = "0.6.0";
 
 pub const ids = @import("model/ids.zig");
 pub const Oid = ids.Oid;
@@ -36,6 +36,11 @@ pub const Ref = ids.Ref;
 pub const schema = @import("model/schema.zig");
 pub const codec = @import("model/codec.zig");
 pub const auto_id = @import("model/auto_id.zig");
+pub const scalars = @import("model/scalars.zig");
+pub const Decimal = scalars.Decimal;
+pub const Date = scalars.Date;
+pub const Time = scalars.Time;
+pub const TimeStamp = scalars.TimeStamp;
 
 pub const sqlite = @import("storage/sqlite.zig");
 

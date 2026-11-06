@@ -24,6 +24,9 @@ pub const ProblemKind = enum {
     duplicate_unique_key,
     ownership_cycle,
     member_key_index_mismatch,
+    /// S4.1: collections owner columns and owner payloads disagree (one
+    /// direction or the other).
+    owned_collection_mismatch,
 };
 
 pub const Problem = struct {
@@ -259,6 +262,81 @@ pub fn certify(db: anytype, alloc: std.mem.Allocator) !Report {
         }
     }
 
+    // 8b. Owned collections (S4.1), BOTH directions: every collections
+    // row with an owner must be pointed at by the owner's payload for
+    // exactly that property, and every non-null collection-valued
+    // property value must point at a row owned by exactly this
+    // (owner, property).
+    {
+        const codec = @import("../model/codec.zig");
+        // Direction 1: rows -> payloads.
+        {
+            var stmt = try conn.prepare(
+                "SELECT serial, owner_serial, owner_property_id FROM collections WHERE owner_serial != 0;",
+            );
+            defer stmt.finalize();
+            while (try stmt.step() == .row) {
+                const cserial: u64 = @intCast(@max(stmt.columnInt(0), 0));
+                const owner: u64 = @intCast(@max(stmt.columnInt(1), 0));
+                const prop: u32 = @intCast(std.math.clamp(stmt.columnInt(2), 0, std.math.maxInt(i32)));
+                var ostmt = try conn.prepare("SELECT class_id, payload FROM objects WHERE serial = ?;");
+                defer ostmt.finalize();
+                try ostmt.bindInt(1, @intCast(owner));
+                if (try ostmt.step() != .row) {
+                    try problems.append(alloc, .{ .kind = .owned_collection_mismatch, .serial = cserial });
+                    continue;
+                }
+                const class_id: u64 = @intCast(@max(ostmt.columnInt(0), 0));
+                const vt = db.registry.classFor(class_id) orelse continue;
+                var matches = false;
+                const view = (codec.readProperty(ostmt.columnBlob(1), prop) catch null);
+                if (view != null and view.?.tag == .reference and view.?.value.len == 24) {
+                    const vserial = std.mem.readInt(u64, view.?.value[16..24], .little);
+                    if (vserial == cserial) matches = true;
+                }
+                // The property must ALSO be declared a collection prop of
+                // the owner's class, and its value must read back.
+                var found = false;
+                for (vt.collection_props) |cp| {
+                    if (cp.property_id != prop) continue;
+                    found = true;
+                    if (!matches) {
+                        try problems.append(alloc, .{ .kind = .owned_collection_mismatch, .serial = cserial });
+                    }
+                }
+                if (!found) {
+                    try problems.append(alloc, .{ .kind = .owned_collection_mismatch, .serial = cserial });
+                }
+            }
+        }
+        // Direction 2: payloads -> rows.
+        {
+            var stmt = try conn.prepare("SELECT serial, class_id, payload FROM objects;");
+            defer stmt.finalize();
+            while (try stmt.step() == .row) {
+                const owner: u64 = @intCast(@max(stmt.columnInt(0), 0));
+                const vt = db.registry.classFor(@intCast(@max(stmt.columnInt(1), 0))) orelse continue;
+                if (vt.collection_props.len == 0) continue;
+                for (vt.collection_props) |cp| {
+                    const view = (codec.readProperty(stmt.columnBlob(2), cp.property_id) catch null) orelse continue;
+                    if (view.tag != .reference or view.value.len != 24) continue;
+                    const cserial = std.mem.readInt(u64, view.value[16..24], .little);
+                    var cstmt = try conn.prepare(
+                        "SELECT count(*) FROM collections WHERE serial = ? AND owner_serial = ? AND owner_property_id = ?;",
+                    );
+                    defer cstmt.finalize();
+                    try cstmt.bindInt(1, @intCast(cserial));
+                    try cstmt.bindInt(2, @intCast(owner));
+                    try cstmt.bindInt(3, @intCast(cp.property_id));
+                    _ = try cstmt.step();
+                    if (cstmt.columnInt(0) != 1) {
+                        try problems.append(alloc, .{ .kind = .owned_collection_mismatch, .serial = cserial });
+                    }
+                }
+            }
+        }
+    }
+
     // 9. Member-key index agreement, BOTH directions: every index row must
     // be reproducible from the member's authoritative payload (key matches,
     // edge exists, condition holds), and every edge of a keyed relationship
@@ -287,7 +365,7 @@ pub fn certify(db: anytype, alloc: std.mem.Allocator) !Report {
                 continue;
             }
             const vt = db.registry.classFor(@intCast(@max(fobj.columnInt(0), 0))) orelse continue;
-            const payload_key = (vt.key_of(fobj.columnBlob(1), rel.member_key_property_id, db.certifier_scratch.allocator()) catch continue) orelse {
+            const payload_key = (vt.key_of(fobj.columnBlob(1), rel.member_key_property_ids, db.certifier_scratch.allocator()) catch continue) orelse {
                 try problems.append(alloc, .{ .kind = .member_key_index_mismatch, .serial = member });
                 continue;
             };
@@ -309,7 +387,7 @@ pub fn certify(db: anytype, alloc: std.mem.Allocator) !Report {
 
         // Direction 2: every conditioned edge of a keyed rel is indexed.
         for (db.registry.relationships()) |rel| {
-            if (rel.member_key_property_id == 0) continue;
+            if (rel.member_key_property_ids.len == 0) continue;
             var estmt = try conn.prepare(
                 "SELECT from_serial, to_serial, o.payload FROM reference_edges e JOIN objects o ON o.serial = e.from_serial WHERE e.relationship_id = ?;",
             );
@@ -320,7 +398,7 @@ pub fn certify(db: anytype, alloc: std.mem.Allocator) !Report {
                 const owner: u64 = @intCast(@max(estmt.columnInt(1), 0));
                 const vt = db.registry.classFor(rel.source_class_id) orelse continue;
                 if (rel.condition) |cd| {
-                    const ck = (vt.key_of(estmt.columnBlob(2), cd.property_id, db.certifier_scratch.allocator()) catch continue) orelse continue;
+                    const ck = (vt.key_of(estmt.columnBlob(2), &.{cd.property_id}, db.certifier_scratch.allocator()) catch continue) orelse continue;
                     if (!std.mem.eql(u8, ck, cd.expected_key)) continue; // condition false: not indexed
                 }
                 var kst = try conn.prepare(

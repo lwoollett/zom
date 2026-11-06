@@ -194,10 +194,13 @@ pub fn dispatch(state: *Server.ConnState, hdr: protocol.RequestHeader, dec: *pro
         },
         .create_collection => {
             const tx = try txnFor(state, try dec.u64v());
-            const kind = try dec.u8v(); // 0 = set, 1 = dict
+            const kind = try dec.u8v(); // 0 = set, 1 = dict, 2 = sequence (v4)
             const element_class_id = try dec.u64v();
             if (kind == 0) {
                 const serial = try tx.createSetRaw(element_class_id);
+                try enc.u64v(a, serial);
+            } else if (kind == 2) {
+                const serial = try tx.createSeqRaw(element_class_id);
                 try enc.u64v(a, serial);
             } else {
                 const key_kind = try dec.u8v();
@@ -205,6 +208,20 @@ pub fn dispatch(state: *Server.ConnState, hdr: protocol.RequestHeader, dec: *pro
                 const serial = try tx.createDictRaw(element_class_id, key_kind, unique_raw != 0);
                 try enc.u64v(a, serial);
             }
+        },
+        .seq_set_at => {
+            const tx = try txnFor(state, try dec.u64v());
+            const serial = try dec.u64v();
+            const position = try dec.u64v();
+            const member = try dec.u64v();
+            try tx.seqSetAtRaw(serial, position, member);
+        },
+        .seq_swap => {
+            const tx = try txnFor(state, try dec.u64v());
+            const serial = try dec.u64v();
+            const a_pos = try dec.u64v();
+            const b_pos = try dec.u64v();
+            try tx.seqSwapRaw(serial, a_pos, b_pos);
         },
         .delete_collection => {
             const tx = try txnFor(state, try dec.u64v());
@@ -366,6 +383,19 @@ pub fn dispatch(state: *Server.ConnState, hdr: protocol.RequestHeader, dec: *pro
                         std.mem.writeInt(u64, &b8, oid.serial, .little);
                         try enc.buf.appendSlice(a, &b8);
                     },
+                    .decimal, .date, .time, .timestamp => |units| {
+                        const code: u8 = switch (v) {
+                            .decimal => 6,
+                            .date => 7,
+                            .time => 8,
+                            .timestamp => 9,
+                            else => unreachable,
+                        };
+                        try enc.u8v(a, code);
+                        var b8: [8]u8 = undefined;
+                        std.mem.writeInt(u64, &b8, @bitCast(units), .little);
+                        try enc.buf.appendSlice(a, &b8);
+                    },
                 }
             }
         },
@@ -392,6 +422,19 @@ pub fn dispatch(state: *Server.ConnState, hdr: protocol.RequestHeader, dec: *pro
                     const b = try dec.bytes();
                     if (b.len != 8) return error.ProtocolMismatch;
                     break :blk .{ .reference = .{ .database_id = db_id, .serial = std.mem.readInt(u64, b[0..8], .little) } };
+                },
+                // S4.3 blessed scalars (protocol v4): 8-byte LE units/ms.
+                6, 7, 8, 9 => blk: {
+                    const b = try dec.bytes();
+                    if (b.len != 8) return error.ProtocolMismatch;
+                    const v: i64 = @bitCast(std.mem.readInt(u64, b[0..8], .little));
+                    break :blk switch (kind) {
+                        6 => Transaction.DynamicValue{ .decimal = v },
+                        7 => Transaction.DynamicValue{ .date = v },
+                        8 => Transaction.DynamicValue{ .time = v },
+                        9 => Transaction.DynamicValue{ .timestamp = v },
+                        else => unreachable,
+                    };
                 },
                 else => return error.ProtocolMismatch,
             };

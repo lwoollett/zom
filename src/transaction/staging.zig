@@ -109,7 +109,7 @@ pub fn stagedEdgesOf(tx: *Transaction, staged: StagedObject) Error![]const regis
 
 pub fn stagedConditionHolds(tx: *Transaction, staged: StagedObject, cond: registry_mod.Condition) Error!bool {
     const vt = tx.db.registry.classFor(staged.class_id) orelse return false;
-    const key = (vt.key_of(staged.payload, cond.property_id, tx.arena()) catch |err| switch (err) {
+    const key = (vt.key_of(staged.payload, &.{cond.property_id}, tx.arena()) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return error.CorruptionDetected,
     }) orelse return false;
@@ -188,4 +188,75 @@ pub fn readMetaU64(conn: sqlite.Conn, key: []const u8) Error!?u64 {
     const blob = stmt.columnBlob(0);
     if (blob.len != 8) return error.StorageError;
     return std.mem.readInt(u64, blob[0..8], .little);
+}
+
+// ---------------------------------------------------------------------------
+// Owned collections (S4.1)
+// ---------------------------------------------------------------------------
+
+/// Read one collection-valued property's target serial from a canonical
+/// payload (0 = null/absent). Cross-database serials are invalid:
+/// collections are local objects.
+pub fn readCollectionSerial(tx: *Transaction, payload: []const u8, property_id: u32) Error!u64 {
+    const view = (try codec.readProperty(payload, property_id)) orelse return 0;
+    if (view.tag == .null) return 0;
+    if (view.tag != .reference or view.value.len != 24) return error.CorruptionDetected;
+    var db_id: ids.DatabaseId = undefined;
+    @memcpy(&db_id, view.value[0..16]);
+    if (!std.mem.eql(u8, &db_id, &tx.db.db_id)) return error.InvalidReference;
+    return std.mem.readInt(u64, view.value[16..24], .little);
+}
+
+/// Stage the owned-collection consequences of an object's death (S4.1):
+/// every non-null collection-valued property value in the FINAL payload
+/// is queued for deletion with its owner. Payload slots die with the
+/// object (delete / cascade discard), so capture runs at each removal
+/// point — never later from the tx maps.
+pub fn discardOwnedCollections(tx: *Transaction, owner: u64, class_id: u64, payload: []const u8) Error!void {
+    const vt = tx.db.registry.classFor(class_id) orelse return; // unregistered classes fail relationship validation anyway
+    if (vt.collection_props.len == 0) return;
+    for (vt.collection_props) |cp| {
+        // Every value the slot EVER held this tx dies with the owner —
+        // same-tx intermediates included (they were displaced, not
+        // committed, but their created rows must not land).
+        const final_serial = try readCollectionSerial(tx, payload, cp.property_id);
+        if (final_serial != 0) try killOwnedCollection(tx, final_serial);
+        if (tx.owned_slot_values.get(.{ .owner = owner, .prop = cp.property_id })) |held| {
+            for (held.items) |serial| {
+                if (serial != final_serial) try killOwnedCollection(tx, serial);
+            }
+        }
+    }
+}
+
+pub fn killOwnedCollection(tx: *Transaction, serial: u64) Error!void {
+    // A same-transaction-created collection dies entirely (creation
+    // + deltas discarded); a committed one is deleted at apply.
+    _ = tx.created_collections.remove(serial);
+    _ = tx.collection_deltas.remove(serial);
+    try tx.deleted_collections.put(tx.arena(), serial, {});
+    tx.db.event_log.log("owned_collection_deleted", "serial={d} cause=owner_dead", .{serial});
+}
+
+/// Record the before/after values of one collection-valued slot write
+/// (S4.1). Called at the set site with the resolved pre-write payload
+/// and the new payload: every distinct value the slot held joins the
+/// slot's history so the commit walk can kill displaced intermediates
+/// that no committed payload ever shows.
+pub fn recordOwnedSlotValue(tx: *Transaction, owner: u64, prop_id: u32, old_payload: []const u8, new_payload: []const u8) Error!void {
+    const old_s = try readCollectionSerial(tx, old_payload, prop_id);
+    const new_s = try readCollectionSerial(tx, new_payload, prop_id);
+    if (old_s == new_s) return;
+    const a = tx.arena();
+    const key = types.SlotKey{ .owner = owner, .prop = prop_id };
+    const gop = try tx.owned_slot_values.getOrPut(a, key);
+    if (!gop.found_existing) gop.value_ptr.* = .empty;
+    for ([_]u64{ old_s, new_s }) |serial| {
+        if (serial == 0) continue;
+        var seen = false;
+        for (gop.value_ptr.items) |v| {
+            if (v == serial) seen = true;
+        }
+        if (!seen) try gop.value_ptr.append(a, serial);
+    }
 }

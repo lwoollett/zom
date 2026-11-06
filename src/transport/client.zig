@@ -353,6 +353,40 @@ pub const Client = struct {
             return dec.u64v();
         }
 
+        /// In-place sequence replace (protocol v4).
+        pub fn seqSetAt(self: RemoteTxn, serial: u64, position: u64, member: u64) !void {
+            const a = self.client.arena_state.allocator();
+            var enc = protocol.Encoder.init();
+            try enc.u64v(a, self.txn_id);
+            try enc.u64v(a, serial);
+            try enc.u64v(a, position);
+            try enc.u64v(a, member);
+            _ = try self.client.request(.seq_set_at, enc.buf.items);
+        }
+
+        /// In-place sequence swap (protocol v4).
+        pub fn seqSwap(self: RemoteTxn, serial: u64, a_pos: u64, b_pos: u64) !void {
+            const a = self.client.arena_state.allocator();
+            var enc = protocol.Encoder.init();
+            try enc.u64v(a, self.txn_id);
+            try enc.u64v(a, serial);
+            try enc.u64v(a, a_pos);
+            try enc.u64v(a, b_pos);
+            _ = try self.client.request(.seq_swap, enc.buf.items);
+        }
+
+        /// Sequence create over the wire (protocol v4, kind=2).
+        pub fn createSeq(self: RemoteTxn, element_class_id: u64) !u64 {
+            const a = self.client.arena_state.allocator();
+            var enc = protocol.Encoder.init();
+            try enc.u64v(a, self.txn_id);
+            try enc.u8v(a, 2);
+            try enc.u64v(a, element_class_id);
+            const body = try self.client.request(.create_collection, enc.buf.items);
+            var dec = protocol.Decoder.init(body);
+            return dec.u64v();
+        }
+
         pub fn deleteCollection(self: RemoteTxn, coll: u64) !void {
             const a = self.client.arena_state.allocator();
             var enc = protocol.Encoder.init();
@@ -528,6 +562,10 @@ pub const Client = struct {
                 3 => .{ .uint = try dec.u64v() },
                 4 => .{ .text = try a.dupe(u8, try dec.bytes()) },
                 5 => .{ .reference = .{ .database_id = try dec.id16(), .serial = try dec.u64v() } },
+                6 => .{ .decimal = @bitCast(try dec.u64v()) },
+                7 => .{ .date = @bitCast(try dec.u64v()) },
+                8 => .{ .time = @bitCast(try dec.u64v()) },
+                9 => .{ .timestamp = @bitCast(try dec.u64v()) },
                 else => error.ProtocolMismatch,
             };
         }
@@ -538,6 +576,10 @@ pub const Client = struct {
             uint: u64,
             text: []const u8,
             reference: struct { database_id: [16]u8, serial: u64 },
+            decimal: i64,
+            date: i64,
+            time: i64,
+            timestamp: i64,
         };
 
         pub fn setDynamic(self: RemoteTxn, serial: u64, property_id: u32, value: DynamicValue) !void {
@@ -570,6 +612,26 @@ pub const Client = struct {
                     try enc.u8v(a, 5);
                     try enc.id16(a, r.database_id);
                     std.mem.writeInt(u64, &b8, r.serial, .little);
+                    try enc.bytes(a, &b8);
+                },
+                .decimal => |d| {
+                    try enc.u8v(a, 6);
+                    std.mem.writeInt(u64, &b8, @bitCast(d), .little);
+                    try enc.bytes(a, &b8);
+                },
+                .date => |d| {
+                    try enc.u8v(a, 7);
+                    std.mem.writeInt(u64, &b8, @bitCast(d), .little);
+                    try enc.bytes(a, &b8);
+                },
+                .time => |t| {
+                    try enc.u8v(a, 8);
+                    std.mem.writeInt(u64, &b8, @bitCast(t), .little);
+                    try enc.bytes(a, &b8);
+                },
+                .timestamp => |t| {
+                    try enc.u8v(a, 9);
+                    std.mem.writeInt(u64, &b8, @bitCast(t), .little);
                     try enc.bytes(a, &b8);
                 },
             }

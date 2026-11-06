@@ -70,8 +70,16 @@ const schema_ddl = [_]Ddl{
     \\  element_class_id INTEGER NOT NULL,
     \\  key_kind INTEGER NOT NULL,
     \\  unique_keys INTEGER NOT NULL,
-    \\  revision INTEGER NOT NULL
+    \\  revision INTEGER NOT NULL,
+    \\  owner_serial INTEGER NOT NULL DEFAULT 0,
+    \\  owner_property_id INTEGER NOT NULL DEFAULT 0
     \\)
+    },
+    // NOTE fresh_only: on pre-S4.1 databases the owner columns don't
+    // exist when recovery DDL runs — migrateCollectionsOwner adds both
+    // the columns and this index after recovery.
+    .{ .kind = .index, .name = "collections_owner", .fresh_only = true, .body =
+    \\ ON collections(owner_serial)
     },
     .{ .kind = .table, .name = "collection_entries", .body =
     \\(
@@ -276,6 +284,7 @@ pub fn initOrRecover(db: *Database) Error!void {
     // so older dev databases upgrade in place.
     try db.writer.exec(recovery_schema_sql);
     try migrateOutcomesRequestSeq(db);
+    try migrateCollectionsOwner(db);
     if (try metaU64(db, "root_revision") == null) {
         const root_rev_zero = le64(0);
         try putMetaRaw(db, "root_revision", &root_rev_zero);
@@ -339,6 +348,23 @@ pub fn migrateOutcomesRequestSeq(db: *Database) Error!void {
     if (check.columnInt(0) != 0) return;
     try db.writer.exec("ALTER TABLE commit_outcomes ADD COLUMN request_seq INTEGER NOT NULL DEFAULT 0;");
     db.event_log.logPlain("schema_migrate_outcomes_request_seq");
+}
+
+/// Add the owned-collection columns to `collections` for databases
+/// created before collection-valued properties existed (S4.1). 0/0
+/// means unowned — existing rows keep that meaning.
+pub fn migrateCollectionsOwner(db: *Database) Error!void {
+    var check = try db.writer.prepare(
+        "SELECT count(*) FROM pragma_table_info('collections') WHERE name = 'owner_serial';",
+    );
+    defer check.finalize();
+    const step = try check.step();
+    std.debug.assert(step == .row);
+    if (check.columnInt(0) != 0) return;
+    try db.writer.exec("ALTER TABLE collections ADD COLUMN owner_serial INTEGER NOT NULL DEFAULT 0;");
+    try db.writer.exec("ALTER TABLE collections ADD COLUMN owner_property_id INTEGER NOT NULL DEFAULT 0;");
+    try db.writer.exec("CREATE INDEX IF NOT EXISTS collections_owner ON collections(owner_serial);");
+    db.event_log.logPlain("schema_migrate_collections_owner");
 }
 
 pub fn le64(v: u64) [8]u8 {

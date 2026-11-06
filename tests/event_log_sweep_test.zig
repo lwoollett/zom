@@ -28,10 +28,15 @@
 //!                  migration_activate_done
 //!   schema upgrade: schema_migrate_outcomes_request_seq (legacy DB
 //!                  without commit_outcomes.request_seq, reopened in place)
+//!   owned collections (S4.1): collection_owned, owned_collection_deleted
+//!                  (owner_dead / replaced / displaced),
+//!                  collection_already_owned, owned_attach_missing,
+//!                  schema_migrate_collections_owner
 
 const std = @import("std");
 const zom = @import("zom");
 const Ref = zom.Ref;
+const SeqRef = zom.SeqRef;
 
 // ---------------------------------------------------------------------------
 // Model fixtures (class ids 49xxx are unique across the test tree)
@@ -218,6 +223,17 @@ const MItemV3 = struct {
     a: i64,
     b: i64,
     c: i64,
+};
+
+/// Owned-collection fixtures (S4.1): a holder with a Seq-valued slot.
+const SweepHolder = struct {
+    pub const zom = .{
+        .class_id = 49501,
+        .layout_version = 1,
+        .property_ids = .{ .name = 1, .items = 2 },
+    };
+    name: []const u8,
+    items: ?SeqRef(Whoop) = null,
 };
 
 // ---------------------------------------------------------------------------
@@ -887,4 +903,84 @@ test "event log sweep: schema upgrade" {
     // readLog borrows a shared stack buffer — do not free `content`.
     const content = try readLog(log_path);
     try expectLogged(content, "schema_migrate_outcomes_request_seq");
+}
+
+// ---------------------------------------------------------------------------
+// Owned collections (S4.1)
+// ---------------------------------------------------------------------------
+
+test "event log sweep: owned collections" {
+    var tdb = try TestDb.init();
+    defer tdb.deinit();
+    const log_path = try tdb.logPath();
+    defer std.testing.allocator.free(log_path);
+
+    {
+        const db = try tdb.open();
+        defer db.close();
+        try db.registerClass(Whoop);
+        try db.registerClass(SweepHolder);
+
+        var session = db.session();
+        defer session.deinit();
+
+        // Attach + replace in one commit: collection_owned (twice —
+        // attach and the replacement), owned_collection_deleted
+        // (replaced).
+        {
+            var tx = try session.begin(.read_write);
+            defer tx.deinit();
+            const h = try tx.create(SweepHolder, .{ .name = "h" });
+            const s1 = try tx.createSeq(Whoop);
+            try tx.set(h, .items, s1);
+            const s2 = try tx.createSeq(Whoop);
+            try tx.set(h, .items, s2); // s1 displaced
+            switch (try tx.commit()) {
+                .committed => {},
+                .conflict => return error.UnexpectedConflict,
+            }
+        }
+        // Owner delete: owned_collection_deleted (owner_dead).
+        {
+            var tx = try session.begin(.read_write);
+            defer tx.deinit();
+            const h = (try tx.getRoot(SweepHolder, "nope")) orelse blk: {
+                const hh = try tx.create(SweepHolder, .{ .name = "dying" });
+                const s = try tx.createSeq(Whoop);
+                try tx.set(hh, .items, s);
+                break :blk hh;
+            };
+            try tx.delete(h);
+            switch (try tx.commit()) {
+                .committed => {},
+                .conflict => return error.UnexpectedConflict,
+            }
+        }
+        // Exclusivity rejection: collection_already_owned.
+        {
+            var tx = try session.begin(.read_write);
+            defer tx.deinit();
+            const h1 = try tx.create(SweepHolder, .{ .name = "one" });
+            const h2 = try tx.create(SweepHolder, .{ .name = "two" });
+            const s = try tx.createSeq(Whoop);
+            try tx.set(h1, .items, s);
+            switch (try tx.commit()) {
+                .committed => {},
+                .conflict => return error.UnexpectedConflict,
+            }
+            var tx2 = try session.begin(.read_write);
+            defer tx2.deinit();
+            const h2r = zom.Ref(SweepHolder).fromOid(.{ .database_id = db.db_id, .serial = h2.oid.serial });
+            const sr = zom.SeqRef(Whoop).fromOid(.{ .database_id = db.db_id, .serial = s.oid.serial });
+            try tx2.set(h2r, .items, sr);
+            if (tx2.commit()) |_| return error.UnexpectedSuccess else |e| {
+                try std.testing.expectEqual(error.CollectionAlreadyOwned, e);
+            }
+        }
+    }
+
+    const content = try readLog(log_path);
+    try expectLogged(content, "collection_owned");
+    try expectLogged(content, "owned_collection_deleted");
+    try expectLogged(content, "collection_already_owned");
 }

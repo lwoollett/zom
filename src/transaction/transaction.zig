@@ -85,6 +85,15 @@ pub const Transaction = struct {
     collection_read_set: std.AutoHashMapUnmanaged(u64, u64) = .empty,
     collection_deltas: std.AutoHashMapUnmanaged(u64, coll.CollectionDelta) = .empty,
     created_collections: std.AutoHashMapUnmanaged(u64, coll.CollectionMeta) = .empty,
+    /// Validated owned-collection attaches (S4.1), produced by the
+    /// commit walk (`commit.validateOwnedCollections`) and applied as
+    /// the collections owner-column writes.
+    owned_attaches: std.ArrayListUnmanaged(types.OwnedAttach) = .empty,
+    /// Every collection serial a collection-valued property slot HELD
+    /// during this transaction (S4.1): same-tx intermediates that never
+    /// reach a committed payload still die when displaced — recorded at
+    /// the set site (mutation-site capture, not coalescing).
+    owned_slot_values: std.AutoHashMapUnmanaged(types.SlotKey, std.ArrayListUnmanaged(u64)) = .empty,
     deleted_collections: std.AutoHashMapUnmanaged(u64, void) = .empty,
 
     // Named roots: reads depend on the root-directory revision.
@@ -212,6 +221,8 @@ pub const Transaction = struct {
         self.collection_read_set.deinit(self.arena());
         self.collection_deltas.deinit(self.arena());
         self.created_collections.deinit(self.arena());
+        self.owned_attaches.deinit(self.arena());
+        self.owned_slot_values.deinit(self.arena());
         self.deleted_collections.deinit(self.arena());
         self.root_writes.deinit(self.arena());
         self.edge_read_set.deinit(self.arena());
@@ -518,6 +529,20 @@ pub const Transaction = struct {
         try staging.checkStagedLimits(self, payload.items.len);
         self.staged_bytes += payload.items.len;
 
+        // S4.1: a collection-valued slot's held values are recorded at
+        // the mutation site — same-tx intermediates must die when
+        // displaced even though no committed payload ever shows them.
+        {
+            const FT = @FieldType(T, field_name);
+            const CoreFT = comptime blk: {
+                if (@typeInfo(FT) == .optional) break :blk @typeInfo(FT).optional.child;
+                break :blk FT;
+            };
+            if (comptime ids.isCollectionRefType(CoreFT)) {
+                try staging.recordOwnedSlotValue(self, serial, prop_id, r.payload, payload.items);
+            }
+        }
+
         const staged = StagedObject{
             .class_id = r.class_id,
             .layout_version = r.layout_version,
@@ -546,6 +571,11 @@ pub const Transaction = struct {
         const serial = ref.oid.serial;
 
         if (self.created.contains(serial)) {
+            // Owned collections die with their owner (S4.1): capture
+            // from the staged payload before the slot is discarded.
+            if (self.created.get(serial)) |slot| {
+                try staging.discardOwnedCollections(self, serial, slot.class_id, slot.payload);
+            }
             _ = self.created.remove(serial);
             // An object created and deleted in this transaction is never
             // persisted; no absence dependency can be violated because
@@ -565,6 +595,10 @@ pub const Transaction = struct {
 
         const r = try self.resolve(T, ref); // records dependency; fails if absent
         try requireMutable(r.flags);
+        // Owned collections die with their owner (S4.1); `r` resolves
+        // the final read-your-writes payload, so replaces this tx are
+        // covered too.
+        try staging.discardOwnedCollections(self, serial, r.class_id, r.payload);
         _ = self.updated.remove(serial);
         try self.deleted.put(self.arena(), serial, {});
     }
@@ -1126,7 +1160,7 @@ pub const Transaction = struct {
     // member payload reads (edition dependencies), so concurrent rekeys
     // conflict; changing the key property re-keys automatically.
 
-    fn memberKeyInfo(comptime Source: type, comptime rel_sel: anytype) struct { rel_id: u32, key_field: []const u8, unique: bool } {
+    fn memberKeyInfo(comptime Source: type, comptime rel_sel: anytype) struct { rel_id: u32, key_fields: []const []const u8, unique: bool } {
         const field_name = comptime schema.fieldName(rel_sel);
         const j = Source.zom;
         const rels = j.relationships;
@@ -1137,12 +1171,131 @@ pub const Transaction = struct {
         if (!@hasField(@TypeOf(rel), "member_key")) {
             @compileError("relationship " ++ @typeName(Source) ++ "." ++ field_name ++ " declares no member_key");
         }
-        const info = @TypeOf(rel.member_key);
+        const MK = @TypeOf(rel.member_key);
+        const key_fields: []const []const u8 = blk: {
+            if (@hasField(MK, "fields")) {
+                comptime {
+                    var ns: []const []const u8 = &.{};
+                    for (rel.member_key.fields) |f| {
+                        ns = ns ++ &[_][]const u8{schema.fieldName(f)};
+                    }
+                    break :blk ns;
+                }
+            }
+            break :blk &[_][]const u8{schema.fieldName(rel.member_key.field)};
+        };
         return .{
             .rel_id = registry_mod.relIdOf(Source, rel_sel),
-            .key_field = schema.fieldName(rel.member_key.field),
-            .unique = if (@hasField(info, "unique")) rel.member_key.unique else false,
+            .key_fields = key_fields,
+            .unique = @hasField(MK, "unique") and rel.member_key.unique,
         };
+    }
+
+    /// The lookup-key TYPE for one member-key declaration: the single
+    /// field's type, or a tuple of the field types (compound, S4.2).
+    fn memberKeyType(comptime Source: type, comptime key_fields: []const []const u8) type {
+        if (key_fields.len == 1) return @FieldType(Source, key_fields[0]);
+        var ts: [key_fields.len]type = undefined;
+        for (key_fields, 0..) |f, i| ts[i] = @FieldType(Source, f);
+        return @Tuple(&ts);
+    }
+
+    /// Canonical member-key bytes from a lookup key (S4.2): byte-for-byte
+    /// agreement with registry keyOfFn — single i64/u64/ref keys are
+    /// 8-byte big-endian, single strings raw, compound components
+    /// concatenate with strings length-framed (u32 LE).
+    fn encodeMemberKey(
+        comptime Source: type,
+        comptime key_fields: []const []const u8,
+        key: anytype,
+        alloc: std.mem.Allocator,
+    ) Error![]const u8 {
+        const K = memberKeyType(Source, key_fields);
+        if (key_fields.len == 1) {
+            const FT = @FieldType(Source, key_fields[0]);
+            const v: FT = key;
+            if (FT == i64 or FT == u64) {
+                var buf: [8]u8 = undefined;
+                const enc = if (FT == i64) coll.encodeKey(i64, v, &buf) else coll.encodeKey(u64, v, &buf);
+                return alloc.dupe(u8, enc);
+            }
+            if (comptime ids.isRefType(FT)) {
+                var buf: [8]u8 = undefined;
+                return alloc.dupe(u8, coll.encodeKey(u64, v.oid.serial, &buf));
+            }
+            if (v.len > coll.max_key_len) return error.KeyTooLong;
+            return alloc.dupe(u8, v);
+        }
+        var out: std.ArrayListUnmanaged(u8) = .empty;
+        inline for (key_fields, 0..) |f, i| {
+            const FT = @FieldType(Source, f);
+            const fname = comptime std.fmt.comptimePrint("{d}", .{i});
+            const v = if (@typeInfo(K) == .@"struct") @field(key, fname) else key;
+            if (FT == i64 or FT == u64) {
+                var buf: [8]u8 = undefined;
+                const enc = if (FT == i64) coll.encodeKey(i64, v, &buf) else coll.encodeKey(u64, v, &buf);
+                try out.appendSlice(alloc, enc);
+            } else if (comptime ids.isRefType(FT)) {
+                var buf: [8]u8 = undefined;
+                try out.appendSlice(alloc, coll.encodeKey(u64, v.oid.serial, &buf));
+            } else {
+                if (v.len > coll.max_key_len) return error.KeyTooLong;
+                var lb: [4]u8 = undefined;
+                std.mem.writeInt(u32, &lb, @intCast(v.len), .little);
+                try out.appendSlice(alloc, &lb);
+                try out.appendSlice(alloc, v);
+            }
+        }
+        return out.toOwnedSlice(alloc);
+    }
+
+    /// Decode canonical member-key bytes back into the lookup-key type
+    /// (mkIter entry keys; string slices borrow the merged-entry bytes,
+    /// which live in the transaction arena).
+    fn decodeMemberKey(
+        comptime Source: type,
+        comptime key_fields: []const []const u8,
+        bytes: []const u8,
+        db_id: ids.DatabaseId,
+    ) Error!memberKeyType(Source, key_fields) {
+        if (key_fields.len == 1) {
+            const FT = @FieldType(Source, key_fields[0]);
+            if (comptime ids.isRefType(FT)) {
+                if (bytes.len != 8) return error.CorruptionDetected;
+                const bits = std.mem.readInt(u64, bytes[0..8], .big);
+                return FT.fromOid(.{ .database_id = db_id, .serial = bits });
+            }
+            return coll.decodeKey(FT, bytes) catch error.CorruptionDetected;
+        }
+        var pos: usize = 0;
+        var out: memberKeyType(Source, key_fields) = undefined;
+        inline for (key_fields, 0..) |f, i| {
+            const FT = @FieldType(Source, f);
+            if (FT == i64 or FT == u64 or comptime ids.isRefType(FT)) {
+                if (pos + 8 > bytes.len) return error.CorruptionDetected;
+                const bits = std.mem.readInt(u64, bytes[pos..][0..8], .big);
+                if (FT == i64) {
+                    const fn1 = comptime std.fmt.comptimePrint("{d}", .{i});
+                    @field(out, fn1) = @as(i64, @bitCast(bits ^ (@as(u64, 1) << 63)));
+                } else if (FT == u64) {
+                    const fn2 = comptime std.fmt.comptimePrint("{d}", .{i});
+                    @field(out, fn2) = bits;
+                } else {
+                    const fn3 = comptime std.fmt.comptimePrint("{d}", .{i});
+                    @field(out, fn3) = FT.fromOid(.{ .database_id = db_id, .serial = bits });
+                }
+                pos += 8;
+            } else {
+                if (pos + 4 > bytes.len) return error.CorruptionDetected;
+                const slen = std.mem.readInt(u32, bytes[pos..][0..4], .little);
+                pos += 4;
+                if (pos + slen > bytes.len) return error.CorruptionDetected;
+                const fn4 = comptime std.fmt.comptimePrint("{d}", .{i});
+                @field(out, fn4) = bytes[pos..][0..slen];
+                pos += slen;
+            }
+        }
+        return out;
     }
 
     /// The member serials of one relationship inverse (committed edges,
@@ -1261,7 +1414,7 @@ pub const Transaction = struct {
                     if (final_owner == null or final_owner.? != owner) continue;
                     if (rel.condition != null and !try staging.stagedConditionHolds(self, staged, rel.condition.?)) continue;
                     const vt = self.db.registry.classFor(staged.class_id) orelse continue;
-                    const key = (vt.key_of(staged.payload, rel.member_key_property_id, a) catch |err| switch (err) {
+                    const key = (vt.key_of(staged.payload, rel.member_key_property_ids, a) catch |err| switch (err) {
                         error.OutOfMemory => return error.OutOfMemory,
                         else => return error.CorruptionDetected,
                     }) orelse continue;
@@ -1284,10 +1437,10 @@ pub const Transaction = struct {
         owner_ref: anytype,
         comptime Source: type,
         comptime rel_sel: anytype,
-    ) Error!DictIterator(Source, @FieldType(Source, memberKeyInfo(Source, rel_sel).key_field)) {
+    ) Error!DictIterator(Source, memberKeyType(Source, memberKeyInfo(Source, rel_sel).key_fields)) {
         try self.requireActive();
         const info = comptime memberKeyInfo(Source, rel_sel);
-        const K = @FieldType(Source, info.key_field);
+        const K = memberKeyType(Source, info.key_fields);
         const a = self.arena();
         const owner = owner_ref.oid.serial;
         try self.recordEdgeDep(owner);
@@ -1296,7 +1449,7 @@ pub const Transaction = struct {
         const entries = try a.alloc(DictEntry(Source, K), raw.len);
         for (raw, 0..) |e, i| {
             entries[i] = .{
-                .key = try coll.decodeKey(K, e.key),
+                .key = try decodeMemberKey(Source, info.key_fields, e.key, self.db.db_id),
                 .member = ids.Ref(Source).fromOid(.{ .database_id = self.db.db_id, .serial = e.member }),
             };
         }
@@ -1311,11 +1464,9 @@ pub const Transaction = struct {
         key: anytype,
     ) Error!?ids.Ref(Source) {
         const info = comptime memberKeyInfo(Source, rel_sel);
-        const K = @FieldType(Source, info.key_field);
         const owner = owner_ref.oid.serial;
         try self.recordEdgeDep(owner);
-        var kb: [8]u8 = undefined;
-        const kbytes = coll.encodeKey(K, key, &kb);
+        const kbytes = try encodeMemberKey(Source, info.key_fields, key, self.arena());
 
         // Fast path: with no staged object writes the committed index
         // seek is exact (read-only transactions, hot lookups).
@@ -1725,6 +1876,65 @@ pub const Transaction = struct {
         }
     }
 
+    /// Replace the member at `position` with `member` — no shifting
+    /// (S4.4): one removal + one addition at the same position key.
+    pub fn seqSetAt(self: *Transaction, seq: anytype, position: u64, member: anytype) Error!void {
+        try self.seqSetAtRaw(seq.oid.serial, position, member.oid.serial);
+    }
+
+    /// Swap the members at two positions (S4.4) — two removals + two
+    /// additions; positions of every other entry are untouched.
+    pub fn seqSwap(self: *Transaction, seq: anytype, a_pos: u64, b_pos: u64) Error!void {
+        try self.seqSwapRaw(seq.oid.serial, a_pos, b_pos);
+    }
+
+    /// Payload-level seqSetAt (remote `seq_set_at`, protocol v4).
+    pub fn seqSetAtRaw(self: *Transaction, serial: u64, position: u64, member_serial: u64) Error!void {
+        try self.requireActive();
+        try self.requireWrite();
+        const meta = try self.checkCollection(.sequence, serial);
+        const d = try self.collectionDelta(serial, meta);
+        const a = self.arena();
+        _ = try staging.resolveSerial(self, member_serial);
+
+        const entries = try self.finalEntries(serial, a);
+        for (entries.items) |e| {
+            const pos = std.mem.readInt(u64, e.key[0..8], .big);
+            if (pos == position) {
+                if (e.member == member_serial) return; // no-op
+                try d.ops.append(a, .{ .remove = .{ .key = e.key, .member = e.member } });
+                try d.ops.append(a, .{ .add = .{ .key = e.key, .member = member_serial } });
+                return;
+            }
+        }
+        return error.NotFound;
+    }
+
+    /// Payload-level seqSwap (remote `seq_swap`, protocol v4).
+    pub fn seqSwapRaw(self: *Transaction, serial: u64, a_pos: u64, b_pos: u64) Error!void {
+        try self.requireActive();
+        try self.requireWrite();
+        if (a_pos == b_pos) return; // no-op
+        const meta = try self.checkCollection(.sequence, serial);
+        const d = try self.collectionDelta(serial, meta);
+        const a = self.arena();
+
+        const entries = try self.finalEntries(serial, a);
+        var ea: ?coll.Entry = null;
+        var eb: ?coll.Entry = null;
+        for (entries.items) |e| {
+            const pos = std.mem.readInt(u64, e.key[0..8], .big);
+            if (pos == a_pos) ea = e;
+            if (pos == b_pos) eb = e;
+        }
+        if (ea == null or eb == null) return error.NotFound;
+        // Remove both first (keys are distinct), then add swapped.
+        try d.ops.append(a, .{ .remove = .{ .key = ea.?.key, .member = ea.?.member } });
+        try d.ops.append(a, .{ .remove = .{ .key = eb.?.key, .member = eb.?.member } });
+        try d.ops.append(a, .{ .add = .{ .key = ea.?.key, .member = eb.?.member } });
+        try d.ops.append(a, .{ .add = .{ .key = eb.?.key, .member = ea.?.member } });
+    }
+
     pub fn seqGet(self: *Transaction, seq: anytype, position: u64) Error!?ids.Ref(@TypeOf(seq).zom_element) {
         const result = try self.seqGetRaw(seq.oid.serial, position);
         switch (result) {
@@ -1959,6 +2169,11 @@ pub const Transaction = struct {
         try self.requireWrite();
         if (serial >= ids.shared_serial_base) return error.LifetimeViolation;
         if (self.created.contains(serial)) {
+            // Owned collections die with their owner (S4.1): capture
+            // from the staged payload before the slot is discarded.
+            if (self.created.get(serial)) |slot| {
+                try staging.discardOwnedCollections(self, serial, slot.class_id, slot.payload);
+            }
             _ = self.created.remove(serial);
             // Same rule as the typed delete: staged memberships of a
             // created-then-deleted object are purged, never committed, and
@@ -1971,6 +2186,9 @@ pub const Transaction = struct {
         }
         const r = try staging.resolveSerial(self, serial);
         try requireMutable(r.flags);
+        // Owned collections die with their owner (S4.1); the resolved
+        // payload is the final read-your-writes state.
+        try staging.discardOwnedCollections(self, serial, r.class_id, r.payload);
         _ = self.updated.remove(serial);
         try self.deleted.put(self.arena(), serial, {});
     }
@@ -1983,6 +2201,11 @@ pub const Transaction = struct {
         uint: u64,
         text: []const u8,
         reference: ids.Oid,
+        /// S4.3 blessed scalars: fixed-point units / epoch-ms.
+        decimal: i64,
+        date: i64,
+        time: i64,
+        timestamp: i64,
     };
 
     /// Read one descriptor-backed dynamic property. String slices are
@@ -2013,6 +2236,10 @@ pub const Transaction = struct {
             .uint => .int_unsigned,
             .text => .string,
             .reference => .reference,
+            .decimal => .decimal,
+            .date => .date,
+            .time => .time,
+            .timestamp => .timestamp,
         };
         const want: codec.Tag = switch (desc.kind) {
             .boolean => .boolean,
@@ -2020,6 +2247,10 @@ pub const Transaction = struct {
             .int_unsigned => .int_unsigned,
             .text => .string,
             .reference => .reference,
+            .decimal => .decimal,
+            .date => .date,
+            .time => .time,
+            .timestamp => .timestamp,
         };
         if (tag != want) return error.ClassMismatch;
 
@@ -2037,6 +2268,11 @@ pub const Transaction = struct {
                 try vb.appendSlice(a, &b);
             },
             .text => |v| try vb.appendSlice(a, v),
+            .decimal, .date, .time, .timestamp => |v| {
+                var b: [8]u8 = undefined;
+                std.mem.writeInt(u64, &b, @bitCast(v), .little);
+                try vb.appendSlice(a, &b);
+            },
             .reference => |oid| {
                 if (!std.mem.eql(u8, &oid.database_id, &self.db.db_id)) return error.WrongDatabase;
                 try vb.appendSlice(a, &oid.database_id);
@@ -2098,6 +2334,22 @@ pub const Transaction = struct {
                 oid.serial = std.mem.readInt(u64, view.value[16..24], .little);
                 break :blk .{ .reference = oid };
             },
+            .decimal => blk: {
+                if (view.value.len != 8 or view.tag != .decimal) return error.CorruptionDetected;
+                break :blk .{ .decimal = @bitCast(std.mem.readInt(u64, view.value[0..8], .little)) };
+            },
+            .date => blk: {
+                if (view.value.len != 8 or view.tag != .date) return error.CorruptionDetected;
+                break :blk .{ .date = @bitCast(std.mem.readInt(u64, view.value[0..8], .little)) };
+            },
+            .time => blk: {
+                if (view.value.len != 8 or view.tag != .time) return error.CorruptionDetected;
+                break :blk .{ .time = @bitCast(std.mem.readInt(u64, view.value[0..8], .little)) };
+            },
+            .timestamp => blk: {
+                if (view.value.len != 8 or view.tag != .timestamp) return error.CorruptionDetected;
+                break :blk .{ .timestamp = @bitCast(std.mem.readInt(u64, view.value[0..8], .little)) };
+            },
         };
     }
 
@@ -2117,6 +2369,26 @@ pub const Transaction = struct {
         const meta: coll.CollectionMeta = .{
             .element_class_id = element_class_id,
             .key_kind = .set,
+            .unique_keys = true,
+            .revision = 0,
+        };
+        try self.created_collections.put(self.arena(), serial, meta);
+        _ = try self.collectionDelta(serial, meta);
+        return serial;
+    }
+
+    /// Payload-level sequence create (remote `create_collection`
+    /// kind=2, protocol v4). See `createSeq`.
+    pub fn createSeqRaw(self: *Transaction, element_class_id: u64) Error!u64 {
+        try self.requireActive();
+        try self.requireWrite();
+        const serial = self.db.allocateSerial() catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return error.StorageError,
+        };
+        const meta: coll.CollectionMeta = .{
+            .element_class_id = element_class_id,
+            .key_kind = .sequence,
             .unique_keys = true,
             .revision = 0,
         };
@@ -2367,7 +2639,7 @@ pub const Transaction = struct {
     pub fn mkIterRaw(self: *Transaction, owner: u64, rel_id: u32, alloc: std.mem.Allocator) Error![]RawMkEntry {
         try self.requireActive();
         const rel = self.db.registry.relationship(rel_id) orelse return error.NotFound;
-        if (rel.member_key_property_id == 0) return error.ClassMismatch;
+        if (rel.member_key_property_ids.len == 0) return error.ClassMismatch;
         try self.recordEdgeDep(owner);
 
         const raw = try self.mkEntriesMerged(rel_id, owner);

@@ -1,0 +1,365 @@
+//! zom-convert — JADE .scm → zom scaffold converter (plan P0).
+//!
+//! Modes:
+//!   parse <file.scm>            parse + dump IR JSON + hash (stdout)
+//!   emit  <file.scm>            emit models.zig (stdout, or --out path)
+//!   diff  <file.scm> --golden <models.zig>
+//!                               emit + golden diff + friction report
+//!   corpus <dir> [--golden-root <apps-dir>] [--out <dir>]
+//!                               every .scm under dir: parse (fail loud),
+//!                               hash-pin table, emit, diff where a
+//!                               golden app exists, per-app reports.
+//!
+//! Cross-repo discipline (plan P0): corpus/golden paths are always
+//! explicit arguments — never hardcoded sibling repos.
+
+const std = @import("std");
+const Io = std.Io;
+
+const lex = @import("lex.zig");
+const ir = @import("ir.zig");
+const parse = @import("parse.zig");
+const map = @import("map.zig");
+const emit = @import("emit.zig");
+const diffmod = @import("diff.zig");
+
+const usage =
+    \\usage: zom-convert <mode> [args]
+    \\modes:
+    \\  parse <file.scm>                    parse, dump IR JSON + hash
+    \\  emit  <file.scm> [--out <path>]     emit models.zig
+    \\  diff  <file.scm> --golden <path> [--report <path>]
+    \\  corpus <dir> [--golden-root <dir>] [--out <dir>] [--report <path>]
+    \\
+;
+
+pub fn main(init: std.process.Init) !void {
+    const io = init.io;
+    const arena = init.arena.allocator();
+
+    var args: [64][]const u8 = undefined;
+    var nargs: usize = 0;
+    var it = try std.process.Args.Iterator.initAllocator(init.minimal.args, init.gpa);
+    defer it.deinit();
+    _ = it.next(); // argv[0]
+    while (it.next()) |a| {
+        if (nargs >= args.len) break;
+        args[nargs] = a;
+        nargs += 1;
+    }
+
+    var stdout_buffer: [1 << 16]u8 = undefined;
+    var fw: std.Io.File.Writer = .init(.stdout(), io, &stdout_buffer);
+    const out = &fw.interface;
+    var stderr_buffer: [4096]u8 = undefined;
+    var few: std.Io.File.Writer = .init(.stderr(), io, &stderr_buffer);
+    const err_out = &few.interface;
+
+    if (nargs == 0) {
+        try out.print("{s}", .{usage});
+        try out.flush();
+        return;
+    }
+    const mode = args[0];
+    const rest = args[1..nargs];
+
+    run(mode, rest, arena, io, out, err_out) catch |e| {
+        if (e == error.ParseFailed) {
+            try err_out.print("parse failed: {s}\n", .{parse.last_error});
+            try err_out.flush();
+        }
+        return e;
+    };
+    try out.flush();
+}
+
+fn readFileAlloc(arena: std.mem.Allocator, io: Io, path: []const u8) ![]u8 {
+    return std.Io.Dir.cwd().readFileAlloc(io, path, arena, Io.Limit.limited(64 << 20));
+}
+
+fn writeFile(io: Io, path: []const u8, data: []const u8) !void {
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = data });
+}
+
+fn run(
+    mode: []const u8,
+    args: [][]const u8,
+    arena: std.mem.Allocator,
+    io: Io,
+    out: *Io.Writer,
+    err_out: *Io.Writer,
+) !void {
+    if (std.mem.eql(u8, mode, "parse")) {
+        if (args.len < 1) return usageErr(err_out);
+        const src = try readFileAlloc(arena, io, args[0]);
+        const schema = parse.parse(arena, args[0], src) catch |e| {
+            return parseFail(err_out, e);
+        };
+        const json = try ir.dumpJson(arena, &schema);
+        const h = ir.fnv1a64(json);
+        try out.print("ir_hash={x:0>16} ir_version={d}\n{s}", .{ h, ir.ir_version, json });
+        return;
+    }
+    if (std.mem.eql(u8, mode, "emit")) {
+        var out_path: ?[]const u8 = null;
+        var overlay_path: ?[]const u8 = null;
+        var scm: ?[]const u8 = null;
+        var skip: ?[]const u8 = null;
+        for (args) |a| {
+            if (skip) |flag| {
+                if (std.mem.eql(u8, flag, "--out")) out_path = a;
+                if (std.mem.eql(u8, flag, "--overlay")) overlay_path = a;
+                skip = null;
+                continue;
+            }
+            if (std.mem.eql(u8, a, "--out") or std.mem.eql(u8, a, "--overlay")) {
+                skip = a;
+                continue;
+            }
+            scm = a;
+        }
+        if (scm == null) return usageErr(err_out);
+        const src = try readFileAlloc(arena, io, scm.?);
+        const schema = parse.parse(arena, scm.?, src) catch |e| return parseFail(err_out, e);
+        var analysis = try map.analyze(arena, &schema);
+        if (overlay_path) |op| {
+            const overlay_src = readFileAlloc(arena, io, op) catch {
+                try err_out.print("overlay file not readable: {s}\n", .{op});
+                try err_out.flush();
+                return error.Usage;
+            };
+            try emit.applyOverlay(arena, &analysis, overlay_src);
+        }
+        const text = try emit.emitModels(arena, &analysis);
+        if (out_path) |p| {
+            try writeFile(io, p, text);
+            try out.print("wrote {s} ({d} bytes, {d} decisions)\n", .{ p, text.len, analysis.decisions.list.items.len });
+        } else {
+            try out.print("{s}", .{text});
+        }
+        return;
+    }
+    if (std.mem.eql(u8, mode, "diff")) {
+        var scm: ?[]const u8 = null;
+        var golden: ?[]const u8 = null;
+        var report: ?[]const u8 = null;
+        var skip: ?[]const u8 = null;
+        for (args) |a| {
+            if (skip) |flag| {
+                if (std.mem.eql(u8, flag, "--golden")) golden = a;
+                if (std.mem.eql(u8, flag, "--report")) report = a;
+                skip = null;
+                continue;
+            }
+            if (std.mem.eql(u8, a, "--golden") or std.mem.eql(u8, a, "--report")) {
+                skip = a;
+                continue;
+            }
+            scm = a;
+        }
+        if (scm == null or golden == null) return usageErr(err_out);
+        const src = try readFileAlloc(arena, io, scm.?);
+        const golden_text = try readFileAlloc(arena, io, golden.?);
+        const schema = parse.parse(arena, scm.?, src) catch |e| return parseFail(err_out, e);
+        var analysis = try map.analyze(arena, &schema);
+        const text = try emit.emitModels(arena, &analysis);
+        const d = try diffmod.diffLines(arena, text, golden_text);
+        const h = try ir.hash(arena, &schema);
+
+        var rep: std.ArrayListUnmanaged(u8) = .empty;
+        try diffmod.writeReport(arena, &rep, .{
+            .app = appFromScm(scm.?),
+            .scm = scm.?,
+            .golden = golden.?,
+        }, &d, &analysis.decisions, h, schema.classes.len, schema.routes.len);
+        // Full diff detail after the report.
+        try rep.print(arena, "\n## Diff detail\n\n```diff\n", .{});
+        try writeUnified(arena, &rep, &d);
+        try rep.print(arena, "```\n", .{});
+
+        if (report) |p| {
+            try writeFile(io, p, rep.items);
+            try out.print("report: {s}\n", .{p});
+        }
+        try out.print("{s}", .{rep.items});
+        return;
+    }
+    if (std.mem.eql(u8, mode, "corpus")) {
+        var root: ?[]const u8 = null;
+        var golden_root: ?[]const u8 = null;
+        var out_dir: ?[]const u8 = null;
+        var skip: ?[]const u8 = null;
+        for (args) |a| {
+            if (skip) |flag| {
+                if (std.mem.eql(u8, flag, "--golden-root")) golden_root = a;
+                if (std.mem.eql(u8, flag, "--out")) out_dir = a;
+                skip = null;
+                continue;
+            }
+            if (std.mem.eql(u8, a, "--golden-root") or std.mem.eql(u8, a, "--out")) {
+                skip = a;
+                continue;
+            }
+            root = a;
+        }
+        if (root == null) return usageErr(err_out);
+        return corpus(arena, io, out, err_out, root.?, golden_root, out_dir);
+    }
+    return usageErr(err_out);
+}
+
+fn usageErr(err_out: *Io.Writer) !void {
+    try err_out.print("{s}", .{usage});
+    try err_out.flush();
+    return error.Usage;
+}
+
+fn parseFail(err_out: *Io.Writer, e: anyerror) !void {
+    if (e != error.OutOfMemory) {}
+    try err_out.print("{s}\n", .{parse.last_error});
+    try err_out.flush();
+    return error.ParseFailed;
+}
+
+fn writeUnified(alloc: std.mem.Allocator, rep: *std.ArrayListUnmanaged(u8), d: *const diffmod.Diff) !void {
+    // Merge adds/removes back into order by lineno for readability.
+    var all: std.ArrayListUnmanaged(diffmod.Hunk) = .empty;
+    for (d.removes) |h| try all.append(alloc, h);
+    for (d.adds) |h| try all.append(alloc, h);
+    std.mem.sort(diffmod.Hunk, all.items, {}, struct {
+        fn lt(_: void, x: diffmod.Hunk, y: diffmod.Hunk) bool {
+            return x.lineno < y.lineno;
+        }
+    }.lt);
+    for (all.items) |h| {
+        const prefix: []const u8 = if (h.kind == .remove) "-" else "+";
+        try rep.print(alloc, "{s} {s}\n", .{ prefix, h.line });
+    }
+}
+
+fn appFromScm(path: []const u8) []const u8 {
+    // AnyList/AnyListSchema.scm → AnyList (directory component).
+    var p = path;
+    if (std.mem.lastIndexOfScalar(u8, p, '/')) |i| p = p[0..i];
+    if (std.mem.lastIndexOfScalar(u8, p, '/')) |i| p = p[i + 1 ..];
+    return p;
+}
+
+const goldens = [_]struct { scm_stem: []const u8, app: []const u8 }{
+    .{ .scm_stem = "AnyListSchema", .app = "anylist" },
+    .{ .scm_stem = "DealerSchema", .app = "dealer" },
+    .{ .scm_stem = "JvsCutSchema", .app = "jvsummit" },
+    .{ .scm_stem = "JadeStudioModelSchema", .app = "jadestudio" },
+    .{ .scm_stem = "JadeStudioOrbSchema", .app = "jadestudio" },
+};
+
+fn goldenAppFor(stem: []const u8) ?[]const u8 {
+    for (goldens) |g| {
+        if (std.mem.eql(u8, g.scm_stem, stem)) return g.app;
+    }
+    return null;
+}
+
+fn corpus(
+    arena: std.mem.Allocator,
+    io: Io,
+    out: *Io.Writer,
+    err_out: *Io.Writer,
+    root: []const u8,
+    golden_root: ?[]const u8,
+    out_dir: ?[]const u8,
+) !void {
+    var index: std.ArrayListUnmanaged(u8) = .empty;
+    try index.print(arena, "# zom-convert corpus report\n\n| scm | ir hash | classes | routes | emitted | golden diff |\n| --- | --- | --- | --- | --- | --- |\n", .{});
+
+    // Collect .scm files (bounded).
+    var paths: std.ArrayListUnmanaged([]const u8) = .empty;
+    try collectScm(arena, io, root, &paths);
+
+    for (paths.items) |path| {
+        const src = try readFileAlloc(arena, io, path);
+        const schema = parse.parse(arena, path, src) catch {
+            try err_out.print("FAIL {s}: {s}\n", .{ path, parse.last_error });
+            try err_out.flush();
+            return error.ParseFailed;
+        };
+        var analysis = try map.analyze(arena, &schema);
+        const text = try emit.emitModels(arena, &analysis);
+        const h = try ir.hash(arena, &schema);
+
+        const stem = fileStem(path);
+        var diff_cell: []const u8 = "—";
+        var golden_path: ?[]const u8 = null;
+        if (golden_root) |gr| {
+            if (goldenAppFor(stem)) |app| {
+                const gp = try std.fmt.allocPrintSentinel(arena, "{s}/{s}/src/models/models.zig", .{ gr, app }, 0);
+                if (std.Io.Dir.cwd().access(io, gp, .{})) |_| {
+                    golden_path = gp;
+                } else |_| {}
+            }
+        }
+
+        var d: ?diffmod.Diff = null;
+        if (golden_path) |gp| {
+            const golden_text = try readFileAlloc(arena, io, gp);
+            d = try diffmod.diffLines(arena, text, golden_text);
+            const total = d.?.common + d.?.adds.len + d.?.removes.len;
+            const pct: u64 = if (total > 0) d.?.common * 100 / total else 0;
+            diff_cell = try std.fmt.allocPrint(arena, "{d}% (+{d}/-{d})", .{ pct, d.?.adds.len, d.?.removes.len });
+        }
+
+        // Write per-app artifacts when requested.
+        if (out_dir) |od| {
+            const models_path = try std.fmt.allocPrintSentinel(arena, "{s}/{s}.models.zig", .{ od, stem }, 0);
+            try writeFile(io, models_path, text);
+            const report_path = try std.fmt.allocPrintSentinel(arena, "{s}/{s}.report.md", .{ od, stem }, 0);
+            var rep: std.ArrayListUnmanaged(u8) = .empty;
+            try diffmod.writeReport(arena, &rep, .{
+                .app = stem,
+                .scm = path,
+                .golden = if (golden_path) |gp| gp else "",
+            }, if (d) |*dd| dd else null, &analysis.decisions, h, schema.classes.len, schema.routes.len);
+            try writeFile(io, report_path, rep.items);
+        }
+
+        try index.print(arena, "| {s} | `{x:0>16}` | {d} | {d} | {d}B | {s} |\n", .{
+            path, h, schema.classes.len, schema.routes.len, text.len, diff_cell,
+        });
+    }
+    try out.print("{s}", .{index.items});
+    if (out_dir) |od| {
+        const ip = try std.fmt.allocPrintSentinel(arena, "{s}/index.md", .{od}, 0);
+        try writeFile(io, ip, index.items);
+    }
+}
+
+fn fileStem(path: []const u8) []const u8 {
+    var p = path;
+    if (std.mem.lastIndexOfScalar(u8, p, '/')) |i| p = p[i + 1 ..];
+    if (std.mem.lastIndexOfScalar(u8, p, '.')) |i| p = p[0..i];
+    return p;
+}
+
+fn collectScm(arena: std.mem.Allocator, io: Io, dir_path: []const u8, out_paths: *std.ArrayListUnmanaged([]const u8)) !void {
+    // Simple recursive walk via Dir.Iterator (bounded depth).
+    try collectScmDepth(arena, io, dir_path, out_paths, 0);
+}
+
+fn collectScmDepth(arena: std.mem.Allocator, io: Io, dir_path: []const u8, out_paths: *std.ArrayListUnmanaged([]const u8), depth: usize) !void {
+    if (depth > 6) return;
+    var dir = std.Io.Dir.cwd().openDir(io, dir_path, .{}) catch return;
+    defer dir.close(io);
+    var it = dir.iterate();
+    while (try it.next(io)) |entry| {
+        const child = try std.fmt.allocPrint(arena, "{s}/{s}", .{ dir_path, entry.name });
+        switch (entry.kind) {
+            .directory => try collectScmDepth(arena, io, child, out_paths, depth + 1),
+            .file => {
+                if (std.mem.endsWith(u8, entry.name, ".scm")) {
+                    try out_paths.append(arena, child);
+                }
+            },
+            else => {},
+        }
+    }
+}

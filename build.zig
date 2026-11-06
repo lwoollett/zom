@@ -87,6 +87,39 @@ pub fn build(b: *std.Build) void {
     const auction_tests = b.addTest(.{ .root_module = auction_test_mod });
     const run_auction_tests = b.addRunArtifact(auction_tests);
 
+    // JADE → zom converter (tools/convert — plan docs/plans/jade-zom-converter.md).
+    // The tool is zom-independent (pure text emission); its tests verify
+    // the EMITTED shape against the real zom API, so they import zom.
+    const convert_mod = b.createModule(.{
+        .root_source_file = b.path("tools/convert/main.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    const convert_exe = b.addExecutable(.{ .name = "zom-convert", .root_module = convert_mod });
+    const convert_install = b.addInstallArtifact(convert_exe, .{});
+    const convert_step = b.step("convert", "Build the JADE .scm → zom converter");
+    convert_step.dependOn(&convert_install.step);
+
+    // `zig build convert-run -- <mode> <args…>`: corpus regression +
+    // golden diffs live outside `zig build test` by design (paths are
+    // cross-repo arguments, never vendored defaults).
+    const convert_run_step = b.step("convert-run", "Run zom-convert (args pass through)");
+    const convert_run_cmd = b.addRunArtifact(convert_exe);
+    convert_run_cmd.step.dependOn(b.getInstallStep());
+    convert_run_cmd.addPassthruArgs();
+    convert_run_step.dependOn(&convert_run_cmd.step);
+
+    // Converter unit tests: vendored fixtures only (mini.scm + pinned
+    // expected output that compiles against zom like a consumer app).
+    const convert_test_mod = b.createModule(.{
+        .root_source_file = b.path("tools/convert/tests.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{.{ .name = "zom", .module = mod }},
+    });
+    const convert_tests = b.addTest(.{ .root_module = convert_test_mod });
+    const run_convert_tests = b.addRunArtifact(convert_tests);
+
     // Acceptance / behaviour / generative suites (tests/, own module
     // importing `zom` exactly like a consumer would).
     const tests_mod = b.createModule(.{
@@ -115,6 +148,7 @@ pub fn build(b: *std.Build) void {
             exe_tests.filters = filters;
             auction_tests.filters = filters;
             run_tests.filters = filters;
+            convert_tests.filters = filters;
         }
     }
 
@@ -123,4 +157,5 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_mod_tests.step);
     test_step.dependOn(&run_exe_tests.step);
     test_step.dependOn(&run_auction_tests.step);
+    test_step.dependOn(&run_convert_tests.step);
 }

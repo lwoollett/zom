@@ -288,6 +288,9 @@ pub fn supportedFieldType(comptime FT: type) bool {
         FT == u64 or FT == u32 or FT == u16 or FT == u8 or FT == f64 or FT == f32 or
         FT == []const u8) return true;
     if (comptime ids.isRefType(FT)) return true;
+    if (comptime ids.isCollectionRefType(FT)) return true;
+    if (comptime (FT == @import("scalars.zig").Decimal or FT == @import("scalars.zig").Date or
+        FT == @import("scalars.zig").Time or FT == @import("scalars.zig").TimeStamp)) return true;
     if (@typeInfo(FT) == .optional) {
         return supportedFieldType(@typeInfo(FT).optional.child);
     }

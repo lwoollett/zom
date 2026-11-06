@@ -508,7 +508,7 @@ pub const Database = struct {
         // relationships (cheap: one scan per relationship; keeps the
         // index correct across restarts and schema additions).
         for (self.registry.classFor(def.class_id).?.rels) |rel| {
-            if (rel.member_key_property_id != 0) {
+            if (rel.member_key_property_ids.len != 0) {
                 try self.rebuildMemberKeyIndexRel(&rel);
             }
         }
@@ -551,7 +551,7 @@ pub const Database = struct {
             });
         }
         for (rows.items) |row| {
-            const key = (vt.key_of(row.payload, rel.member_key_property_id, a) catch continue) orelse continue;
+            const key = (vt.key_of(row.payload, rel.member_key_property_ids, a) catch continue) orelse continue;
             var ins = try self.writer.prepare(
                 "INSERT OR REPLACE INTO member_key_index(relationship_id, owner_serial, key, member_serial) VALUES(?, ?, ?, ?);",
             );

@@ -138,6 +138,15 @@ pub fn commitWrite(tx: *Transaction) Error!CommitResult {
         tx,
     );
 
+    // Owned-collection validation + staging (S4.1): walks final staged
+    // payloads, validates attaches (existence, element/kind match,
+    // exclusivity), stages replace/detach deletions, and records the
+    // owner-column writes applied below. Runs before the read-set
+    // validators so the staged collection deletions are visible to them.
+    try validateOwnedCollections(
+        tx,
+    );
+
     // Fault injection: fail after validation, before any mutation.
     if (db.fault_point == .before_apply) {
         return injectedFault(
@@ -189,6 +198,10 @@ pub fn commitWrite(tx: *Transaction) Error!CommitResult {
     try applyCollectionDeltas(tx, db.writer, new_seq);
     try propagateMemberDeletes(tx, db.writer, new_seq);
     try applyCollectionDeletes(tx, db.writer);
+    // Owned-collection owner-column writes (S4.1). No overlap with the
+    // deletes above: an attach whose target is already owned fails
+    // validation (exclusivity), and dead owners never attach.
+    try applyOwnedCollections(tx, db.writer, new_seq);
     if (try checkUniqueConstraints(tx, db.writer)) |c| return rollbackConflict(tx, c);
     if (try checkOneToOneUniqueness(tx, db.writer, touched_rels)) |c| return rollbackConflict(tx, c);
     if (try checkMemberKeyUniqueness(
@@ -588,6 +601,146 @@ pub fn propagateMemberDeletes(tx: *Transaction, conn: sqlite.Conn, new_seq: u64)
 /// the write transaction using the writer connection, so committed-edge
 /// decisions see authoritative state; staged decisions use the
 /// transaction's final payloads.
+// ---------------------------------------------------------------------------
+// Owned collections (S4.1)
+// ---------------------------------------------------------------------------
+
+/// Validate and stage collection ownership from FINAL staged payloads
+/// (created ∪ updated, minus serials already doomed to deletion):
+///
+/// - attach (value appears / changes): target must exist (staged create
+///   or committed row), match the declared element class and key kind,
+///   and be unowned (or owned by exactly this owner+property — impossible
+///   for a changed value, so effectively unowned). In-tx duplicate
+///   claims by different owners are `CollectionAlreadyOwned`.
+/// - replace/detach (value changes/disappears): the previously owned
+///   collection is staged for deletion (dies with the property slot).
+///
+/// Deterministic errors (application-rule violations), not conflicts —
+/// AGENTS rule 6. All authoritative reads go through the WRITER
+/// connection inside the open transaction (AGENTS rule 3).
+pub fn validateOwnedCollections(tx: *Transaction) Error!void {
+    const a = tx.arena();
+    const Claim = struct { owner: u64, prop: u32 };
+    var claimed: std.AutoHashMapUnmanaged(u64, Claim) = .empty;
+    tx.owned_attaches.clearRetainingCapacity();
+
+    for ([_]*std.AutoHashMapUnmanaged(u64, StagedObject){ &tx.created, &tx.updated }) |map| {
+        var it = map.iterator();
+        while (it.next()) |e| {
+            const owner = e.key_ptr.*;
+            if (tx.deleted.contains(owner)) continue; // dying owners never attach
+            const staged = e.value_ptr.*;
+            const vt = tx.db.registry.classFor(staged.class_id) orelse continue;
+            if (vt.collection_props.len == 0) continue;
+
+            const old_payload: []const u8 = if (map == &tx.created) "" else committedPayload(tx, owner) orelse "";
+
+            for (vt.collection_props) |cp| {
+                const new_s = try staging.readCollectionSerial(tx, staged.payload, cp.property_id);
+                const old_s = try staging.readCollectionSerial(tx, old_payload, cp.property_id);
+
+                // The slot's full held history: committed value plus any
+                // same-tx intermediates recorded at the set site. Every
+                // held value that is not the final one dies (replace,
+                // detach, or displaced intermediate).
+                if (old_s != 0 and old_s != new_s) {
+                    try staging.killOwnedCollection(tx, old_s);
+                    tx.db.event_log.log("owned_collection_deleted", "serial={d} cause=replaced", .{old_s});
+                }
+                if (tx.owned_slot_values.get(.{ .owner = owner, .prop = cp.property_id })) |held| {
+                    for (held.items) |hserial| {
+                        if (hserial == new_s or hserial == old_s) continue;
+                        if (tx.deleted_collections.contains(hserial)) continue;
+                        try staging.killOwnedCollection(tx, hserial);
+                        tx.db.event_log.log("owned_collection_deleted", "serial={d} cause=displaced", .{hserial});
+                    }
+                }
+                if (new_s == 0) continue;
+
+                if (claimed.get(new_s)) |c| {
+                    if (c.owner != owner or c.prop != cp.property_id) {
+                        tx.db.event_log.log("collection_already_owned", "serial={d} owner={d} prop={d}", .{ new_s, owner, cp.property_id });
+                        return error.CollectionAlreadyOwned;
+                    }
+                    continue;
+                }
+
+                // Existence + type match + exclusivity against authoritative
+                // state (writer connection, inside the open transaction).
+                if (tx.created_collections.get(new_s)) |meta| {
+                    if (meta.element_class_id != cp.element_class_id or meta.key_kind != cp.key_kind) {
+                        return error.InvalidReference;
+                    }
+                } else {
+                    var stmt = try tx.db.writer.prepare(
+                        "SELECT element_class_id, key_kind, owner_serial, owner_property_id FROM collections WHERE serial = ?;",
+                    );
+                    defer stmt.reset();
+                    try stmt.bindInt(1, @intCast(new_s));
+                    if (try stmt.step() != .row) {
+                        tx.db.event_log.log("owned_attach_missing", "serial={d} owner={d} prop={d}", .{ new_s, owner, cp.property_id });
+                        return error.InvalidReference;
+                    }
+                    const elem: u64 = @intCast(@max(stmt.columnInt(0), 0));
+                    const kind_raw = std.math.clamp(stmt.columnInt(1), 0, 4);
+                    const cowner: u64 = @intCast(@max(stmt.columnInt(2), 0));
+                    const cprop: u64 = @intCast(@max(stmt.columnInt(3), 0));
+                    if (elem != cp.element_class_id or kind_raw != @backingInt(cp.key_kind)) {
+                        return error.InvalidReference;
+                    }
+                    if (cowner != 0 and !(cowner == owner and cprop == cp.property_id)) {
+                        tx.db.event_log.log("collection_already_owned", "serial={d} owner={d} prop={d} committed_owner={d}", .{ new_s, owner, cp.property_id, cowner });
+                        return error.CollectionAlreadyOwned;
+                    }
+                    if (tx.deleted_collections.contains(new_s)) {
+                        // Owned by a doomed owner? Exclusivity above already
+                        // rejected that; a plain deleteCollection target is
+                        // not attachable either.
+                        return error.CollectionAlreadyOwned;
+                    }
+                }
+
+                try claimed.put(a, new_s, .{ .owner = owner, .prop = cp.property_id });
+                try tx.owned_attaches.append(a, .{
+                    .serial = new_s,
+                    .owner_serial = owner,
+                    .property_id = cp.property_id,
+                });
+            }
+        }
+    }
+}
+
+/// Committed payload of one serial via the writer connection (null when
+/// absent). Bytes are duped into the tx arena: SQLite column slices die
+/// with the statement.
+fn committedPayload(tx: *Transaction, serial: u64) ?[]const u8 {
+    var stmt = tx.db.writer.prepare("SELECT payload FROM objects WHERE serial = ?;") catch return null;
+    defer stmt.reset();
+    stmt.bindInt(1, @intCast(serial)) catch return null;
+    const step = stmt.step() catch return null;
+    if (step != .row) return null;
+    return tx.arena().dupe(u8, stmt.columnBlob(0)) catch null;
+}
+
+/// Write the collections owner columns for validated attaches (S4.1).
+fn applyOwnedCollections(tx: *Transaction, conn: sqlite.Conn, new_seq: u64) Error!void {
+    _ = conn; // statements resolve through the db-level cache
+    _ = new_seq;
+    for (tx.owned_attaches.items) |att| {
+        var stmt = try tx.db.prepareCached(
+            "UPDATE collections SET owner_serial = ?, owner_property_id = ? WHERE serial = ?;",
+        );
+        defer stmt.reset();
+        try stmt.bindInt(1, @intCast(att.owner_serial));
+        try stmt.bindInt(2, @intCast(att.property_id));
+        try stmt.bindInt(3, @intCast(att.serial));
+        _ = try stmt.step();
+        tx.db.event_log.log("collection_owned", "serial={d} owner={d} prop={d}", .{ att.serial, att.owner_serial, att.property_id });
+    }
+}
+
 pub fn planDeletions(tx: *Transaction) Error!void {
     const a = tx.arena();
     const CASCADE_LIMIT: usize = 1000;
@@ -652,6 +805,9 @@ pub fn planDeletions(tx: *Transaction) Error!void {
                         // Discard the same-transaction creation; routing
                         // the serial through `deleted` also purges its
                         // staged collection memberships at apply time.
+                        if (tx.created.get(r.from)) |slot| {
+                            try staging.discardOwnedCollections(tx, r.from, slot.class_id, slot.payload);
+                        }
                         _ = tx.created.remove(r.from);
                         try tx.deleted.put(a, r.from, {});
                         try queue.append(a, r.from);
@@ -694,6 +850,31 @@ pub fn planDeletions(tx: *Transaction) Error!void {
                         if (tx.deleted.count() + 1 > tx.limits.max_staged_objects) {
                             tx.db.event_log.log("cascade_limit", "staged_objects={d} max={d}", .{ tx.deleted.count() + 1, tx.limits.max_staged_objects });
                             return error.CascadeLimitExceeded;
+                        }
+                        // Owned collections die with their cascaded owner
+                        // (S4.1): the staged payload when this tx updated
+                        // it (final state), else the committed payload.
+                        {
+                            const ChildT = struct { class_id: u64, payload: []const u8 };
+                            const found: ?ChildT = if (tx.updated.get(r.from)) |u|
+                                .{ .class_id = u.class_id, .payload = u.payload }
+                            else if (tx.created.get(r.from)) |c|
+                                .{ .class_id = c.class_id, .payload = c.payload }
+                            else blk: {
+                                var pstmt = try tx.db.writer.prepare(
+                                    "SELECT class_id, payload FROM objects WHERE serial = ?;",
+                                );
+                                defer pstmt.reset();
+                                try pstmt.bindInt(1, @intCast(r.from));
+                                if (try pstmt.step() == .row) {
+                                    break :blk ChildT{
+                                        .class_id = @intCast(@max(pstmt.columnInt(0), 0)),
+                                        .payload = try a.dupe(u8, pstmt.columnBlob(1)),
+                                    };
+                                }
+                                break :blk null;
+                            };
+                            if (found) |f| try staging.discardOwnedCollections(tx, r.from, f.class_id, f.payload);
                         }
                         _ = tx.updated.remove(r.from);
                         try tx.deleted.put(a, r.from, {});
@@ -1115,7 +1296,7 @@ pub fn reindexMember(tx: *Transaction, serial: u64, staged: StagedObject) Error!
     const vt = tx.db.registry.classFor(staged.class_id) orelse return;
     const a = tx.arena();
     for (vt.rels) |rel| {
-        if (rel.member_key_property_id == 0) continue;
+        if (rel.member_key_property_ids.len == 0) continue;
         {
             var del = try tx.db.prepareCached("DELETE FROM member_key_index WHERE relationship_id = ? AND member_serial = ?;");
             defer del.reset();
@@ -1131,7 +1312,7 @@ pub fn reindexMember(tx: *Transaction, serial: u64, staged: StagedObject) Error!
         }
         if (owner == null) continue;
         if (rel.condition != null and !try staging.stagedConditionHolds(tx, staged, rel.condition.?)) continue;
-        const key = (vt.key_of(staged.payload, rel.member_key_property_id, a) catch |err| switch (err) {
+        const key = (vt.key_of(staged.payload, rel.member_key_property_ids, a) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => return error.CorruptionDetected,
         }) orelse continue;
@@ -1214,7 +1395,7 @@ pub fn checkMemberKeyUniqueness(tx: *Transaction) Error!?Conflict {
 pub fn collectKeyedRels(tx: *Transaction, class_id: u64, out: *std.ArrayList(u32)) Error!void {
     const vt = tx.db.registry.classFor(class_id) orelse return;
     for (vt.rels) |rel| {
-        if (rel.member_key_property_id == 0) continue;
+        if (rel.member_key_property_ids.len == 0) continue;
         var known = false;
         for (out.items) |rid| {
             if (rid == rel.id) known = true;
