@@ -147,6 +147,12 @@ pub fn emitModels(alloc: std.mem.Allocator, a: *map.Analysis) ![]u8 {
                 if (dup) continue;
                 const cls = a.classByName(cname) orelse continue;
                 if (a.roleOf(cls) != .domain) continue;
+                // The controller was inlined into the synthetic Root —
+                // no singleton helper for it (ensureRoot covers it).
+                if (a.controller.len > 0 and std.mem.eql(u8, cname, a.controller)) {
+                    try a.decisions.add(alloc, cname, "singleton helper", "skipped: the class IS the synthetic Root (F2 inlined)");
+                    continue;
+                }
                 try seen_singles.append(alloc, cname);
                 const root_name = try map.snake(alloc, cname);
                 try w.p(
@@ -237,6 +243,63 @@ pub fn emitModels(alloc: std.mem.Allocator, a: *map.Analysis) ![]u8 {
         }
     }
 
+    // F3: domain-owned single-key dicts (User.albumByName keyed name) —
+    // the dict IS the elem→owner relationship's member key; mkGet/
+    // mkIter against that relationship.
+    {
+        var f3_done: std.ArrayListUnmanaged([]const u8) = .empty;
+        for (a.dicts) |d| {
+            if (d.dyna or d.keys.len != 1 or d.controller_owned) continue;
+            const owner = a.classByName(d.owner_class) orelse continue;
+            if (a.roleOf(owner) != .domain) continue;
+            const elem_cls = a.classByName(d.elem) orelse continue;
+            const ka = keyAttrDeep(a, elem_cls, d.keys[0]) orelse continue;
+            const eligible = ka.jade_type == .integer or ka.jade_type == .integer64 or
+                ka.jade_type == .string or ka.jade_type == .string_utf8 or
+                ka.jade_type == .string_sized or ka.jade_type == .string_utf8_sized;
+            if (!eligible) continue;
+            // the elem's inverse ref to the owner names the relationship
+            var rel_name: []const u8 = "";
+            for (elem_cls.refs) |er| {
+                if (std.mem.eql(u8, er.target, d.owner_class) and (er.explicit_inverse or er.explicit_embedded_inverse)) rel_name = er.name;
+            }
+            if (rel_name.len == 0) continue;
+
+            var dup = false;
+            for (f3_done.items) |x| {
+                if (std.mem.eql(u8, x, d.class.name)) dup = true;
+            }
+            if (dup) continue;
+            try f3_done.append(alloc, d.class.name);
+
+            const fname = try map.snake(alloc, d.class.name);
+            const helper = try map.camel(alloc, fname);
+            const key_field = try map.refFieldName(alloc, ka.name);
+            const zig_key_type = map.typeRow(ka.jade_type).zom;
+            const rel_field = try map.refFieldName(alloc, rel_name);
+            const owner_snake = try map.snake(alloc, d.owner_class);
+            const body = try std.fmt.allocPrint(alloc,
+                \\/// {s}: the {s}'s dictionary (JADE {s} — the member key on
+                \\/// {s}.{s}).
+                \\pub fn {s}(tx: *zom.Transaction, {s}: Ref({s}), {s}: {s}) !?Ref({s}) {{
+                \\    return tx.mkGet({s}, {s}, .{s}, {s});
+                \\}}
+                \\
+                \\/// All {s} entries of a {s} (key order, via {s}.{s}).
+                \\pub fn all{s}Of{s}(tx: *zom.Transaction, {s}: Ref({s}), alloc: std.mem.Allocator) ![]Ref({s}) {{
+                \\    var out: std.ArrayListUnmanaged(Ref({s})) = .empty;
+                \\    var it = try tx.mkIter({s}, {s}, .{s});
+                \\    while (it.next()) |entry| try out.append(alloc, entry.member);
+                \\    return out.toOwnedSlice(alloc);
+                \\}}
+                \\
+                \\
+            , .{ d.class.name, d.owner_class, d.class.name, d.elem, rel_field, helper, owner_snake, d.owner_class, key_field, zig_key_type, d.elem, owner_snake, d.elem, rel_field, key_field, d.elem, d.owner_class, d.elem, rel_field, d.elem, d.owner_class, owner_snake, d.owner_class, d.elem, d.elem, owner_snake, d.elem, rel_field });
+            try w.p("{s}", .{body});
+            try a.decisions.add(alloc, d.class.name, "domain-owned dict", try std.fmt.allocPrint(alloc, "→ member key on {s}.{s}; accessors {s}/all{s}Of{s}", .{ d.elem, rel_field, helper, d.elem, d.owner_class }));
+        }
+    }
+
     // Blessed-scalar-keyed controller dicts → sorted helpers (the
     // dict's iteration order is the app contract; member keys cannot
     // express it, so mkIter + sort by the key field reproduces it).
@@ -321,6 +384,10 @@ fn domainClasses(alloc: std.mem.Allocator, a: *map.Analysis) ![]const *const ir.
     var out: std.ArrayListUnmanaged(*const ir.Class) = .empty;
     for (a.schema.classes) |*c| {
         if (a.roleOf(c) != .domain) continue;
+        if (a.controller.len > 0 and std.mem.eql(u8, c.name, a.controller)) {
+            try a.decisions.add(alloc, c.name, "inlined", "the bare singleton owning keyed dicts → synthetic Root (F2)");
+            continue;
+        }
         if (isTransientDomain(a, c)) {
             try a.decisions.add(alloc, c.name, "skipped", "transient subclass of a domain branch");
             continue;
@@ -415,6 +482,20 @@ fn keyAttr(c: *const ir.Class, name: []const u8) ?*const ir.Attr {
     return null;
 }
 
+/// keyAttr with ancestor search (dict keys may be inherited fields —
+/// PhotoByGUID keys on `guid`, which TAFPersistent declares).
+fn keyAttrDeep(a: *map.Analysis, c: *const ir.Class, name: []const u8) ?*const ir.Attr {
+    var cur: ?*const ir.Class = c;
+    var hops: usize = 0;
+    while (cur) |cc| : (hops += 1) {
+        if (hops > 128) break;
+        if (keyAttr(cc, name)) |at| return at;
+        if (cc.parent.len == 0 or std.mem.eql(u8, cc.parent, "?")) break;
+        cur = a.classByName(cc.parent);
+    }
+    return null;
+}
+
 fn keyRef(c: *const ir.Class, name: []const u8) ?*const ir.Ref {
     for (c.refs) |*r| {
         if (std.mem.eql(u8, r.name, name)) return r;
@@ -480,10 +561,13 @@ fn emitStruct(
         var mk_suffix: []const u8 = "";
         var mk_unique = false;
         for (a.dicts) |d| {
-            if (d.dyna or d.keys.len < 2) continue;
+            if (d.dyna) continue;
             if (!std.mem.eql(u8, d.elem, c.name)) continue;
             if (!std.mem.eql(u8, d.owner_class, r.target)) continue;
-            if (!std.mem.eql(u8, d.keys[0], r.name)) continue;
+            if (d.keys.len >= 2) {
+                // Owner-first compound dict (S4.2): this ref IS the
+                // dictionary (keys[0] points at the owner class).
+                if (!std.mem.eql(u8, d.keys[0], r.name)) continue;
             var fields: std.ArrayListUnmanaged(u8) = .empty;
             for (d.keys[1..], 0..) |kf, ki| {
                 if (ki > 0) try fields.appendSlice(alloc, ", ");
@@ -498,6 +582,24 @@ fn emitStruct(
             );
             try a.decisions.add(alloc, d.class.name, "native member key", try std.fmt.allocPrint(alloc, "→ {s}.{s} keyed ({s}) (S4.2 collapse)", .{ c.name, try map.refFieldName(alloc, r.name), fields.items }));
             break;
+            } else if (d.keys.len == 1) {
+                // F3: domain-owned single-key dict (User.albumByName
+                // keyed name) → member_key on the elem→owner ref; the
+                // JADE dictionary IS this relationship.
+                const ka = keyAttrDeep(a, c, d.keys[0]) orelse continue;
+                const eligible = ka.jade_type == .integer or ka.jade_type == .integer64 or
+                    ka.jade_type == .string or ka.jade_type == .string_utf8 or
+                    ka.jade_type == .string_sized or ka.jade_type == .string_utf8_sized;
+                if (!eligible) continue;
+                mk_unique = !d.class.duplicates_allowed;
+                mk_suffix = try std.fmt.allocPrint(
+                    alloc,
+                    ",\n                .member_key = .{{ .field = .{s}, .unique = {s} }}",
+                    .{ try map.refFieldName(alloc, ka.name), if (mk_unique) "true" else "false" },
+                );
+                try a.decisions.add(alloc, d.class.name, "native member key", try std.fmt.allocPrint(alloc, "→ {s}.{s} keyed {s} (F3 domain-owned dict)", .{ c.name, try map.refFieldName(alloc, r.name), ka.name }));
+                break;
+            }
         }
         try rels.append(alloc, try std.fmt.allocPrint(
             alloc,
@@ -543,7 +645,46 @@ fn emitStruct(
     }
     try w.p("    }};\n", .{});
 
-    // Fields: attrs then refs, source order.
+    // Fields: attrs then refs, source order — plus inherited domain
+    // attrs from DROPPED TAF ancestors (F1: the persistence base's
+    // guid is real data; the soft-lock machinery is not).
+    {
+        var inherited: std.ArrayListUnmanaged(*const ir.Attr) = .empty;
+        var parent = c.parent;
+        var hops: usize = 0;
+        while (parent.len > 0 and !std.mem.eql(u8, parent, "?") and hops < 128) : (hops += 1) {
+            const pc = a.classByName(parent) orelse break;
+            if (a.roleOf(pc) == .taf) {
+                for (pc.attrs) |*at| {
+                    if (std.mem.startsWith(u8, at.name, "locked")) continue;
+                    var shadowed = false;
+                    for (c.attrs) |*own| {
+                        if (std.mem.eql(u8, own.name, at.name)) shadowed = true;
+                    }
+                    for (inherited.items) |seen_at| {
+                        if (std.mem.eql(u8, seen_at.name, at.name)) shadowed = true;
+                    }
+                    if (!shadowed) try inherited.append(alloc, at);
+                }
+            }
+            parent = pc.parent;
+        }
+        for (inherited.items) |at| {
+            const row = map.typeRow(at.jade_type);
+            if (std.mem.eql(u8, row.zom, "[]const u8")) {
+                try w.p("    {s}: []const u8 = \"\",\n", .{try map.snake(alloc, at.name)});
+            } else if (std.mem.eql(u8, row.zom, "i64") or std.mem.eql(u8, row.zom, "u64")) {
+                try w.p("    {s}: {s} = 0,\n", .{ try map.snake(alloc, at.name), row.zom });
+            } else if (std.mem.eql(u8, row.zom, "bool")) {
+                try w.p("    {s}: bool = false,\n", .{try map.snake(alloc, at.name)});
+            } else {
+                try a.decisions.add(alloc, at.name, "inherited TAF attr", "non-scalar inherited field — emit manually via overlay if needed");
+            }
+        }
+        if (inherited.items.len > 0) {
+            try a.decisions.add(alloc, c.name, "inherited TAF attrs", "guid etc. materialized from the dropped persistence base");
+        }
+    }
     for (c.attrs) |at| {
         const row = map.typeRow(at.jade_type);
         if (row.kind == .computed) {
@@ -596,11 +737,71 @@ fn emitStruct(
         }
         const role = a.roleOf(target);
         if (role == .dict or role == .dyna_dict) {
+            // Conditional (where-clause) dict refs are conditional
+            // inverses — the where-scan helpers own them (no owner-side
+            // collection field/accessor).
+            if (r.where_class.len > 0) {
+                try a.decisions.add(alloc, r.name, "where ref", "conditional inverse → scan helper (no collection field)");
+                continue;
+            }
+            // An UNKEYED dictionary (no member-key fields declared) is a
+            // bare set: membership is the whole shape. Its owner refs
+            // are navigation sugar — reach members via the elem inverse
+            // / where-scan helpers (anylist's allContentState family).
+            {
+                var unkeyed = false;
+                for (a.dicts) |dd| {
+                    if (!std.mem.eql(u8, dd.class.name, r.target)) continue;
+                    // Unkeyed (bare set), or keyed by a single REF (the
+                    // dict is indexed by that relationship — the
+                    // elem→target inverse IS the access path; owner
+                    // refs are navigation sugar).
+                    const sugar = dd.keys.len == 0 or
+                        (dd.keys.len == 1 and a.classByName(dd.elem) != null and
+                            keyRef(a.classByName(dd.elem).?, dd.keys[0]) != null);
+                    if (sugar) unkeyed = true;
+                }
+                if (unkeyed) {
+                    try a.decisions.add(alloc, r.name, "unkeyed dict", "bare set — elem inverse / scan helpers (no collection field)");
+                    continue;
+                }
+            }
             // A duplicatesAllowed dictionary reference on a domain class
             // is an owned collection (JADE uses such dicts as ordered
             // sets / M2M sides; `manual peerOf` peers are maintained by
             // the app in JADE too): model it as an owned seq (S4.1).
             {
+                // A dict that became a native member key (controller
+                // root pattern, F3 single-key, or S4.2 compound) emits
+                // NOTHING on the owner: the dictionary IS the inverse
+                // relationship.
+                var mk_mapped = false;
+                for (a.dicts) |dd| {
+                    if (!std.mem.eql(u8, dd.class.name, r.target)) continue;
+                    // controller_owned refers to the CONTROLLER's copy;
+                    // a domain owner's own ref to the same dict TYPE is
+                    // still a collection (Deck.allCards). Only the
+                    // member-key shapes below suppress owner-side refs.
+                    _ = dd.controller_owned;
+                    if (dd.keys.len == 1) {
+                        const e_cls = a.classByName(dd.elem) orelse continue;
+                        const ka2 = keyAttrDeep(a, e_cls, dd.keys[0]) orelse continue;
+                        const el2 = ka2.jade_type == .integer or ka2.jade_type == .integer64 or
+                            ka2.jade_type == .string or ka2.jade_type == .string_utf8 or
+                            ka2.jade_type == .string_sized or ka2.jade_type == .string_utf8_sized;
+                        if (el2) {
+                            for (e_cls.refs) |er| {
+                                if (std.mem.eql(u8, er.target, c.name) and (er.explicit_inverse or er.explicit_embedded_inverse)) mk_mapped = true;
+                            }
+                        }
+                    } else if (dd.keys.len >= 2) {
+                        const e_cls2 = a.classByName(dd.elem) orelse continue;
+                        for (e_cls2.refs) |er| {
+                            if (std.mem.eql(u8, er.target, c.name) and std.mem.eql(u8, er.name, dd.keys[0])) mk_mapped = true;
+                        }
+                    }
+                }
+                if (mk_mapped) continue;
                 // JADE models SETS (and ordered sets) as dictionary-typed
                 // references (unique-key dict = set; duplicatesAllowed +
                 // time key = ordered). A zom owned seq IS that collection.
@@ -682,6 +883,43 @@ fn emitArrayHelpers(alloc: std.mem.Allocator, w: *W, a: *map.Analysis, domain: [
             const target = a.classByName(r.target) orelse continue;
             var elem_name = target.elem_class;
             if (a.roleOf(target) == .dict or a.roleOf(target) == .dyna_dict) {
+                if (r.where_class.len > 0) continue; // conditional inverse → scan helper
+                var unkeyed_acc = false;
+                for (a.dicts) |dd0| {
+                    if (!std.mem.eql(u8, dd0.class.name, r.target)) continue;
+                    const e0 = a.classByName(dd0.elem) orelse continue;
+                    const sugar0 = dd0.keys.len == 0 or
+                        (dd0.keys.len == 1 and keyRef(e0, dd0.keys[0]) != null);
+                    if (sugar0) unkeyed_acc = true;
+                }
+                if (unkeyed_acc) continue; // bare set / ref-indexed: elem inverse or scan helpers
+                // Member-key-mapped dicts (F3/compound/controller) emit
+                // no owner-side collection — mkGet/mkIter accessors
+                // cover them (below, with the controller dicts).
+                var mk_mapped_acc = false;
+                for (a.dicts) |dd| {
+                    if (!std.mem.eql(u8, dd.class.name, r.target)) continue;
+                    _ = dd.controller_owned; // see field path: domain owners keep their collection refs
+                    if (dd.keys.len >= 2) {
+                        const e_cls3 = a.classByName(dd.elem) orelse continue;
+                        for (e_cls3.refs) |er| {
+                            if (std.mem.eql(u8, er.target, c.name) and std.mem.eql(u8, er.name, dd.keys[0])) mk_mapped_acc = true;
+                        }
+                    }
+                    if (dd.keys.len == 1) {
+                        const e_cls = a.classByName(dd.elem) orelse continue;
+                        const ka2 = keyAttrDeep(a, e_cls, dd.keys[0]) orelse continue;
+                        const el2 = ka2.jade_type == .integer or ka2.jade_type == .integer64 or
+                            ka2.jade_type == .string or ka2.jade_type == .string_utf8 or
+                            ka2.jade_type == .string_sized or ka2.jade_type == .string_utf8_sized;
+                        if (el2) {
+                            for (e_cls.refs) |er| {
+                                if (std.mem.eql(u8, er.target, c.name) and (er.explicit_inverse or er.explicit_embedded_inverse)) mk_mapped_acc = true;
+                            }
+                        }
+                    }
+                }
+                if (mk_mapped_acc) continue;
                 elem_name = "";
                 for (a.dicts) |d| {
                     if (std.mem.eql(u8, d.class.name, r.target)) elem_name = d.elem;

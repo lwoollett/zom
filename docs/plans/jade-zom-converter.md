@@ -240,12 +240,23 @@ each JADE seed method (stub, hand-filled), and S4.6 is optional.
   domain classes: User, Album, Photo + JadeStudioRootObject) and
   JadeStudioOrbSchema (routes + Controller/HomeController — the
   controller there is `HomeController`, NOT `ModelController`).
-  Needs converter support for multi-schema emit: merge IRs (union
-  classes, single synthetic Root keyed by the ORB schema's
-  controller, cross-schema refs resolve, class-name collision =
-  error unless identical), then the usual regeneration arc (TAF
-  glue stays app-side — zom transactions replace it wholesale, per
-  the hand port's header notes).
+  **DELIVERED (docs/plans/multi-schema-emit.md): the corpus is 5/5** —
+  jadestudio's models are byte-identical to the MERGED
+  ModelSchema+OrbSchema emit. The arc landed four features: F1 TAF
+  rescue (domain classes under TAFPersistent, guid materialized,
+  locks dropped), F2 controller generalization (bare singleton
+  owning keyed dicts becomes the synthetic Root), F3 domain-owned
+  dicts become member keys on elem-to-owner relationships
+  (User.albumByName to Album.user keyed name, unique per user — the
+  JADE idiom the other apps never exercised), F4 IR merge
+  (framework shadows dedupe, domain collisions hard-error). Two
+  corpus-stability rules found on the way: where-filtered and
+  single-REF-keyed/unkeyed dict refs are navigation sugar (scan
+  helpers / elem inverse, no collection field), and
+  controller_owned never suppresses a DOMAIN owner's own collection
+  ref (Deck.allCards). The unreferenced Orb web Controller (Binary
+  chrome) drops as the web layer. Corpus runner: per-app overlays +
+  the merged_goldens pairing.
 
   | scm | ir hash | classes | routes | first golden diff |
   | --- | --- | --- | --- | --- |

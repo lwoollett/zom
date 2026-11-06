@@ -115,13 +115,41 @@ pub fn roleOf(s: *const ir.Schema, c: *const ir.Class) Role {
     var hops: usize = 0;
     while (cur) |cc| : (hops += 1) {
         if (hops > 128) break;
-        if (std.mem.startsWith(u8, cc.name, "TAF")) return .taf;
+        if (std.mem.startsWith(u8, cc.name, "TAF")) {
+            // F1 (TAF rescue): TAF is JadeStudio's persistence BASE —
+            // the domain classes subclass TAFPersistent directly. A
+            // TAF-rooted class with own attrs/refs is domain content;
+            // the framework classes (TAFPersistent, *TA transients)
+            // stay dropped. The singleton holding only keyed dicts is
+            // the controller (F2, resolved in analyze).
+            if (cc.name.ptr == c.name.ptr) {
+                return .taf; // the TAF class itself
+            }
+            if (c.attrs.len > 0 or c.refs.len > 0) {
+                return .domain;
+            }
+            return .taf; // TAF-rooted with no content of its own
+        }
         const p = cc.parent;
         if (p.len == 0 or std.mem.eql(u8, p, "?")) return .domain;
         if (std.mem.eql(u8, p, "Object")) {
             // Direct Object subclass: a domain branch base (Items), a
             // controller family, a route family — or transient.
             if (cc.transient) return .transient;
+            // A `*Controller` that NO domain class references as its
+            // controller (myController/myRoot embedded inverse) is web
+            // chrome (JadeStudio's Orb Controller holds Binary page
+            // content) — the web layer, not model classes.
+            if (std.mem.endsWith(u8, cc.name, "Controller")) {
+                var referenced = false;
+                for (s.classes) |*dc| {
+                    if (std.mem.eql(u8, dc.name, cc.name)) continue;
+                    for (dc.refs) |dr| {
+                        if (std.mem.eql(u8, dr.target, cc.name) and (dr.explicit_embedded_inverse or dr.explicit_inverse)) referenced = true;
+                    }
+                }
+                if (!referenced) return .web;
+            }
             return .domain;
         }
         if (std.mem.eql(u8, p, "Controllers") or std.mem.eql(u8, p, "ControllerClasses")) return .controller;
@@ -310,10 +338,17 @@ pub fn analyze(alloc: std.mem.Allocator, s: *const ir.Schema) !Analysis {
         }
     }
 
-    // The controller: the class whose role is controller AND holds
-    // dictionary refs (ModelController). ViewController holds none.
+    // The controller: the class that OWNS keyed dictionary refs. The
+    // classic shape is Controllers-family (ModelController); F2 adds
+    // the bare-singleton shape (JadeStudioRootObject: no attrs of its
+    // own, parents TAFPersistent, referenced via embedded inverse).
     for (s.classes) |*c| {
-        if (a.roleOf(c) != .controller) continue;
+        const role = a.roleOf(c);
+        const is_controller_shape = role == .controller or
+            (role != .dict and role != .dyna_dict and role != .array and
+                role != .framework and role != .imported and
+                c.attrs.len == 0);
+        if (!is_controller_shape) continue;
         for (dicts.items) |*d| {
             if (std.mem.eql(u8, d.owner_class, c.name)) {
                 d.controller_owned = true;

@@ -1,0 +1,102 @@
+# Multi-schema emit + domain-owned dictionaries (JadeStudio arc)
+
+**Status: DELIVERED.** The corpus is 5/5 — all four apps
+(anylist, dealer, jvsummit, jadestudio) are byte-identical to
+converter output, Debug + ReleaseSafe suites green, live smokes pass
+(jadestudio: login → albums → album-view → seeded image bytes via the
+guid member key). The corpus runner applies per-app overlays
+(`<app>/convert.overlay`) and the F4 merge pairing
+(`merged_goldens` table).
+
+## The four features (each independently shippable, in this order)
+
+### F1 — TAF rescue
+
+JadeStudio's domain classes subclass `TAFPersistent` (JADE's
+transaction-agent framework IS its persistence layer; the hand port
+replaced it with zom transactions wholesale). Current `roleOf` bins
+every TAF-rooted class as `.taf` → **zero domain classes emitted**.
+
+Rule: a TAF-rooted class with **own domain content** (attrs or refs
+beyond the framework fields) is `.domain`. The framework's own classes
+(`TAFPersistent` itself, `TAFPersistentTA`, `*TA` transients) stay
+dropped.
+
+Field policy on rescued classes:
+- `guid` (String[39]) — kept as a plain field (the app assigns; the
+  hand port generates it via `orbkit.shortId`).
+- `lockedByProcessId` / `lockedTimeStamp` — dropped with a decision
+  note (TAF soft-locking machinery; zom transactions subsume it).
+
+### F2 — Controller generalization
+
+Current detection: parent `Controllers`/`ControllerClasses` + owns a
+dict. JadeStudio's singleton `JadeStudioRootObject` (parent
+TAFPersistent, holds `userByEmail: UserByEmailMKD`, referenced by
+`User.myRoot` `explicitEmbeddedInverse`) is the same shape.
+
+Rule: any non-domain class that (a) owns keyed-dictionary refs, (b)
+has no domain attrs of its own, and (c) is referenced by domain
+classes as an embedded inverse (`myRoot`/`myController`) plays the
+controller: it becomes the synthetic Root.
+
+### F3 — Domain-owned dictionaries → per-owner relationship member keys
+
+The JADE idiom the other three apps didn't exercise: dictionaries
+owned by DOMAIN classes, not controllers:
+
+```
+User {
+  albumByName: AlbumByName   explicitInverse;   // MKD of Album, keyed name
+  photoByGuid: PhotoByGUID   explicitInverse;   // MKD of Photo, keyed guid
+}
+AlbumByName completeDefinition ( name Latin1; )
+```
+
+The hand port's mapping is the zom-native one (and predates it):
+
+```zig
+Album: .relationships = .{
+    .user = .{
+        .on_delete = .cascade,
+        .member_key = .{ .field = .name, .unique = true },  // per-user!
+    },
+}
+```
+
+i.e. a dict owned by class O over elem E keyed by field K → the
+E→O relationship carries `member_key = .{ .field = K, .unique = <not
+duplicatesAllowed> }`. This is strictly stronger than the synthetic
+Root pattern (which is the O = controller special case) and uses the
+long-shipped zom member-key-on-any-relationship surface.
+
+Accessors: `mkGet(owner, E, .<rel>, key)` / `mkIter(owner, E, .<rel>)`
+helpers named after the DICT (`albumByNameDictionary`) — same
+conventions as the controller-owned case (scan fallback when the key
+isn't the member-key field; sorted helper for blessed-scalar keys).
+
+### F4 — Multi-schema merge
+
+JadeStudio's app merges `JadeStudioModelSchema` (TAF + domain) and
+`JadeStudioOrbSchema` (routes + `Controller`/`HomeController` web
+controllers). CLI: `emit a.scm b.scm --out x.zig` (multiple positional
+schemas).
+
+Merge semantics (IR level, before Analysis):
+- classes/routes/templates/virtualDirs/sources/inverses: union.
+- Name collision: framework/builtin shadows dedupe silently (both
+  schemas import the same JADE stdlib); any DOMAIN collision = hard
+  error (the tool must never silently drop a class).
+- The merged Analysis runs exactly as today; the controller is found
+  by F2 across BOTH schemas.
+
+## Verification
+
+- Converter unit tests: TAF-rescue fixture + domain-owned-dict fixture
+  added to `tools/convert/testdata/`; corpus hashes re-pinned
+  CONSCIOUSLY (decisions change; IR/grammar do not).
+- Corpus regression: AnyList/Dealer/JVSummit emissions byte-stable
+  through F1–F3 (they have no TAF roots and no domain-owned dicts —
+  assert 0 diff against the committed models).
+- JadeStudio: golden converge (0 diff), app suite green, HTTP smoke
+  (the gallery app: login → albums → photos → SSE).
