@@ -115,7 +115,7 @@ pub fn emitModels(alloc: std.mem.Allocator, a: *map.Analysis) ![]u8 {
     // Domain structs
     // ------------------------------------------------------------------
     for (domain) |c| {
-        try emitStruct(alloc, &w, a, c, controller_dicts, time_seqs);
+        try emitStruct(alloc, &w, a, c, controller_dicts, time_seqs, s.sources);
     }
 
     // ------------------------------------------------------------------
@@ -197,10 +197,30 @@ pub fn emitModels(alloc: std.mem.Allocator, a: *map.Analysis) ![]u8 {
         const helper = try map.camel(alloc, fname);
         const key_field = try map.refFieldName(alloc, key_attr.name);
         const zig_key_type = map.typeRow(key_attr.jade_type).zom;
-        try w.p(
-            "pub fn {s}(tx: *zom.Transaction, root: Ref(Root), {s}: {s}) !?Ref({s}) {{\n    return tx.mkGet(root, {s}, .root, {s});\n}}\n\n",
-            .{ helper, key_field, zig_key_type, d.elem, d.elem, key_field },
-        );
+        // Only the dict whose key attr IS the root member-key field can
+        // mkGet; other controller dicts on the same elem scan.
+        var member_dict = d;
+        for (controller_dicts) |od| {
+            if (std.mem.eql(u8, od.elem, d.elem)) member_dict = od;
+        }
+        const member_attr = keyAttr(elem, member_dict.keys[0]) orelse continue;
+        if (std.mem.eql(u8, member_attr.name, key_attr.name)) {
+            try w.p(
+                "pub fn {s}(tx: *zom.Transaction, root: Ref(Root), {s}: {s}) !?Ref({s}) {{\n    return tx.mkGet(root, {s}, .root, {s});\n}}\n\n",
+                .{ helper, key_field, zig_key_type, d.elem, d.elem, key_field },
+            );
+        } else {
+            const is_text = zig_key_type.len > 0 and zig_key_type[0] == '[';
+            const match_expr = if (is_text)
+                try std.fmt.allocPrint(alloc, "std.mem.eql(u8, try tx.get(e.member, .{s}), {s})", .{ key_field, key_field })
+            else
+                try std.fmt.allocPrint(alloc, "(try tx.get(e.member, .{s})) == {s}", .{ key_field, key_field });
+            try w.p(
+                "/// Lookup by {s} (the root member key is {s}; this dict scans).\npub fn {s}(tx: *zom.Transaction, root: Ref(Root), {s}: {s}) !?Ref({s}) {{\n    var it = try tx.mkIter(root, {s}, .root);\n    while (it.next()) |e| {{\n        if ({s}) return e.member;\n    }}\n    return null;\n}}\n\n",
+                .{ key_attr.name, member_attr.name, helper, key_field, zig_key_type, d.elem, d.elem, match_expr },
+            );
+            try a.decisions.add(alloc, d.class.name, "scan helper", try std.fmt.allocPrint(alloc, "key {s} ≠ member key {s} — scan lookup", .{ key_attr.name, member_attr.name }));
+        }
         // One all-iterator per ELEMENT: several controller dicts may
         // cover the same class (FeltById + FeltByTimestamp); the
         // iteration is identical, so emit it once.
@@ -215,6 +235,49 @@ pub fn emitModels(alloc: std.mem.Allocator, a: *map.Analysis) ![]u8 {
                 .{ d.elem, d.class.name, d.elem, d.elem, d.elem, d.elem },
             );
         }
+    }
+
+    // Blessed-scalar-keyed controller dicts → sorted helpers (the
+    // dict's iteration order is the app contract; member keys cannot
+    // express it, so mkIter + sort by the key field reproduces it).
+    var sorted_done: std.ArrayListUnmanaged([]const u8) = .empty;
+    for (a.sorted_key_dicts.items) |d| {
+        // One helper per dictionary CLASS: several owners may reference
+        // the same dict (allAgendaItemsByTime/allItems/...), the sorted
+        // iteration is identical.
+        var dup = false;
+        for (sorted_done.items) |x| {
+            if (std.mem.eql(u8, x, d.class.name)) dup = true;
+        }
+        if (dup) continue;
+        try sorted_done.append(alloc, d.class.name);
+        const elem = a.classByName(d.elem) orelse continue;
+        const ka = keyAttr(elem, d.keys[0]) orelse continue;
+        const fname = try map.snake(alloc, d.class.name);
+        const helper = try map.camel(alloc, fname);
+        const key_field = try map.refFieldName(alloc, ka.name);
+        const cmp = if (ka.jade_type == .decimal) "units" else "millis";
+        const body = try std.fmt.allocPrint(alloc,
+            \\/// {s} iteration order (keyed by {s}, a blessed scalar — not member-key
+            \\/// material): all entries sorted ascending by key.
+            \\pub fn {s}Sorted(tx: *zom.Transaction, root: Ref(Root), alloc: std.mem.Allocator) ![]Ref({s}) {{
+            \\    var out: std.ArrayListUnmanaged(Ref({s})) = .empty;
+            \\    var it = try tx.mkIter(root, {s}, .root);
+            \\    while (it.next()) |entry| try out.append(alloc, entry.member);
+            \\    const Sorter = struct {{
+            \\        tx: *zom.Transaction,
+            \\        fn lessThan(self: @This(), x: Ref({s}), y: Ref({s})) bool {{
+            \\            const kx = self.tx.get(x, .{s}) catch return false;
+            \\            const ky = self.tx.get(y, .{s}) catch return false;
+            \\            return kx.{s} < ky.{s};
+            \\        }}
+            \\    }};
+            \\    std.mem.sort(Ref({s}), out.items, Sorter{{ .tx = tx }}, Sorter.lessThan);
+            \\    return out.toOwnedSlice(alloc);
+            \\}}
+            \\
+        , .{ d.class.name, ka.name, helper, d.elem, d.elem, d.elem, d.elem, d.elem, key_field, key_field, cmp, cmp, d.elem });
+        try w.p("{s}", .{body});
     }
 
     // Array-owned seq accessors (S4.1)
@@ -284,12 +347,7 @@ fn isTransientDomain(a: *map.Analysis, c: *const ir.Class) bool {
     return false;
 }
 
-const DictView = struct {
-    class: *const ir.Class,
-    elem: []const u8,
-    keys: []const []const u8,
-    where_pred: []const u8,
-};
+const DictView = map.DictView;
 
 fn controllerAttrKeyedDicts(alloc: std.mem.Allocator, a: *map.Analysis) ![]DictView {
     var out: std.ArrayListUnmanaged(DictView) = .empty;
@@ -303,7 +361,18 @@ fn controllerAttrKeyedDicts(alloc: std.mem.Allocator, a: *map.Analysis) ![]DictV
             ka.jade_type == .string or ka.jade_type == .string_utf8 or
             ka.jade_type == .string_sized or ka.jade_type == .string_utf8_sized;
         if (!eligible) {
-            try a.decisions.add(alloc, d.class.name, "noted", try std.fmt.allocPrint(alloc, "key field {s} not key-eligible (blessed scalar) — enumerate via all-iterator, sort per request", .{ka.name}));
+            // Blessed-scalar keys (TimeStamp/Date/Time/Decimal) are not
+            // member-key material, but the dict's ITERATION ORDER is
+            // part of the app contract: emit a sorted helper instead.
+            // Other non-eligible keys (binary …) only get a note.
+            const scalar = ka.jade_type == .timestamp or ka.jade_type == .date or
+                ka.jade_type == .time or ka.jade_type == .decimal or ka.jade_type == .decimal_scaled;
+            if (scalar) {
+                try a.sorted_key_dicts.append(alloc, .{ .class = d.class, .elem = d.elem, .keys = d.keys, .where_pred = d.where_pred });
+                try a.decisions.add(alloc, d.class.name, "sorted helper", try std.fmt.allocPrint(alloc, "key field {s} is a blessed scalar — sorted-iteration helper (mkIter + sort by key)", .{ka.name}));
+            } else {
+                try a.decisions.add(alloc, d.class.name, "noted", try std.fmt.allocPrint(alloc, "key field {s} not key-eligible — enumerate via all-iterator, sort per request", .{ka.name}));
+            }
             continue;
         }
         try out.append(alloc, .{ .class = d.class, .elem = d.elem, .keys = d.keys, .where_pred = d.where_pred });
@@ -364,6 +433,7 @@ fn emitStruct(
     c: *const ir.Class,
     controller_dicts: []const DictView,
     time_seqs: []const DictView,
+    sources: []const ir.Source,
 ) !void {
     // The controller ref (myController) becomes the Root link when this
     // class is a keyed element of a controller dictionary.
@@ -437,6 +507,32 @@ fn emitStruct(
     }
 
     try w.p("    pub const zom = .{{\n        .auto_ids = true,\n        .layout_version = 1,\n", .{});
+    // JADE sequential-id convention: create bodies assign
+    // `<Class>.lastInstance.id + 1` (the JADE authors' own "this will
+    // break under high load" comment notwithstanding) — zom's
+    // auto_increment properties ARE that assignment, gap-safe.
+    {
+        const marker = try std.fmt.allocPrint(alloc, "{s}.lastInstance.id", .{c.name});
+        for (sources) |src| {
+            // `<Class>.lastInstance.id + 1` OR the dict-last variant
+            // (`last := ...ById.last(); id := last.id + 1` under an
+            // exclusiveLock — the JADE sequential-id conventions).
+            const hit = std.mem.indexOf(u8, src.body, marker) != null or
+                (std.mem.indexOf(u8, src.body, "last.id + 1") != null and
+                std.mem.startsWith(u8, src.class, c.name));
+            if (hit) {
+                var has_id = false;
+                for (c.attrs) |at| {
+                    if (std.mem.eql(u8, at.name, "id") and (at.jade_type == .integer or at.jade_type == .integer64)) has_id = true;
+                }
+                if (has_id) {
+                    try w.p("        .auto_increment = .{{ .id = .{{}} }},\n", .{});
+                    try a.decisions.add(alloc, c.name, "auto_increment id", "lastInstance.id + 1 in create → zom auto_increment");
+                }
+                break;
+            }
+        }
+    }
     if (rels.items.len > 0) {
         try w.p("        .relationships = .{{\n", .{});
         for (rels.items, 0..) |rel, i| {
@@ -499,6 +595,31 @@ fn emitStruct(
             continue;
         }
         const role = a.roleOf(target);
+        if (role == .dict or role == .dyna_dict) {
+            // A duplicatesAllowed dictionary reference on a domain class
+            // is an owned collection (JADE uses such dicts as ordered
+            // sets / M2M sides; `manual peerOf` peers are maintained by
+            // the app in JADE too): model it as an owned seq (S4.1).
+            {
+                // JADE models SETS (and ordered sets) as dictionary-typed
+                // references (unique-key dict = set; duplicatesAllowed +
+                // time key = ordered). A zom owned seq IS that collection.
+                var dict_elem: []const u8 = "";
+                for (a.dicts) |d| {
+                    if (std.mem.eql(u8, d.class.name, r.target)) dict_elem = d.elem;
+                }
+                const elem_cls = a.classByName(dict_elem) orelse {
+                    try a.decisions.add(alloc, r.name, "SKIPPED-DICT-REF", "duplicates dict with no resolvable element");
+                    continue;
+                };
+                if (a.roleOf(elem_cls) == .domain) {
+                    const fname = try map.refFieldName(alloc, r.name);
+                    try w.p("    /// {s} — owned seq (JADE {s}, duplicatesAllowed;\n    /// `manual peerOf` peers are maintained by the app, as in JADE).\n    {s}: ?SeqRef({s}) = null,\n", .{ r.name, r.target, fname, dict_elem });
+                    try a.decisions.add(alloc, r.name, "owned seq (duplicates dict)", try std.fmt.allocPrint(alloc, "{s} → ?SeqRef({s})", .{ r.target, dict_elem }));
+                }
+            }
+            continue;
+        }
         if (role == .array) {
             // JADE Array class (CardArray, PlayerArray, …) → an OWNED
             // seq on the holder (S4.1): lifetime bound to the field.
@@ -559,9 +680,16 @@ fn emitArrayHelpers(alloc: std.mem.Allocator, w: *W, a: *map.Analysis, domain: [
     for (domain) |c| {
         for (c.refs) |r| {
             const target = a.classByName(r.target) orelse continue;
-            if (a.roleOf(target) != .array) continue;
-            if (target.elem_class.len == 0 or std.mem.eql(u8, target.elem_class, "Object")) continue;
-            const elem = a.classByName(target.elem_class) orelse continue;
+            var elem_name = target.elem_class;
+            if (a.roleOf(target) == .dict or a.roleOf(target) == .dyna_dict) {
+                elem_name = "";
+                for (a.dicts) |d| {
+                    if (std.mem.eql(u8, d.class.name, r.target)) elem_name = d.elem;
+                }
+                if (elem_name.len == 0) continue;
+            } else if (a.roleOf(target) != .array) continue;
+            if (a.roleOf(target) == .array and (target.elem_class.len == 0 or std.mem.eql(u8, target.elem_class, "Object"))) continue;
+            const elem = a.classByName(elem_name) orelse continue;
             if (a.roleOf(elem) != .domain) continue;
             const fname = try map.refFieldName(alloc, r.name);
             const owner_snake = try map.snake(alloc, c.name);
@@ -569,9 +697,10 @@ fn emitArrayHelpers(alloc: std.mem.Allocator, w: *W, a: *map.Analysis, domain: [
                 try w.p("// ---------------------------------------------------------------------------\n// Array-owned seq accessors (JADE Array classes, S4.1)\n// ---------------------------------------------------------------------------\n\n", .{});
                 emitted_any = true;
             }
+            const helper = try map.camel(alloc, fname);
             try w.p(
                 "/// The {s}'s {s} ordered seq (JADE {s}).\npub fn {s}(tx: *zom.Transaction, {s}: Ref({s})) !SeqRef({s}) {{\n    return (try tx.get({s}, .{s})).?;\n}}\n\n",
-                .{ c.name, fname, r.target, fname, owner_snake, c.name, target.elem_class, owner_snake, fname },
+                .{ c.name, fname, r.target, helper, owner_snake, c.name, elem_name, owner_snake, fname },
             );
         }
     }

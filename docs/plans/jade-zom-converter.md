@@ -213,7 +213,29 @@ each JADE seed method (stub, hand-filled), and S4.6 is optional.
   `createFelt`/`seatList`/seq helpers relocated to the engine).
   JVSummit/JadeStudio drop at their regenerations (Array-owned
   `?SeqRef(T)` fields now emit — S4.1 follow-up), then S4.2 compound
-  keys:
+  keys. **JVSummit is the third convergence (byte-identical, 7/7
+  engine tests, full HTTP smoke: login → agenda (15 items) → chat →
+  upvote → SSE).** Its regeneration drove five more converter rules,
+  each a discovered JADE idiom: (1) blessed-scalar-keyed controller
+  dicts emit SORTED helpers (mkIter + sort by key — the dict's
+  iteration order is the app contract; `agendaByTime` →
+  `agendaItemByTimeDictionarySorted`); (2) dictionary-TYPED references
+  on domain classes are JADE's set/ordered-set idiom — they emit owned
+  `?SeqRef` fields (allMessages, allLikingUsers, allSavingUsers;
+  `manual peerOf` peers stay app-maintained as in JADE); (3) a
+  controller dict whose key ≠ the root member-key field emits a SCAN
+  helper (chatroomsById scans; chatroomsByName mkGets — only the
+  member-key field can mkGet); (4) the JADE sequential-id conventions
+  (`<Class>.lastInstance.id + 1` in create, or the exclusiveLock +
+  `last.id + 1` dict-last variant) map to zom `auto_increment` —
+  without it populate's default-id creates collide on the member key
+  (duplicate_key with key 0); (5) array/time-dict accessor names are
+  camel (allMessages) matching the mkGet helpers. App side: jvsummit's
+  logic helpers moved to `engine.zig` (chatMessages/upvoters/
+  ratingByUser/time utils), schema-faithful field names (speaker_*,
+  agenda_title, user_account on RatingInfo), and Time/TimeStamp
+  blessed scalars wrap at call sites (`.{ .millis = ... }`). Remaining:
+  JadeStudio ×2 at their regenerations.
 
   | scm | ir hash | classes | routes | first golden diff |
   | --- | --- | --- | --- | --- |
