@@ -16,6 +16,7 @@ const ir = @import("ir.zig");
 const parse = @import("parse.zig");
 const map = @import("map.zig");
 const emit = @import("emit.zig");
+const scaffold = @import("scaffold.zig");
 const diffmod = @import("diff.zig");
 
 test {
@@ -77,13 +78,17 @@ test "parse mini.scm: structure" {
     // Routes harvested from typeSources
     try std.testing.expectEqual(@as(usize, 6), schema.routes.len);
     try std.testing.expectEqualStrings("/", schema.routes[0].pattern);
-    try std.testing.expectEqualStrings("RouteHome", schema.routes[0].handler_class);
-    try std.testing.expectEqualStrings("VIEW", schema.routes[1].verb);
-    try std.testing.expectEqual(@as(usize, 1), schema.routes[1].params.len);
-    try std.testing.expectEqualStrings("username", schema.routes[1].params[0]);
-    try std.testing.expectEqualStrings("GET", schema.routes[2].verb);
-    try std.testing.expect(schema.routes[3].live);
-    try std.testing.expectEqualStrings("/activity", schema.routes[3].pattern);
+    // The P2 scaffold landing added the two demo registrations first:
+    // addView("/", LoginViewRoute) + addRoute("POST", "/content-submit").
+    try std.testing.expectEqualStrings("LoginViewRoute", schema.routes[0].handler_class);
+    try std.testing.expectEqualStrings("POST", schema.routes[1].verb);
+    try std.testing.expectEqualStrings("RouteHome", schema.routes[2].handler_class);
+    try std.testing.expectEqualStrings("VIEW", schema.routes[3].verb);
+    try std.testing.expectEqual(@as(usize, 1), schema.routes[3].params.len);
+    try std.testing.expectEqualStrings("username", schema.routes[3].params[0]);
+    try std.testing.expectEqualStrings("GET", schema.routes[4].verb);
+    try std.testing.expect(schema.routes[5].live);
+    try std.testing.expectEqualStrings("/activity", schema.routes[5].pattern);
 
     try std.testing.expectEqual(@as(usize, 1), schema.templates.len);
     try std.testing.expectEqualStrings("base", schema.templates[0].name);
@@ -133,6 +138,26 @@ test "scaffold routes from mini.scm match pinned table" {
         ".{ .method = \"POST\", .path = \"/content-submit\", .handler = \"ContentSubmitRoute\" },") != null);
     try std.testing.expect(std.mem.indexOf(u8, text,
         ".{ .method = \"GET\", .path = \"/user\", .handler = \"RouteUser\" },") != null);
+}
+
+test "scaffold app emission is deterministic" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var schema = try parse.parse(alloc, "mini.scm", mini_src);
+    var analysis_a = try map.analyze(alloc, &schema);
+    const files_a = try scaffold.emitApp(alloc, &analysis_a, "scaffold-demo");
+    var analysis_b = try map.analyze(alloc, &schema);
+    const files_b = try scaffold.emitApp(alloc, &analysis_b, "scaffold-demo");
+
+    try std.testing.expectEqual(files_a.len, files_b.len);
+    for (files_a, files_b) |fa, fb| {
+        try std.testing.expectEqualStrings(fa.path, fb.path);
+        try std.testing.expectEqualStrings(fa.body, fb.body);
+    }
+    // The full app shape: models, routes, stubs, main, tests, build,
+    // zon, README.
+    try std.testing.expectEqual(@as(usize, 8), files_a.len);
 }
 
 test "fail loud on unknown section" {

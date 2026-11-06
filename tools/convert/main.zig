@@ -21,6 +21,7 @@ const ir = @import("ir.zig");
 const parse = @import("parse.zig");
 const map = @import("map.zig");
 const emit = @import("emit.zig");
+const scaffold = @import("scaffold.zig");
 const diffmod = @import("diff.zig");
 
 const usage =
@@ -113,7 +114,7 @@ fn run(
                 skip_s = null;
                 continue;
             }
-            if (std.mem.eql(u8, arg, "--out")) {
+            if (std.mem.eql(u8, arg, "--out") or std.mem.eql(u8, arg, "--name")) {
                 skip_s = arg;
                 continue;
             }
@@ -126,10 +127,34 @@ fn run(
             schema_s = try ir.merge(arena, schema_s, next);
         }
         var analysis_s = try map.analyze(arena, &schema_s);
-        const routes_text = try emit.emitRoutes(arena, &analysis_s);
-        const rp = try std.fmt.allocPrintSentinel(arena, "{s}/routes.generated.zig", .{out_dir.?}, 0);
-        try writeFile(io, rp, routes_text);
-        try out.print("wrote {s} ({d} bytes, {d} routes)\n", .{ rp, routes_text.len, schema_s.routes.len });
+        var name_s: []const u8 = "app";
+        for (args, 0..) |arg, i| {
+            if (std.mem.eql(u8, arg, "--name") and i + 1 < args.len) name_s = args[i + 1];
+        }
+        if (name_s.len == 0 or std.mem.eql(u8, name_s, "app")) {
+            const stem_s = fileStem(scm_s.?);
+            if (std.mem.endsWith(u8, stem_s, "Schema")) {
+                name_s = stem_s[0 .. stem_s.len - "Schema".len];
+            } else {
+                name_s = stem_s;
+            }
+        }
+        const files = try scaffold.emitApp(arena, &analysis_s, name_s);
+        for (files) |f| {
+            const fp = try std.fmt.allocPrintSentinel(arena, "{s}/{s}", .{ out_dir.?, f.path }, 0);
+            // build.zig.zon is FIRST-GENERATION ONLY (zig 0.17
+            // registry-validates the package fingerprint; regeneration
+            // must not clobber the pasted value).
+            if (std.mem.endsWith(u8, f.path, "build.zig.zon")) {
+                if (std.Io.Dir.cwd().access(io, fp, .{})) |_| {
+                    continue;
+                } else |_| {}
+            }
+            const dir_of = std.fs.path.dirname(fp) orelse ".";
+            std.Io.Dir.cwd().createDirPath(io, dir_of) catch {};
+            try writeFile(io, fp, f.body);
+        }
+        try out.print("scaffolded {s}: {d} files ({d} routes)\n", .{ name_s, files.len, schema_s.routes.len });
         return;
     }
     if (std.mem.eql(u8, mode, "emit")) {
