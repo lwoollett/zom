@@ -144,3 +144,11 @@ jadestudio/scaffold-demo). Found + fixed along the way: the anylist
 smoke endpoints are the `/submit` forms; SSE liveness = the 15s
 keepalive heartbeat (content creates don't touch the activity feed —
 state actions do).
+
+## The gate (same shift, closing)
+
+`zom/scripts/gate.sh`: zom Debug + ReleaseSafe suites, demo, corpus
+100%, parity 5/5 — one command, the definition of done. The parity
+bar gained the restart-persistence phase (S6 complete): stop, reboot
+without wiping, re-login (sessions are in-memory by design — the
+documented divergence), verify state. 5/5 PASS.
