@@ -22,6 +22,7 @@ const parse = @import("parse.zig");
 const map = @import("map.zig");
 const emit = @import("emit.zig");
 const scaffold = @import("scaffold.zig");
+const xlate = @import("xlate.zig");
 const diffmod = @import("diff.zig");
 
 const usage =
@@ -101,6 +102,109 @@ fn run(
         const json = try ir.dumpJson(arena, &schema);
         const h = ir.fnv1a64(json);
         try out.print("ir_hash={x:0>16} ir_version={d}\n{s}", .{ h, ir.ir_version, json });
+        return;
+    }
+    if (std.mem.eql(u8, mode, "translate")) {
+        var report_path: ?[]const u8 = null;
+        var dump_sel: ?[]const u8 = null;
+        var scm_t: ?[]const u8 = null;
+        var extra_t: std.ArrayListUnmanaged([]const u8) = .empty;
+        var skip_which: ?[]const u8 = null;
+        for (args) |arg| {
+            if (skip_which) |flag| {
+                if (std.mem.eql(u8, flag, "--report")) report_path = arg;
+                if (std.mem.eql(u8, flag, "--dump")) dump_sel = arg;
+                skip_which = null;
+                continue;
+            }
+            if (std.mem.eql(u8, arg, "--report") or std.mem.eql(u8, arg, "--dump")) {
+                skip_which = arg;
+                continue;
+            }
+            if (scm_t == null) scm_t = arg else try extra_t.append(arena, arg);
+        }
+        if (scm_t == null) return usageErr(err_out);
+        var schema_t = parse.parse(arena, scm_t.?, try readFileAlloc(arena, io, scm_t.?)) catch |e| return parseFail(err_out, e);
+        for (extra_t.items) |p| {
+            const next = parse.parse(arena, p, try readFileAlloc(arena, io, p)) catch |e| return parseFail(err_out, e);
+            schema_t = try ir.merge(arena, schema_t, next);
+        }
+        var analysis_t = try map.analyze(arena, &schema_t);
+        const domain = try emit.domainClasses(arena, &analysis_t);
+        // methods on domain classes, with bodies from sources
+        var rep: std.ArrayListUnmanaged(u8) = .empty;
+        try rep.print(arena, "# method-body translation report\n\n| class.method | stmts | translated | coverage |\n| --- | --- | --- | --- |\n", .{});
+        var n_done: usize = 0;
+        var n_total: usize = 0;
+        var n_full: usize = 0;
+        var n_methods: usize = 0;
+        var reasons: std.ArrayListUnmanaged([]const u8) = .empty;
+        for (domain) |c| {
+            for (schema_t.sources) |src| {
+                if (!std.mem.eql(u8, src.class, c.name)) continue;
+                n_methods += 1;
+                var method_for: *const ir.Method = &ir.Method{ .name = src.method };
+                for (c.methods) |*m2| {
+                    if (std.mem.eql(u8, m2.name, src.method)) method_for = m2;
+                }
+                const x = try xlate.translateMethod(arena, &analysis_t, c, method_for, src.body);
+                {
+                    var bl = std.mem.splitScalar(u8, x.body, '\n');
+                    while (bl.next()) |bln| {
+                        if (std.mem.indexOf(u8, bln, "TODO(xlate:")) |at| {
+                            var rest2 = bln[at + "TODO(xlate:".len ..];
+                            const closep = std.mem.indexOfScalar(u8, rest2, ')') orelse rest2.len;
+                            try reasons.append(arena, rest2[0..closep]);
+                        }
+                    }
+                }
+                n_done += x.done;
+                n_total += x.total;
+                if (x.full()) n_full += 1;
+                const pct: u64 = if (x.total > 0) x.done * 100 / x.total else 100;
+                try rep.print(arena, "| {s}.{s} | {d} | {d} | {d}% |\n", .{ c.name, src.method, x.total, x.done, pct });
+            }
+        }
+        const pct_all: u64 = if (n_total > 0) n_done * 100 / n_total else 100;
+        try rep.print(arena, "\n**TOTAL**: {d}/{d} statements ({d}%), {d}/{d} methods fully translated\n", .{ n_done, n_total, pct_all, n_full, n_methods });
+        // reason histogram (drives the next construct)
+        {
+            var it = std.StringHashMap(usize).init(arena);
+            for (reasons.items) |r| {
+                const gop = try it.getOrPut(r);
+                if (!gop.found_existing) gop.value_ptr.* = 0;
+                gop.value_ptr.* += 1;
+            }
+            try rep.print(arena, "\nTODO reasons:\n\n| reason | count |\n| --- | --- |\n", .{});
+            var rit = it.iterator();
+            while (rit.next()) |e| {
+                try rep.print(arena, "| {s} | {d} |\n", .{ e.key_ptr.*, e.value_ptr.* });
+            }
+        }
+        if (dump_sel) |sel| {
+            // --dump Class.method — print the raw + translated body
+            var d = std.mem.splitScalar(u8, sel, '.');
+            const dc = d.next() orelse "";
+            const dm = d.next() orelse "";
+            for (domain) |c| {
+                if (!std.mem.eql(u8, c.name, dc)) continue;
+                for (schema_t.sources) |src| {
+                    if (!std.mem.eql(u8, src.method, dm)) continue;
+                    var method_for: *const ir.Method = &ir.Method{ .name = src.method };
+                    for (c.methods) |*m2| {
+                        if (std.mem.eql(u8, m2.name, src.method)) method_for = m2;
+                    }
+                    const x = try xlate.translateMethod(arena, &analysis_t, c, method_for, src.body);
+                    try out.print("=== {s}.{s} ({d}/{d}) ===\n--- JADE ---\n{s}\n--- ZIG ---\n{s}\n", .{ c.name, src.method, x.done, x.total, src.body, x.body });
+                }
+            }
+        }
+        if (report_path) |rp| {
+            try writeFile(io, rp, rep.items);
+            try out.print("wrote {s}\n", .{rp});
+        } else {
+            try out.print("{s}", .{rep.items});
+        }
         return;
     }
     if (std.mem.eql(u8, mode, "scaffold")) {
