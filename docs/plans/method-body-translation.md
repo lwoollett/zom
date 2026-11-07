@@ -10,149 +10,144 @@ models, replacing the P2 TODO stubs.
 | --- | --- | --- |
 | **A** | expression core, assignment, if/else, literals, self-field access | **DELIVERED** (`75f7304`) |
 | **B** | create/constructor resolution, dict membership, singletons, foreach | **DELIVERED** (`75f7304`, `6e29a7d`) |
-| **C** | method-call dispatch, loops, iterator protocol, delete | **PARTIAL** — self/owner/bare same-class dispatch + foreach (seqs and `Cls.instances`) shipped; cross-class receivers, `while`, iterator `.next`/`createIterator`, `delete` remain |
-| **D** | corpus coverage gate | jvsummit past target; dealer/anylist/jadestudio below — see the table |
+| **C** | method-call dispatch, loops, iterator protocol, delete, switch | **DELIVERED** (`7fe68f1`) |
+| **D** | corpus coverage gate | **DONE for the convertible corpus** — jvsummit 74%, anylist 77%, dealer 74% (target ≥70%), zero failed compiles; jadestudio 29% (see below) |
 
-**The compile gate is the proof:** the scaffold's `comptime` import of
-`engine_stubs.generated.zig` makes every translated body type-check at
-build time. `apps/xlate-demo` (zom-orb-conversion) — a jvsummit
-scaffold with translated bodies — builds and passes its tests.
+**The compile gate is real and green**: scaffolded `main.zig` and
+`tests.zig` reference every engine fn (a comptime walk of the module's
+declarations), so every translated body type-checks on every build.
+All four gate apps live in the conversion repo —
+`apps/xlate-demo` (jvsummit), `apps/xlate-dealer`,
+`apps/xlate-anylist`, `apps/xlate-jadestudio` — each builds and
+passes `zig build test`.
 
 ### Coverage (domain-class statements, `zom-convert translate`)
 
 | App | Statements | Translated | Coverage | Methods fully translated |
 | --- | --- | --- | --- | --- |
-| JVSummit | 155 | 122 | **78%** | 6/21 |
-| AnyList | 123 | 70 | 56% | 1/25 |
-| Dealer | 623 | 330 | 52% | 8/62 |
-| JadeStudio (merged) | 34 | 11 | 32% | 0/9 |
+| JVSummit | 152 | 113 | **74%** | 8/21 |
+| AnyList | 116 | 90 | **77%** | 15/25 |
+| Dealer | 597 | 443 | **74%** | 23/62 |
+| JadeStudio (merged) | 34 | 10 | 29% | 0/9 |
 
-Phase D target: **≥70% of domain statements per app, zero failed
-compiles**; jvsummit is there. The mini fixture pins a full toggle
-translation (`ContentState.toggleWatching`; IR hash
-`83361133c6e6b1ba`).
+**Jadestudio is a documented exception**: its untranslated residue is
+almost entirely the TAF constructor lifecycle (`onCreate`/
+`setCommonProperties` over `TAFPersistentTA`/`AlbumTA` params). The TA
+classes carry no attrs in the IR (`pTA.guid` is framework state the
+schema never declares), so translating them means reinventing TAF —
+which the plan's non-goals exclude permanently. Its domain statements
+(the null-lock sets, `getFirstPhotoGuid`-style reads) translate or
+TODO honestly.
 
-## Why it's tractable
+### What Phase C delivered (and the bugs the real gate flushed)
 
-- The corpus census: **249 bodies**, median **231 chars** (max 4.8KB —
-  one giant XML parser). ~8 statement forms; a small expression
-  grammar.
-- The four hand ports are a **semantic oracle**: the same bodies,
-  human-translated (jvsummit's `toggleUpvote`, dealer's `createFelt`,
-  anylist's engine fns).
-- Everything a body touches — classes, fields, dicts-as-relationships,
-  singletons, constructors — is already in the IR and already emitted
-  correctly as models. Translation is the last mile.
+Making the gate real exposed that the previous "compile proof" was
+hollow — the generated app never imported the stubs file, and the
+emitted bodies had never compiled. The fixes, all in `7fe68f1`:
 
-## Scope and non-goals
-
-**In scope:** methods on DOMAIN classes (the classes the converter
-emits). **Out of scope, permanently:** route/web bodies
-(`render`/`bind`/`addHtmlTemplate`/`sessionData` — re-architected
-into orbkit handlers), TAF framework internals, the XML parsers
-(replaced by Zig parsing in every hand port).
-
-## The corpus grammar (from the census)
-
-Statements: assignment (`x := e`), `if e then / else / endif`,
-`foreach v in coll do ... endforeach`, `for ... endfor`,
-`while ... do ... endwhile`, `beginTransaction` / `commitTransaction`,
-`exclusiveLock(e)` + `epilog unlock(e)`, `create Cls(args) persistent`,
-`delete obj`, `return e`, `write`/`writeln`, `break`, method calls.
-
-Expressions: property chains (`self.field`, `app.modelController.dict`,
-`user.allLikedMessages`), literals (String/Integer/Boolean/null),
-comparisons (`=`, `<>`, `<`, `<=`, `>`, `>=`), `and/or/not`, string
-concat `&`, arithmetic `+ - *`, `.size`, `.includes(e)`, `.add(e)`,
-`.remove(e)`, `.clear`, `Cls.firstInstance`, `Cls.lastInstance`,
-`Cls.instances`, `Cls.CONST`, schema-level consts, `.next` (iterator
-step), `createIterator`.
+- **vars parsing**: multi-line blocks survive past the first decl;
+  `:=` accepts binary RHS; identifiers stay verbatim (snake-casing
+  renamed loop vars out of existence).
+- **block-stack discipline**: every opener (if/foreach/while/switch)
+  pushes; closers mirror what actually opened. Statements inside
+  failed blocks comment out — a mid-block `return` can no longer
+  strand trailing statements as unreachable.
+- **new forms**: `switch` (int labels + class/schema consts;
+  no-default switches get `else => {}`), `while`/`endwhile`,
+  `elseif`, numeric `foreach i in a to b [reversed]` (+ compound
+  `+=` assignment), `delete obj`, multi-line `if` conditions,
+  `self.CONST`, implicit self-field bases.
+- **iterator protocol**: `XlateIter` prelude type (next/back with
+  JADE cursor semantics, startAtObject/startAtIndex);
+  `iter := coll.createIterator()` binds a real var;
+  `iter.next(var)` works in condition position (labeled block).
+- **epilog = finally**: JADE epilog sections translate to `defer`
+  (with `try` rewritten to `catch {}`).
+- **collections**: `.first/.last/.size()/.size64()/.removeAt(i)/[i]`
+  read + indexed write via accessors and prelude helpers.
+- **dispatch**: cross-class receivers through ref chains; dispatches
+  verify the method exists; non-void statement results discarded;
+  the self-dispatch no longer shadows `self.<ref>.<method>`.
+- **typing fidelity**: string equality via `std.mem.eql`; concat `&`
+  via allocator threading (every engine fn takes `alloc`);
+  `.String` conversions; explicit error sets (`zom.Error ||
+  error{JadeNull}`) so mutually recursive methods compile;
+  emitted-name fidelity (`zigFieldName` mirrors the emitter:
+  refFieldName, skipped refs, computed attrs, controller→root);
+  `dictAccessor` is decisions-authoritative (translate mode runs the
+  emission pass to populate decisions); `Cls.instances` only when
+  the class has a root-owned extent; foreach loop vars that persist
+  past the loop bind a mutable wrapper var.
 
 ## Mapping rules (the contract, as delivered)
 
-1. **Method shape**: `pub fn <class>_<method>(tx, self: Ref(Cls),
-   params...)`. Domain-class params are `Ref(Cls)` VALUES (JADE object
-   refs are reference-semantics); `io` pointerizes only scalars.
+1. **Method shape**: `pub fn <class>_<method>(tx, self:
+   Ref(models.Cls), alloc: std.mem.Allocator, params...)`. Domain
+   params are `Ref(models.Cls)` VALUES; io scalars are pointers
+   (reads/writes through `name.*`). Returns `(zom.Error ||
+   error{JadeNull})!T` (explicit — recursion); `?Ref(models.Cls)`
+   when the body returns null.
 2. **Transactions**: `beginTransaction`/`commitTransaction` map to
-   comments — the CALLER owns the zom transaction (the route
-   handler's tx). Nested/independent txn semantics are a documented
-   divergence.
+   comments — the CALLER owns the zom transaction. **Epilog sections
+   are finally blocks** → `defer`.
 3. **exclusiveLock + epilog unlock**: comment (zom transactions
-   serialize writes; the JADE lock protocol is subsumed).
-4. **`self.updateObjectEdition(self)`** and edition bookkeeping: no-op
-   comment (zom tracks editions automatically).
-5. **Dict membership** (`d.add(x)` / `d.remove(x)` / `d.includes(x)` /
-   `d.clear` / `d.size`): lowered through the converter's accessor
-   table — owned-seq dicts (and Array refs) → the generated
-   `<refName>(tx, owner)` accessor + the `xlateSeq*` helpers emitted in
-   the engine prelude; member-key-mapped and where-dicts → TODO (their
-   shapes are hand-chosen).
-6. **`create Cls(args) persistent`**: arg→field mapping resolved from
-   Cls's own `create` body (its `self.x := param` assignments,
-   positional) → `tx.create(models.Cls, .{...})`. Parenless creates
-   work too.
-7. **Singletons**: `Cls.firstInstance` → the generated `getCls(tx)`
-   helper; `app.modelController` → `models.ensureRoot(tx)`.
-   `Cls.instances` → the all-iterator slice (foreach emits a plain
-   `for` loop).
-8. **Null discipline**: JADE refs are nullable; Zig `?Ref(C)`.
-   Unwrapping a nullable local mid-chain emits
-   `(x orelse return error.JadeNull)` — an explicit runtime error over
-   JADE's silent null propagation (documented divergence).
-9. **String concat `&`**: TODO in the shipped phases — needs allocator
-   threading through generated fns (Phase A+).
+   serialize writes).
+4. **`updateObjectEdition`/`touch`** on any receiver: no-op comment.
+5. **Dict membership**: only DUPLICATES-dict owned seqs (the
+   emitter's own "owned seq" decision is authoritative) and Array
+   refs get the accessor + `xlateSeq*` helpers. Member-key-mapped,
+   where-dicts, unkeyed navigation-sugar dicts → TODO (hand-chosen
+   shapes — the mini-fixture pin asserts this honestly now).
+6. **`create Cls(args) persistent`**: arg→field mapping from Cls's
+   own create body, counting ONLY `self.x := <param>` assignments
+   (computed defaults are not forwarded). Bare `create var
+   persistent` infers the class from the variable's type and
+   rebinds it.
+7. **Singletons**: `Cls.firstInstance`/`lastInstance` → `models.getCls`
+   (long chains rebase); the controller → `models.ensureRoot(tx)`;
+   `Cls.instances` → the all-iterator slice (only with a root-owned
+   extent).
+8. **Null discipline**: nullable reads are `.opt`/`.ref_opt` kinds —
+   raw for null-checks and optional assignments, unwrapped
+   (`orelse return error.JadeNull`) at argument/value sites. Null
+   comparisons on non-optional values TODO honestly. Ref equality
+   via `xlateRefEq` (identity by serial).
+9. **String concat `&`**: `xlateCat(alloc, ...)` with int operands
+   through `xlateIntStr` (covers `.String` conversions).
 10. **Untranslatable statement** → `// TODO(xlate:<reason>): <source
-    line>` — the function still compiles (zero-value returns when the
-    body has none). Coverage is measured per statement, not per
-    function.
-11. **Method dispatch**: `self.m(...)` → `try <class>_<m>(tx, self,
-    ...)`; `owner.m(...)` (typed base) → the owner class's engine fn;
-    bare `m(...)` dispatches same-class only — cross-class implicit
-    receivers are TODO (unsound to emit without the receiver).
+    line>` — the function still compiles (zero-value returns when
+    the body has none). Coverage is measured per statement.
+11. **Method dispatch**: `self.m(...)` → engine fn (verified
+    declared); `owner.m(...)` through ref chains → the owner's
+    engine fn; bare `m(...)` same-class only.
 
 ## Tooling
 
 - `tools/convert/xlate.zig` — the translator (tokenizer,
-  recursive-descent expression parser, statement emitter,
-  per-statement fallbacks with reasons).
+  recursive-descent expression parser with XExpr kinds, statement
+  emitter with block-stack discipline, per-statement fallbacks).
 - `zom-convert translate <schemas...> [--report p]` — per-method
-  coverage table + a TODO-reason histogram (drives what to build
-  next). `--dump Class.method` prints the raw JADE beside the
-  translated Zig.
-- The scaffold (`scaffold` mode) emits TRANSLATED bodies into
-  `engine_stubs.generated.zig` (with the `xlateSeq*` helper prelude);
-  the comptime import in main.zig makes compilation the gate.
+  coverage + TODO-reason histogram (runs the emission pass first so
+  the emitter's decisions are available). `--dump Class.method`
+  prints the raw JADE beside the translated Zig.
+- The scaffold emits TRANSLATED bodies into
+  `engine_stubs.generated.zig` (with the `xlateSeq*`/`XlateIter`
+  helper prelude); the comptime declaration walk in main.zig AND
+  tests.zig makes compilation the gate.
 
 ## Validation
 
-- Every translated body compiles (the comptime import; dogfooded by
-  `apps/xlate-demo`).
-- Oracle spot-checks: the pinned mini-fixture toggle covers the full
-  loop (vars typing, txn comments, membership via accessors, returns);
-  the corpus spot-checks happen in review (hand ports chose different
-  structures — semantic shape, not byte equality).
-- The gate (`zom/scripts/gate.sh`) stays green; corpus emission stays
-  byte-stable (bodies flow only into scaffold/engine output, never
-  models.zig).
+- Every translated body compiles — the REAL gate, dogfooded by all
+  four `apps/xlate-*` (build + test green).
+- `zig/scripts/gate.sh` green: zom Debug+ReleaseSafe, demo, corpus
+  5/5 byte-identical, parity 5/5.
+- The mini fixture pins the honest member-key-dict toggle shape
+  (rule 5); corpus emission stays byte-stable (bodies flow only into
+  scaffold/engine output, never models.zig).
 
-## Remaining work (Phase C rest + D)
+## Remaining known gaps (all honest TODOs, hand-fill sites)
 
-1. `while` loops + the JADE iterator protocol (`.next`,
-   `createIterator` — dealer's card streams).
-2. `delete obj` → `tx.delete` with cascade notes.
-3. String concat `&` via allocator threading (Phase A+).
-4. Cross-class receivers where derivable (first-arg-of-owner-type
-   heuristic) — else permanent TODO.
-5. Push dealer (52%) and anylist (56%) past 70%: dealer's residue is
-   the iterator protocol; anylist's is concat + a few framework
-   calls.
-6. jadestudio (32%): small body count — the TAF `onCreate`/
-   `setCommonProperties` pairs need param-forwarding through the
-   constructor chain (rule 6's parent resolution).
-
-## Divergences (documented, deliberate)
-
-- Transactions: caller-owned (rule 2).
-- Null unwraps: explicit `error.JadeNull` over silent propagation.
-- Exception paths (`Error(...)`, signal/exception blocks): TODO(xlate)
-  — revisit only if the corpus needs them.
+- Where-filtered foreach (`foreach x in dict where pred`), transient
+  Array locals (`create arr transient`), member-key dict iterators
+  (anylist's activity feeds), scalar-method calls (`reversePos`),
+  `Orb@`/route glue, jadestudio's TAF lifecycle (permanent non-goal).
