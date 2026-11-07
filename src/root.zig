@@ -50,6 +50,7 @@ pub const Session = database_mod.Session;
 
 const transaction_mod = @import("transaction/transaction.zig");
 pub const Transaction = transaction_mod.Transaction;
+pub const Error = transaction_mod.Error;
 pub const Mode = transaction_mod.Mode;
 pub const CommitResult = transaction_mod.CommitResult;
 pub const Committed = transaction_mod.Committed;

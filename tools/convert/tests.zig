@@ -141,7 +141,7 @@ test "scaffold routes from mini.scm match pinned table" {
         ".{ .method = \"GET\", .path = \"/user\", .handler = \"RouteUser\" },") != null);
 }
 
-test "xlate: mini toggleWatching translates fully (pinned)" {
+test "xlate: mini toggleWatching honest pin (member-key dict)" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const alloc = arena.allocator();
@@ -160,17 +160,18 @@ test "xlate: mini toggleWatching translates fully (pinned)" {
     }
     try std.testing.expect(body.len > 0);
     const x = try xlate.translateMethod(alloc, &analysis, cs, &m2, body);
-    try std.testing.expect(x.full()); // every statement translated
-    // the pinned shape: vars typed, txn comments, membership via the
-    // generated accessor, the toggle branches, the return
-    try std.testing.expect(std.mem.indexOf(u8, x.body, "var ret: bool = false;") != null);
+    // `user.allContentState` is an explicit-inverse MEMBER-KEY dict — no
+    // seq accessor exists in the emitted models (plan rule 5: hand-
+    // chosen shape), so the membership statements stay TODO(xlate) —
+    // pinned HONEST output (the pre-gate pin referenced a phantom
+    // allContentState accessor that never compiled)
+    try std.testing.expect(!x.full());
+    try std.testing.expect(std.mem.indexOf(u8, x.body, "ret: bool = false;") != null);
     try std.testing.expect(std.mem.indexOf(u8, x.body, "caller owns the zom transaction") != null);
-    try std.testing.expect(std.mem.indexOf(u8, x.body, "xlateSeqContains(tx, try models.allContentState(tx, user), self)") != null);
-    try std.testing.expect(std.mem.indexOf(u8, x.body, "xlateSeqRemove(tx, try models.allContentState(tx, user), self);") != null);
-    try std.testing.expect(std.mem.indexOf(u8, x.body, "xlateSeqAppend(tx, try models.allContentState(tx, user), self);") != null);
-    try std.testing.expect(std.mem.indexOf(u8, x.body, "ret = true;") != null);
-    try std.testing.expect(std.mem.indexOf(u8, x.body, "ret = false;") != null);
+    try std.testing.expect(std.mem.indexOf(u8, x.body, "TODO(xlate:") != null);
     try std.testing.expect(std.mem.indexOf(u8, x.body, "return ret;") != null);
+    // statement coverage: the skeleton (txn comments, return) translates
+    try std.testing.expect(x.done >= x.total / 2);
 }
 
 test "scaffold app emission is deterministic" {

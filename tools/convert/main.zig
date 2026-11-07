@@ -130,6 +130,9 @@ fn run(
             schema_t = try ir.merge(arena, schema_t, next);
         }
         var analysis_t = try map.analyze(arena, &schema_t);
+        // the emitter's DECISIONS (owned-seq accessors etc.) are
+        // authoritative for the translator — populate them
+        _ = try emit.emitModels(arena, &analysis_t);
         const domain = try emit.domainClasses(arena, &analysis_t);
         // methods on domain classes, with bodies from sources
         var rep: std.ArrayListUnmanaged(u8) = .empty;
@@ -189,6 +192,7 @@ fn run(
             for (domain) |c| {
                 if (!std.mem.eql(u8, c.name, dc)) continue;
                 for (schema_t.sources) |src| {
+                    if (!std.mem.eql(u8, src.class, dc)) continue;
                     if (!std.mem.eql(u8, src.method, dm)) continue;
                     var method_for: *const ir.Method = &ir.Method{ .name = src.method };
                     for (c.methods) |*m2| {
