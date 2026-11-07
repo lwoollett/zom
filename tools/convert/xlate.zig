@@ -8,6 +8,21 @@ const std = @import("std");
 const ir = @import("ir.zig");
 const map = @import("map.zig");
 
+/// foreach emission shape — decides the braces `endforeach` closes.
+const LoopShape = enum { none, instances, seq, numeric };
+
+/// Open block kinds tracked so closers (endif/endfor/endwhile/
+/// endswitch/else) never emit braces their opener never opened.
+const BlockKind = enum { if_blk, loop, while_blk, switch_blk };
+
+const Block = struct {
+    kind: BlockKind,
+    ok: bool, // opener translated (emitted braces)?
+    shape: LoopShape = .none,
+    has_default: bool = false, // switch: saw `default:`
+    case_failed: bool = false, // switch: a case line failed
+};
+
 pub const StmtResult = struct {
     zig: []const u8, // emitted Zig line(s); empty when skipped whole
     todo: bool, // line kept as TODO(xlate)
@@ -68,7 +83,9 @@ fn tokenizeLine(alloc: std.mem.Allocator, line: []const u8) ![]Tok {
         // multi-char operators first
         const two = line[i..@min(i + 2, line.len)];
         if (std.mem.eql(u8, two, ":=") or std.mem.eql(u8, two, "<>") or
-            std.mem.eql(u8, two, "<=") or std.mem.eql(u8, two, ">="))
+            std.mem.eql(u8, two, "<=") or std.mem.eql(u8, two, ">=") or
+            std.mem.eql(u8, two, "+=") or std.mem.eql(u8, two, "-=") or
+            std.mem.eql(u8, two, "*=") or std.mem.eql(u8, two, "/="))
         {
             try out.append(alloc, .{ .kind = .op, .text = two });
             i += 2;
@@ -94,6 +111,11 @@ const ExprCtx = struct {
     /// loop variables introduced by foreach (typed Refs)
     loopvars: []const Local = &.{},
     method: []const u8 = "",
+    /// open blocks (if/loop/while/switch) — see Block
+    blocks: *std.ArrayListUnmanaged(Block),
+    /// Iterator locals whose `x := coll.createIterator()` line
+    /// translated (their `var x = ...` decl exists)
+    iters: *std.ArrayListUnmanaged([]const u8),
 
     fn localType(self: *ExprCtx, name: []const u8) ?[]const u8 {
         for (self.locals) |l| {
@@ -116,17 +138,128 @@ const ExprCtx = struct {
         }
         return false;
     }
+
+    /// The io-ness of a scalar param (emitted as a POINTER — reads and
+    /// writes go through `name.*`).
+    fn paramIsIoScalar(self: *ExprCtx, name: []const u8) bool {
+        for (self.params) |p| {
+            if (!std.mem.eql(u8, p.name, name)) continue;
+            if (!p.io) return false;
+            const c = self.a.classByName(p.jade_type);
+            return !(c != null and self.a.roleOf(c.?) == .domain);
+        }
+        return false;
+    }
+
+    /// true when name is a wrapped loop var (persists past its loop).
+    fn isWrappedLoopVar(self: *ExprCtx, name: []const u8) bool {
+        for (self.loopvars) |l| {
+            if (std.mem.eql(u8, l.name, name)) return l.wrapped;
+        }
+        return false;
+    }
+
+    /// The method's JADE return type ("" when void) — dispatch
+    /// statements discard non-void returns.
+    fn methodRet(self: *ExprCtx, cls: *const ir.Class, name: []const u8) []const u8 {
+        var cur: ?*const ir.Class = cls;
+        var hops: usize = 0;
+        while (cur) |cc| : (hops += 1) {
+            if (hops > 128) break;
+            for (cc.methods) |*mm| {
+                if (std.mem.eql(u8, mm.name, name)) return mm.ret;
+            }
+            if (cc.parent.len == 0 or std.mem.eql(u8, cc.parent, "?")) break;
+            cur = self.a.classByName(cc.parent);
+        }
+        return "";
+    }
+
+    /// true when the method (or an ancestor's) exists on the class —
+    /// engine dispatches must reference EMITTED fns only.
+    fn methodExists(self: *ExprCtx, cls: *const ir.Class, name: []const u8) bool {
+        var cur: ?*const ir.Class = cls;
+        var hops: usize = 0;
+        while (cur) |cc| : (hops += 1) {
+            if (hops > 128) break;
+            for (cc.methods) |*mm| {
+                if (std.mem.eql(u8, mm.name, name)) return true;
+            }
+            if (cc.parent.len == 0 or std.mem.eql(u8, cc.parent, "?")) break;
+            cur = self.a.classByName(cc.parent);
+        }
+        return false;
+    }
 };
 
-/// A parsed JADE expression reduced to (zig_text, kind).
+/// A parsed JADE expression reduced to (zig_text, kind). `.opt` is a
+/// NULLABLE local/loopvar read: raw for null-checks and optional
+/// assignments, unwrapped (orelse error.JadeNull) at arg/value sites.
 const XExpr = struct {
     zig: []const u8,
-    kind: enum { value, ref, cond, unknown },
+    kind: enum { value, int, str, ref, ref_opt, cond, iter, opt, unknown },
 };
+
+/// Argument-position zig text: nullable locals unwrap.
+fn argZig(alloc: std.mem.Allocator, e: XExpr) ![]const u8 {
+    if (e.kind == .opt or e.kind == .ref_opt) {
+        return std.fmt.allocPrint(alloc, "({s} orelse return error.JadeNull)", .{e.zig});
+    }
+    return e.zig;
+}
 
 fn failExpr(ctx: *ExprCtx, why: []const u8) XExpr {
     if (ctx.err == null) ctx.err = why;
     return .{ .zig = "", .kind = .unknown };
+}
+
+/// XExpr kind for a JADE scalar type name.
+fn scalarKind(ty: []const u8) @TypeOf(@as(XExpr, undefined).kind) {
+    if (std.mem.eql(u8, ty, "String") or std.mem.eql(u8, ty, "StringUtf8")) return .str;
+    if (std.mem.eql(u8, ty, "Integer") or std.mem.eql(u8, ty, "Integer64")) return .int;
+    return .ref;
+}
+
+/// Kind for a const reference: Integer consts are .int; everything
+/// else .value.
+fn constKind(ctx: *ExprCtx, cls: ?*const ir.Class, name: []const u8) @TypeOf(@as(XExpr, undefined).kind) {
+    _ = cls;
+    for (ctx.cls.consts) |k| {
+        if (std.mem.eql(u8, k.name, name)) {
+            return if (std.mem.eql(u8, k.jade_type, "Integer") or std.mem.eql(u8, k.jade_type, "Integer64")) .int else .value;
+        }
+    }
+    for (ctx.a.schema.consts) |k| {
+        if (std.mem.eql(u8, k.name, name)) {
+            return if (std.mem.eql(u8, k.jade_type, "Integer") or std.mem.eql(u8, k.jade_type, "Integer64")) .int else .value;
+        }
+    }
+    return .value;
+}
+
+/// A bare `field` (implicit self.field) read.
+fn selfFieldRead(ctx: *ExprCtx, name: []const u8) XExpr {
+    const fname = zigFieldName(ctx, ctx.cls, name) orelse return failExpr(ctx, "ref skipped in emission (reach via inverse)");
+    const z = std.fmt.allocPrint(ctx.alloc, "try tx.get(self, .{s})", .{fname}) catch return failExpr(ctx, "oom");
+    return .{ .zig = z, .kind = fieldKind(ctx, ctx.cls, name) };
+}
+
+/// Kind of a field read by its JADE attr type (ancestor-aware).
+fn fieldKind(ctx: *ExprCtx, cls: *const ir.Class, name: []const u8) @TypeOf(@as(XExpr, undefined).kind) {
+    var cur: ?*const ir.Class = cls;
+    var hops: usize = 0;
+    while (cur) |cc| : (hops += 1) {
+        if (hops > 128) break;
+        for (cc.attrs) |*at| {
+            if (std.mem.eql(u8, at.name, name)) return scalarKind(at.type_name);
+        }
+        for (cc.refs) |*r| {
+            if (std.mem.eql(u8, r.name, name)) return .ref_opt; // ?Ref reads
+        }
+        if (cc.parent.len == 0 or std.mem.eql(u8, cc.parent, "?")) break;
+        cur = ctx.a.classByName(cc.parent);
+    }
+    return .value; // unknowns degrade to .value
 }
 
 /// Translate a JADE expression (token slice) to Zig text.
@@ -159,7 +292,7 @@ fn translateExpr(ctx: *ExprCtx, toks: []const Tok, depth: usize) XExpr {
             }
         }
     }
-    // comparison E (= <>) — non-associative
+            // comparison E (= <>) — non-associative
     {
         var i: usize = toks.len;
         while (i > 0) : (i -= 1) {
@@ -170,7 +303,35 @@ fn translateExpr(ctx: *ExprCtx, toks: []const Tok, depth: usize) XExpr {
                 if (l.kind == .unknown) return l;
                 if (r.kind == .unknown) return r;
                 const zop = if (std.mem.eql(u8, t.text, "=")) " == " else " != ";
-                // null comparisons: JADE `x = null` → Zig `x == null`
+                // null comparisons: JADE `x = null` → Zig `x == null` —
+                // only valid when the non-null side is nullable (a ref
+                // field read or an .opt local); scalars are non-optional
+                if (std.mem.eql(u8, l.zig, "null") or std.mem.eql(u8, r.zig, "null")) {
+                    const other: XExpr = if (std.mem.eql(u8, l.zig, "null")) r else l;
+                    if (other.kind == .str or other.kind == .int or other.kind == .ref) {
+                        return failExpr(ctx, "null comparison on non-optional value");
+                    }
+                    return .{ .zig = std.fmt.allocPrint(ctx.alloc, "{s}{s}{s}", .{ l.zig, zop, r.zig }) catch return failExpr(ctx, "oom"), .kind = .cond };
+                }
+                // ref comparisons compare identity (optionals of
+                // structs cannot use ==)
+                if (l.kind == .ref_opt or r.kind == .ref_opt or l.kind == .opt or r.kind == .opt or
+                    ((l.kind == .ref or r.kind == .ref) and (l.kind != .str and r.kind != .str and l.kind != .int and r.kind != .int)))
+                {
+                    const lz = argZig(ctx.alloc, l) catch return failExpr(ctx, "oom");
+                    const rz = argZig(ctx.alloc, r) catch return failExpr(ctx, "oom");
+                    const eq = std.fmt.allocPrint(ctx.alloc, "xlateRefEq({s}, {s})", .{ lz, rz }) catch return failExpr(ctx, "oom");
+                    if (std.mem.eql(u8, t.text, "=")) return .{ .zig = eq, .kind = .cond };
+                    const ne = std.fmt.allocPrint(ctx.alloc, "!{s}", .{eq}) catch return failExpr(ctx, "oom");
+                    return .{ .zig = ne, .kind = .cond };
+                }
+                // JADE `=` on strings → std.mem.eql; `<>` its negation.
+                if (l.kind == .str or r.kind == .str) {
+                    const eq = std.fmt.allocPrint(ctx.alloc, "std.mem.eql(u8, {s}, {s})", .{ l.zig, r.zig }) catch return failExpr(ctx, "oom");
+                    if (std.mem.eql(u8, t.text, "=")) return .{ .zig = eq, .kind = .cond };
+                    const ne = std.fmt.allocPrint(ctx.alloc, "!{s}", .{eq}) catch return failExpr(ctx, "oom");
+                    return .{ .zig = ne, .kind = .cond };
+                }
                 return .{ .zig = std.fmt.allocPrint(ctx.alloc, "{s}{s}{s}", .{ l.zig, zop, r.zig }) catch return failExpr(ctx, "oom"), .kind = .cond };
             }
         }
@@ -191,7 +352,8 @@ fn translateExpr(ctx: *ExprCtx, toks: []const Tok, depth: usize) XExpr {
             }
         }
     }
-    // string concat `&`
+    // string concat `&` — operands may be strings or integers (the
+    // JADE implicit .String); refs are not concatenable.
     {
         var i: usize = toks.len;
         while (i > 0) : (i -= 1) {
@@ -200,9 +362,19 @@ fn translateExpr(ctx: *ExprCtx, toks: []const Tok, depth: usize) XExpr {
                 const r = translateExpr(ctx, toks[i..], depth + 1);
                 if (l.kind == .unknown) return l;
                 if (r.kind == .unknown) return r;
-                // TODO(xlate-alloc): string concat needs an allocator —
-                // Phase A marks it; Phase A+ wires `alloc` through.
-                return failExpr(ctx, "string concat needs alloc (Phase A+)");
+                if ((l.kind == .int or l.kind == .str) and (r.kind == .int or r.kind == .str)) {
+                    const lz = if (l.kind == .int)
+                        std.fmt.allocPrint(ctx.alloc, "try xlateIntStr(alloc, {s})", .{l.zig}) catch return failExpr(ctx, "oom")
+                    else
+                        l.zig;
+                    const rz = if (r.kind == .int)
+                        std.fmt.allocPrint(ctx.alloc, "try xlateIntStr(alloc, {s})", .{r.zig}) catch return failExpr(ctx, "oom")
+                    else
+                        r.zig;
+                    const z = std.fmt.allocPrint(ctx.alloc, "try xlateCat(alloc, .{{ {s}, {s} }})", .{ lz, rz }) catch return failExpr(ctx, "oom");
+                    return .{ .zig = z, .kind = .str };
+                }
+                return failExpr(ctx, "concat of non-string operand");
             }
         }
     }
@@ -216,7 +388,8 @@ fn translateExpr(ctx: *ExprCtx, toks: []const Tok, depth: usize) XExpr {
                 const r = translateExpr(ctx, toks[i..], depth + 1);
                 if (l.kind == .unknown) return l;
                 if (r.kind == .unknown) return r;
-                return .{ .zig = std.fmt.allocPrint(ctx.alloc, "{s} {s} {s}", .{ l.zig, t.text, r.zig }) catch return failExpr(ctx, "oom"), .kind = .value };
+                const kind: @TypeOf(l.kind) = if (l.kind == .int and r.kind == .int) .int else .value;
+                return .{ .zig = std.fmt.allocPrint(ctx.alloc, "{s} {s} {s}", .{ l.zig, t.text, r.zig }) catch return failExpr(ctx, "oom"), .kind = kind };
             }
         }
     }
@@ -238,7 +411,19 @@ fn dictAccessor(alloc: std.mem.Allocator, a: *map.Analysis, owner_cls: *const ir
         if (!std.mem.eql(u8, r.name, ref_name)) continue;
         const target = a.classByName(r.target) orelse return null;
         const role = a.roleOf(target);
-        if (role != .dict and role != .dyna_dict and role != .array) return null;
+        if (role == .array) {
+            // arrays are owned seqs (S4.1) — accessor per field name
+            const acc = map.camel(alloc, map.refFieldName(alloc, ref_name) catch return null) catch return null;
+            return acc;
+        }
+        if (role != .dict and role != .dyna_dict) return null;
+        // authoritative: the emitter's own decision ("owned seq
+        // (duplicates dict)") — reimplementing the predicate drifts
+        var has_seq = false;
+        for (a.decisions.list.items) |dec| {
+            if (std.mem.eql(u8, dec.entity, ref_name) and std.mem.startsWith(u8, dec.action, "owned seq")) has_seq = true;
+        }
+        if (!has_seq) return null;
         // owner-side seq emission conditions (mirrors emit.zig): not
         // where-filtered, not member-key-mapped — approximated by: the
         // dict has keys (keyed set) and they're not single-ref... For
@@ -255,11 +440,11 @@ fn translatePrimary(ctx: *ExprCtx, toks: []const Tok) XExpr {
 
     if (t0.kind == .str) {
         if (toks.len > 1) return failExpr(ctx, "trailing tokens after string literal");
-        return .{ .zig = std.fmt.allocPrint(ctx.alloc, "\"{s}\"", .{t0.text}) catch return failExpr(ctx, "oom"), .kind = .value };
+        return .{ .zig = std.fmt.allocPrint(ctx.alloc, "\"{s}\"", .{t0.text}) catch return failExpr(ctx, "oom"), .kind = .str };
     }
     if (t0.kind == .int) {
         if (toks.len > 1) return failExpr(ctx, "trailing tokens after int literal");
-        return .{ .zig = t0.text, .kind = .value };
+        return .{ .zig = t0.text, .kind = .int };
     }
     if (t0.kind != .ident) return failExpr(ctx, "unexpected token");
 
@@ -280,22 +465,31 @@ fn translatePrimary(ctx: *ExprCtx, toks: []const Tok) XExpr {
     {
         const c = ctx.a.classByName(w) orelse return failExpr(ctx, "instances of unknown class");
         if (ctx.a.roleOf(c) != .domain) return failExpr(ctx, "instances of non-domain");
+        if (!hasRootExtent(ctx, w)) return failExpr(ctx, "instances without a root extent (per-owner dict)");
         const z = std.fmt.allocPrint(ctx.alloc, "models.all{s}(tx, try models.ensureRoot(tx), alloc)", .{w}) catch return failExpr(ctx, "oom");
         return .{ .zig = z, .kind = .value };
     }
 
     // Cls.firstInstance / Cls.lastInstance → the singleton helper
-    if (toks.len == 3 and toks[1].kind == .op and std.mem.eql(u8, toks[1].text, ".") and
-        toks[2].kind == .ident and (std.mem.eql(u8, toks[2].text, "firstInstance") or std.mem.eql(u8, toks[2].text, "lastInstance")))
+    // (long chains rebase onto it: Cls.lastInstance.id + 1)
+    if (toks.len >= 3 and toks[1].kind == .op and std.mem.eql(u8, toks[1].text, ".") and
+        toks[2].kind == .ident and (std.mem.eql(u8, toks[2].text, "firstInstance") or std.mem.eql(u8, toks[2].text, "lastInstance")) and
+        ctx.a.classByName(w) != null)
     {
-        const c = ctx.a.classByName(w) orelse return failExpr(ctx, "unknown class in firstInstance");
-        if (ctx.a.roleOf(c) != .domain) return failExpr(ctx, "firstInstance of non-domain");
-        // the controller became the Root: use ensureRoot
+        const c = ctx.a.classByName(w).?;
+        // the controller became the Root: use ensureRoot (checked
+        // BEFORE the domain role — the controller is not a domain class)
         if (ctx.a.controller.len > 0 and std.mem.eql(u8, w, ctx.a.controller)) {
-            return .{ .zig = "try models.ensureRoot(tx)", .kind = .ref };
+            if (toks.len == 3) return .{ .zig = "try models.ensureRoot(tx)", .kind = .ref };
+            return chainTail(ctx, "try models.ensureRoot(tx)", ctx.a.classByName("Root") orelse return failExpr(ctx, "no Root class"), toks[3..]);
         }
+        if (ctx.a.roleOf(c) != .domain) return failExpr(ctx, "firstInstance of non-domain");
         const getter = std.fmt.allocPrint(ctx.alloc, "try models.get{s}(tx)", .{w}) catch return failExpr(ctx, "oom");
-        return .{ .zig = getter, .kind = .ref };
+        if (toks.len == 3) {
+            return .{ .zig = getter, .kind = .ref };
+        }
+        const unwrapped = std.fmt.allocPrint(ctx.alloc, "({s} orelse return error.JadeNull)", .{getter}) catch return failExpr(ctx, "oom");
+        return chainTail(ctx, unwrapped, c, toks[3..]);
     }
 
     // Cls.CONST → the generated class-prefixed const (base must BE a
@@ -323,25 +517,60 @@ fn translatePrimary(ctx: *ExprCtx, toks: []const Tok) XExpr {
         return failExpr(ctx, "app.<framework call> (engine glue)");
     }
 
+    // `X@fn(args)` — JADE schema-utility calls (GameUtils et al).
+    if (toks.len >= 4 and toks[1].kind == .op and std.mem.eql(u8, toks[1].text, "@") and
+        toks[2].kind == .ident and toks[3].kind == .op and std.mem.eql(u8, toks[3].text, "("))
+    {
+        const util = t0.text;
+        const fname = toks[2].text;
+        const close = matchParen(toks[3..]) orelse return failExpr(ctx, "unbalanced @-call");
+        if (3 + close + 1 != toks.len) return failExpr(ctx, "trailing tokens after @-call");
+        const cargs = argList(ctx, toks[4 .. 3 + close]);
+        if (std.mem.eql(u8, util, "GameUtils") and std.mem.eql(u8, fname, "uniformRandom")) {
+            if (cargs.len != 2) return failExpr(ctx, "uniformRandom arity");
+            if (cargs[0].kind == .unknown) return cargs[0];
+            if (cargs[1].kind == .unknown) return cargs[1];
+            // inclusive [lo, hi] — the zom port idiom (see the hand
+            // port's GameUtils wrapper)
+            const z = std.fmt.allocPrint(ctx.alloc, "(@as(i64, zom.randomBelow(@intCast(({s}) - ({s}) + 1))) + ({s}))", .{ cargs[1].zig, cargs[0].zig, cargs[0].zig }) catch return failExpr(ctx, "oom");
+            return .{ .zig = z, .kind = .int };
+        }
+        return failExpr(ctx, "unknown @-call");
+    }
+
     // property chain: base(.seg)* with optional call/membership suffix
     if (toks.len == 1) {
         if (std.mem.eql(u8, w, "self")) return .{ .zig = "self", .kind = .ref };
-        // locals/params/loopvars are valid Zig names
-        if (ctx.localType(w) != null or ctx.isLoopVar(w) != null) {
-            return .{ .zig = map.snake(ctx.alloc, w) catch return failExpr(ctx, "oom"), .kind = .ref };
+        // locals/params/loopvars are valid Zig names (kept verbatim)
+        if (ctx.localType(w)) |ty| {
+            if (!localIsReadable(ctx, w, ty)) return failExpr(ctx, "read of unsupported-type local");
+            if (ctx.a.classByName(ty)) |c| {
+                if (ctx.a.roleOf(c) == .domain and !ctx.isParam(w)) return .{ .zig = w, .kind = .opt };
+            }
+            if (ctx.paramIsIoScalar(w)) return .{ .zig = std.fmt.allocPrint(ctx.alloc, "{s}.*", .{w}) catch return failExpr(ctx, "oom"), .kind = .ref };
+            return .{ .zig = w, .kind = scalarKind(ty) };
+        }
+        if (ctx.isLoopVar(w) != null) {
+            // wrapped loop vars are nullable (?Ref) — plain captures aren't
+            return .{ .zig = w, .kind = if (ctx.isWrappedLoopVar(w)) .opt else .ref };
+        }
+        // JADE allows omitting `self.` — a bare field of the enclosing
+        // class resolves as a self-field read
+        if (fieldExists(ctx, ctx.cls, w)) {
+            return selfFieldRead(ctx, w);
         }
         // schema-level constant (emitted class-prefixed or bare)
         for (ctx.a.schema.consts) |k| {
             if (std.mem.eql(u8, k.name, w)) {
                 const z = std.fmt.allocPrint(ctx.alloc, "models.{s}", .{map.snake(ctx.alloc, w) catch return failExpr(ctx, "oom")}) catch return failExpr(ctx, "oom");
-                return .{ .zig = z, .kind = .value };
+                return .{ .zig = z, .kind = constKind(ctx, null, w) };
             }
         }
         // the method's own class const (unqualified reference)
         for (ctx.cls.consts) |k| {
             if (std.mem.eql(u8, k.name, w)) {
                 const z = std.fmt.allocPrint(ctx.alloc, "models.{s}_{s}", .{ map.snake(ctx.alloc, ctx.cls.name) catch return failExpr(ctx, "oom"), map.snake(ctx.alloc, w) catch return failExpr(ctx, "oom") }) catch return failExpr(ctx, "oom");
-                return .{ .zig = z, .kind = .value };
+                return .{ .zig = z, .kind = constKind(ctx, ctx.cls, w) };
             }
         }
         return failExpr(ctx, "unknown identifier");
@@ -378,10 +607,22 @@ fn translatePrimary(ctx: *ExprCtx, toks: []const Tok) XExpr {
         owner_zig = "self";
         owner_cls = ctx.cls;
     } else if (ctx.isLoopVar(base)) |ty| {
-        const c = ctx.a.classByName(ty) orelse return failExpr(ctx, "loopvar of unknown class");
-        owner_zig = base;
-        owner_cls = c;
+        if (ctx.isWrappedLoopVar(base)) {
+            // wrapped loop var: nullable local — unwrap
+            const c = ctx.a.classByName(ty) orelse return failExpr(ctx, "loopvar of unknown class");
+            owner_zig = std.fmt.allocPrint(ctx.alloc, "({s} orelse return error.JadeNull)", .{base}) catch return failExpr(ctx, "oom");
+            owner_cls = c;
+        } else {
+            const c = ctx.a.classByName(ty) orelse return failExpr(ctx, "loopvar of unknown class");
+            owner_zig = base;
+            owner_cls = c;
+        }
     } else if (ctx.localType(base)) |ty| {
+        // Iterator locals: the JADE iterator protocol (next/back/
+        // startAtObject/startAtIndex) on the XlateIter value
+        if (std.mem.eql(u8, ty, "Iterator")) {
+            return iteratorCall(ctx, base, toks[2..]);
+        }
         const c = ctx.a.classByName(ty);
         if (c != null and ctx.a.roleOf(c.?) == .domain) {
             if (ctx.isParam(base)) {
@@ -390,16 +631,73 @@ fn translatePrimary(ctx: *ExprCtx, toks: []const Tok) XExpr {
                 owner_zig = std.fmt.allocPrint(ctx.alloc, "({s} orelse return error.JadeNull)", .{base}) catch return failExpr(ctx, "oom");
             }
             owner_cls = c;
+        } else if (c != null and ctx.a.roleOf(c.?) == .array) {
+            return failExpr(ctx, "array-typed local (hand-chosen shape)");
         } else {
-            return failExpr(ctx, "field access on non-ref local (Phase C)");
+            // scalar local with a conversion suffix (`x.String`) or a
+            // method — resolve through chainScalar
+            return chainScalar(ctx, base, ty, toks[2..]);
         }
+    } else if (fieldExists(ctx, ctx.cls, base)) {
+        // JADE implicit self: `field.x...` where field is ours
+        const fname0 = zigFieldName(ctx, ctx.cls, base) orelse return failExpr(ctx, "ref skipped in emission");
+        const inner = std.fmt.allocPrint(ctx.alloc, "try tx.get(self, .{s})", .{fname0}) catch return failExpr(ctx, "oom");
+        const target = refTargetClass(ctx, ctx.cls, base) orelse return failExpr(ctx, "implicit-self base through non-ref");
+        const unwrapped = std.fmt.allocPrint(ctx.alloc, "({s} orelse return error.JadeNull)", .{inner}) catch return failExpr(ctx, "oom");
+        return chainTail(ctx, unwrapped, target, toks[2..]);
     } else {
-        return failExpr(ctx, "chain on unknown base (param typing: Phase C)");
+        return failExpr(ctx, "chain on unknown base");
     }
 
     // suffix analysis on toks[2..]
     const rest = toks[2..];
     return chainTail(ctx, owner_zig, owner_cls.?, rest);
+}
+
+/// Conversion suffixes on scalar locals: `x.String` (int → string).
+fn chainScalar(ctx: *ExprCtx, base: []const u8, ty: []const u8, rest: []const Tok) XExpr {
+    if (rest.len == 1 and rest[0].kind == .ident and std.mem.eql(u8, rest[0].text, "String")) {
+        if (std.mem.eql(u8, ty, "Integer") or std.mem.eql(u8, ty, "Integer64")) {
+            const z = std.fmt.allocPrint(ctx.alloc, "try xlateIntStr(alloc, {s})", .{base}) catch return failExpr(ctx, "oom");
+            return .{ .zig = z, .kind = .str };
+        }
+    }
+    return failExpr(ctx, "call on scalar local");
+}
+
+/// The JADE iterator protocol on an `Iterator`-typed local. The
+/// iterator's `var` decl exists only when its createIterator line
+/// translated (ctx.iters) — guard every use on that.
+fn iteratorCall(ctx: *ExprCtx, name: []const u8, rest: []const Tok) XExpr {
+    var alive = false;
+    for (ctx.iters.items) |it| {
+        if (std.mem.eql(u8, it, name)) alive = true;
+    }
+    if (!alive) return failExpr(ctx, "iterator used before createIterator");
+    if (rest.len < 4 or rest[0].kind != .ident or rest[1].kind != .op or !std.mem.eql(u8, rest[1].text, "("))
+        return failExpr(ctx, "bad iterator call");
+    const op = rest[0].text;
+    const close = matchParen(rest[1..]) orelse return failExpr(ctx, "unbalanced iterator call");
+    if (1 + close + 1 != rest.len) return failExpr(ctx, "trailing tokens after iterator call");
+    const args = argList(ctx, rest[2..close]);
+            if (std.mem.eql(u8, op, "next") or std.mem.eql(u8, op, "back")) {
+        if (args.len != 1 or (args[0].kind != .ref and args[0].kind != .opt)) return failExpr(ctx, "iterator next/back needs an out ref");
+        const m = if (std.mem.eql(u8, op, "next")) "next" else "back";
+        // boolean expr that also assigns the element into the out var
+        const z = std.fmt.allocPrint(ctx.alloc, "(blk: {{ if (try {s}.{s}(tx)) |__jade_it| {{ {s} = __jade_it; break :blk true; }} else break :blk false; }})", .{ name, m, args[0].zig }) catch return failExpr(ctx, "oom");
+        return .{ .zig = z, .kind = .cond };
+    }
+    if (std.mem.eql(u8, op, "startAtObject")) {
+        if (args.len != 1 or args[0].kind == .unknown) return failExpr(ctx, "startAtObject arity");
+        const z = std.fmt.allocPrint(ctx.alloc, "try {s}.startAtObject(tx, {s})", .{ name, args[0].zig }) catch return failExpr(ctx, "oom");
+        return .{ .zig = z, .kind = .value };
+    }
+    if (std.mem.eql(u8, op, "startAtIndex")) {
+        if (args.len != 1 or args[0].kind == .unknown) return failExpr(ctx, "startAtIndex arity");
+        const z = std.fmt.allocPrint(ctx.alloc, "{s}.startAtIndex({s})", .{ name, args[0].zig }) catch return failExpr(ctx, "oom");
+        return .{ .zig = z, .kind = .value };
+    }
+    return failExpr(ctx, "unknown iterator op");
 }
 
 /// Continue a chain whose base expression is `root_zig` (a Ref).
@@ -419,10 +717,71 @@ fn chainTail(ctx: *ExprCtx, owner_zig: []const u8, owner_cls: *const ir.Class, r
         }
         // plain attribute/ref field
         if (fieldExists(ctx, owner_cls, seg_name)) {
-            const z = std.fmt.allocPrint(ctx.alloc, "try tx.get({s}, .{s})", .{ owner_zig, map.snake(ctx.alloc, seg_name) catch return failExpr(ctx, "oom") }) catch return failExpr(ctx, "oom");
-            return .{ .zig = z, .kind = .value };
+            const fname = zigFieldName(ctx, owner_cls, seg_name) orelse return failExpr(ctx, "ref skipped in emission (reach via inverse)");
+            const z = std.fmt.allocPrint(ctx.alloc, "try tx.get({s}, .{s})", .{ owner_zig, fname }) catch return failExpr(ctx, "oom");
+            return .{ .zig = z, .kind = fieldKind(ctx, owner_cls, seg_name) };
+        }
+        // `self.CONST` — a class constant through the chain
+        {
+            var cur: ?*const ir.Class = owner_cls;
+            var hops: usize = 0;
+            while (cur) |cc| : (hops += 1) {
+                if (hops > 128) break;
+                for (cc.consts) |k| {
+                    if (!std.mem.eql(u8, k.name, seg_name)) continue;
+                    const z = std.fmt.allocPrint(ctx.alloc, "models.{s}_{s}", .{ map.snake(ctx.alloc, cc.name) catch return failExpr(ctx, "oom"), map.snake(ctx.alloc, seg_name) catch return failExpr(ctx, "oom") }) catch return failExpr(ctx, "oom");
+                    return .{ .zig = z, .kind = constKind(ctx, cc, seg_name) };
+                }
+                if (cc.parent.len == 0 or std.mem.eql(u8, cc.parent, "?")) break;
+                cur = ctx.a.classByName(cc.parent);
+            }
         }
         return failExpr(ctx, "unknown field");
+    }
+
+    // indexing read: coll[i] on a dict/array-typed ref
+    if (rest.len >= 2 and rest[1].kind == .op and std.mem.eql(u8, rest[1].text, "[")) {
+        const close = matchBracket(rest[1..]) orelse return failExpr(ctx, "unbalanced index");
+        if (1 + close + 1 != rest.len) return failExpr(ctx, "trailing tokens after index");
+        const idx = translateExpr(ctx, rest[2 .. 1 + close], 0);
+        if (idx.kind == .unknown) return idx;
+        if (dictAccessor(ctx.alloc, ctx.a, owner_cls, seg_name)) |acc| {
+            const seq_zig = std.fmt.allocPrint(ctx.alloc, "try models.{s}(tx, {s})", .{ acc, owner_zig }) catch return failExpr(ctx, "oom");
+            const z = std.fmt.allocPrint(ctx.alloc, "(try tx.seqGet({s}, @intCast({s}))).?", .{ seq_zig, idx.zig }) catch return failExpr(ctx, "oom");
+            return .{ .zig = z, .kind = .ref };
+        }
+        return failExpr(ctx, "index on non-collection");
+    }
+
+    // property-style suffix on a collection ref: coll.first/.last/.size,
+    // and int-field conversion `self.rank.String`
+    if (rest.len >= 3 and rest[1].kind == .op and std.mem.eql(u8, rest[1].text, ".") and rest[2].kind == .ident) {
+        const op = rest[2].text;
+        if (rest.len == 3) {
+            if (dictAccessor(ctx.alloc, ctx.a, owner_cls, seg_name)) |acc| {
+                const seq_zig = std.fmt.allocPrint(ctx.alloc, "try models.{s}(tx, {s})", .{ acc, owner_zig }) catch return failExpr(ctx, "oom");
+                if (std.mem.eql(u8, op, "size")) {
+                    const z = std.fmt.allocPrint(ctx.alloc, "@as(i64, @intCast(try tx.seqCount({s})))", .{seq_zig}) catch return failExpr(ctx, "oom");
+                    return .{ .zig = z, .kind = .int };
+                }
+                if (std.mem.eql(u8, op, "first")) {
+                    const z = std.fmt.allocPrint(ctx.alloc, "try xlateSeqFirst(tx, {s})", .{seq_zig}) catch return failExpr(ctx, "oom");
+                    return .{ .zig = z, .kind = .ref_opt };
+                }
+                if (std.mem.eql(u8, op, "last")) {
+                    const z = std.fmt.allocPrint(ctx.alloc, "try xlateSeqLast(tx, {s})", .{seq_zig}) catch return failExpr(ctx, "oom");
+                    return .{ .zig = z, .kind = .ref_opt };
+                }
+            }
+            if (std.mem.eql(u8, op, "String") and fieldExists(ctx, owner_cls, seg_name) and
+                fieldKind(ctx, owner_cls, seg_name) == .int)
+            {
+                const fname = zigFieldName(ctx, owner_cls, seg_name) orelse return failExpr(ctx, "ref skipped in emission");
+                const inner = std.fmt.allocPrint(ctx.alloc, "try tx.get({s}, .{s})", .{ owner_zig, fname }) catch return failExpr(ctx, "oom");
+                const z = std.fmt.allocPrint(ctx.alloc, "try xlateIntStr(alloc, {s})", .{inner}) catch return failExpr(ctx, "oom");
+                return .{ .zig = z, .kind = .str };
+            }
+        }
     }
 
     // method-call suffix on the SEGMENT: seg . method ( args )
@@ -436,6 +795,37 @@ fn chainTail(ctx: *ExprCtx, owner_zig: []const u8, owner_cls: *const ir.Class, r
         if (after.len != 0) return failExpr(ctx, "trailing tokens after membership call");
         if (3 + close < 4) return failExpr(ctx, "empty membership call");
         const args = argList(ctx, rest[4 .. 3 + close]);
+        // coll.size() / coll.size64() — parenthesised size
+        if (std.mem.eql(u8, op_name, "size") or std.mem.eql(u8, op_name, "size64")) {
+            if (args.len != 0) return failExpr(ctx, "size arity");
+            if (dictAccessor(ctx.alloc, ctx.a, owner_cls, seg_name)) |acc| {
+                const seq_zig = std.fmt.allocPrint(ctx.alloc, "try models.{s}(tx, {s})", .{ acc, owner_zig }) catch return failExpr(ctx, "oom");
+                const z = std.fmt.allocPrint(ctx.alloc, "@as(i64, @intCast(try tx.seqCount({s})))", .{seq_zig}) catch return failExpr(ctx, "oom");
+                return .{ .zig = z, .kind = .int };
+            }
+            return failExpr(ctx, "size on non-collection");
+        }
+        // coll.createIterator() — the JADE iterator protocol
+        if (std.mem.eql(u8, op_name, "createIterator")) {
+            if (args.len != 0) return failExpr(ctx, "createIterator arity");
+            if (dictAccessor(ctx.alloc, ctx.a, owner_cls, seg_name)) |acc| {
+                const elem = dictElemClass(ctx, owner_cls, seg_name) orelse return failExpr(ctx, "iterator over unresolvable collection");
+                const seq_zig = std.fmt.allocPrint(ctx.alloc, "try models.{s}(tx, {s})", .{ acc, owner_zig }) catch return failExpr(ctx, "oom");
+                const z = std.fmt.allocPrint(ctx.alloc, "XlateIter(models.{s}){{ .seq = {s}, .pos = 0 }}", .{ elem.name, seq_zig }) catch return failExpr(ctx, "oom");
+                return .{ .zig = z, .kind = .iter };
+            }
+            return failExpr(ctx, "createIterator on non-collection");
+        }
+        // coll.removeAt(i) — JADE returns the removed member
+        if (std.mem.eql(u8, op_name, "removeAt")) {
+            if (dictAccessor(ctx.alloc, ctx.a, owner_cls, seg_name)) |acc| {
+                if (args.len != 1 or args[0].kind == .unknown) return failExpr(ctx, "removeAt arity");
+                const seq_zig = std.fmt.allocPrint(ctx.alloc, "try models.{s}(tx, {s})", .{ acc, owner_zig }) catch return failExpr(ctx, "oom");
+                const z = std.fmt.allocPrint(ctx.alloc, "try xlateSeqRemoveAt(tx, {s}, @intCast({s}))", .{ seq_zig, args[0].zig }) catch return failExpr(ctx, "oom");
+                return .{ .zig = z, .kind = .value };
+            }
+            return failExpr(ctx, "removeAt on non-collection");
+        }
         if (std.mem.eql(u8, op_name, "clear")) {
             if (dictAccessor(ctx.alloc, ctx.a, owner_cls, seg_name)) |acc| {
                 const seq_zig = std.fmt.allocPrint(ctx.alloc, "try models.{s}(tx, {s})", .{ acc, owner_zig }) catch return failExpr(ctx, "oom");
@@ -443,23 +833,26 @@ fn chainTail(ctx: *ExprCtx, owner_zig: []const u8, owner_cls: *const ir.Class, r
                 return .{ .zig = z, .kind = .value };
             }
         }
-        // seg is a METHOD of the owner class → engine dispatch
+        // seg is a METHOD of the owner class → engine dispatch — ONLY
+        // when seg is a collection accessor (`self.dict.someOp(...)`);
+        // `self.<ref>.<method>` falls through to the nested-chain path
         {
             var is_method = false;
             for (owner_cls.methods) |*mm| {
                 if (std.mem.eql(u8, mm.name, op_name)) is_method = true;
             }
-            if (is_method) {
-                const m_args = argList(ctx, rest[4 .. 3 + close]);
+            if (is_method and dictAccessor(ctx.alloc, ctx.a, owner_cls, seg_name) != null) {
+                if (!ctx.methodExists(owner_cls, op_name)) return failExpr(ctx, "dispatch to undeclared method");
                 var argz: std.ArrayListUnmanaged(u8) = .empty;
-                for (m_args, 0..) |aa, ai| {
+                for (args, 0..) |aa, ai| {
                     if (aa.kind == .unknown) return aa;
                     if (ai > 0) argz.appendSlice(ctx.alloc, ", ") catch return failExpr(ctx, "oom");
-                    argz.appendSlice(ctx.alloc, aa.zig) catch return failExpr(ctx, "oom");
+                    const az = argZig(ctx.alloc, aa) catch return failExpr(ctx, "oom");
+                    argz.appendSlice(ctx.alloc, az) catch return failExpr(ctx, "oom");
                 }
                 const oc_sn = map.snake(ctx.alloc, owner_cls.name) catch return failExpr(ctx, "oom");
                 const om_sn = map.snake(ctx.alloc, op_name) catch return failExpr(ctx, "oom");
-                const z = std.fmt.allocPrint(ctx.alloc, "try {s}_{s}(tx, {s}{s}{s})", .{ oc_sn, om_sn, owner_zig, if (argz.items.len > 0) ", " else "", argz.items }) catch return failExpr(ctx, "oom");
+                const z = std.fmt.allocPrint(ctx.alloc, "try {s}_{s}(tx, {s}, alloc{s}{s})", .{ oc_sn, om_sn, owner_zig, if (argz.items.len > 0) ", " else "", argz.items }) catch return failExpr(ctx, "oom");
                 return .{ .zig = z, .kind = .value };
             }
         }
@@ -474,11 +867,11 @@ fn chainTail(ctx: *ExprCtx, owner_zig: []const u8, owner_cls: *const ir.Class, r
             if (dictAccessor(ctx.alloc, ctx.a, owner_cls, seg_name)) |acc| {
                 const seq_zig = std.fmt.allocPrint(ctx.alloc, "try models.{s}(tx, {s})", .{ acc, owner_zig }) catch return failExpr(ctx, "oom");
                 if (std.mem.eql(u8, op_name, "includes")) {
-                    const z = std.fmt.allocPrint(ctx.alloc, "try xlateSeqContains(tx, {s}, {s})", .{ seq_zig, args[0].zig }) catch return failExpr(ctx, "oom");
+                    const z = std.fmt.allocPrint(ctx.alloc, "try xlateSeqContains(tx, {s}, {s})", .{ seq_zig, (argZig(ctx.alloc, args[0]) catch return failExpr(ctx, "oom")) }) catch return failExpr(ctx, "oom");
                     return .{ .zig = z, .kind = .cond };
                 }
                 const zop: []const u8 = if (std.mem.eql(u8, op_name, "add")) "Append" else "Remove";
-                const z = std.fmt.allocPrint(ctx.alloc, "try xlateSeq{s}(tx, {s}, {s})", .{ zop, seq_zig, args[0].zig }) catch return failExpr(ctx, "oom");
+                const z = std.fmt.allocPrint(ctx.alloc, "try xlateSeq{s}(tx, {s}, {s})", .{ zop, seq_zig, (argZig(ctx.alloc, args[0]) catch return failExpr(ctx, "oom")) }) catch return failExpr(ctx, "oom");
                 return .{ .zig = z, .kind = .value };
             }
             return failExpr(ctx, "membership on non-collection field");
@@ -491,10 +884,33 @@ fn chainTail(ctx: *ExprCtx, owner_zig: []const u8, owner_cls: *const ir.Class, r
         const close = matchParen(rest[1..]) orelse return failExpr(ctx, "unbalanced call");
         const after = rest[1 + close + 1 ..];
         if (after.len != 0) return failExpr(ctx, "trailing tokens after call");
+        // seg is a METHOD of the owner class → engine dispatch
+        // (e.g. player.win(self.pot))
+        {
+            var is_method = false;
+            for (owner_cls.methods) |*mm| {
+                if (std.mem.eql(u8, mm.name, seg_name)) is_method = true;
+            }
+            if (is_method) {
+                if (!ctx.methodExists(owner_cls, seg_name)) return failExpr(ctx, "dispatch to undeclared method");
+                const d_args = argList(ctx, rest[2 .. 1 + close]);
+                var argz: std.ArrayListUnmanaged(u8) = .empty;
+                for (d_args, 0..) |aa, ai| {
+                    if (aa.kind == .unknown) return aa;
+                    if (ai > 0) argz.appendSlice(ctx.alloc, ", ") catch return failExpr(ctx, "oom");
+                    const az = argZig(ctx.alloc, aa) catch return failExpr(ctx, "oom");
+                    argz.appendSlice(ctx.alloc, az) catch return failExpr(ctx, "oom");
+                }
+                const oc_sn = map.snake(ctx.alloc, owner_cls.name) catch return failExpr(ctx, "oom");
+                const om_sn = map.snake(ctx.alloc, seg_name) catch return failExpr(ctx, "oom");
+                const z = std.fmt.allocPrint(ctx.alloc, "try {s}_{s}(tx, {s}, alloc{s}{s})", .{ oc_sn, om_sn, owner_zig, if (argz.items.len > 0) ", " else "", argz.items }) catch return failExpr(ctx, "oom");
+                return .{ .zig = z, .kind = .value };
+            }
+        }
         // membership ops on dict-typed refs
         if (dictAccessor(ctx.alloc, ctx.a, owner_cls, seg_name)) |acc| {
             const seq_zig = std.fmt.allocPrint(ctx.alloc, "try models.{s}(tx, {s})", .{ acc, owner_zig }) catch return failExpr(ctx, "oom");
-            const arg_e = argList(ctx, rest[2..close]);
+            const arg_e = argList(ctx, rest[2 .. 1 + close]);
             if (arg_e.len != 1) return failExpr(ctx, "membership op arity");
             if (std.mem.eql(u8, seg_name, "add") or std.mem.eql(u8, seg_name, "remove")) {
                 const z = std.fmt.allocPrint(ctx.alloc, "try xlateSeq{s}(tx, {s}, {s})", .{ if (std.mem.eql(u8, seg_name, "add")) "Append" else "Remove", seq_zig, arg_e[0].zig }) catch return failExpr(ctx, "oom");
@@ -508,22 +924,14 @@ fn chainTail(ctx: *ExprCtx, owner_zig: []const u8, owner_cls: *const ir.Class, r
         return failExpr(ctx, "method call (Phase C)");
     }
 
-    // `.size` on a dict-typed ref → seqCount
-    if (rest.len == 2 and rest[1].kind == .ident and std.mem.eql(u8, rest[1].text, "size")) {
-        if (dictAccessor(ctx.alloc, ctx.a, owner_cls, seg_name)) |acc| {
-            const z = std.fmt.allocPrint(ctx.alloc, "try tx.seqCount(try models.{s}(tx, {s}))", .{ acc, owner_zig }) catch return failExpr(ctx, "oom");
-            return .{ .zig = z, .kind = .value };
-        }
-        return failExpr(ctx, ".size on non-collection (Phase C)");
-    }
-
     // nested chain: owner.seg.next... — resolve seg as a ref to
     // another object, then continue.
     if (fieldExists(ctx, owner_cls, seg_name)) {
         const next_cls = refTargetClass(ctx, owner_cls, seg_name) orelse return failExpr(ctx, "nested chain through non-ref (Phase C)");
-        const inner = std.fmt.allocPrint(ctx.alloc, "try tx.get({s}, .{s})", .{ owner_zig, map.snake(ctx.alloc, seg_name) catch return failExpr(ctx, "oom") }) catch return failExpr(ctx, "oom");
+        const fname = zigFieldName(ctx, owner_cls, seg_name) orelse return failExpr(ctx, "ref skipped in emission");
+        const inner = std.fmt.allocPrint(ctx.alloc, "try tx.get({s}, .{s})", .{ owner_zig, fname }) catch return failExpr(ctx, "oom");
         const inner_unwrapped = std.fmt.allocPrint(ctx.alloc, "({s} orelse return error.JadeNull)", .{inner}) catch return failExpr(ctx, "oom");
-        return chainTail(ctx, inner_unwrapped, next_cls, rest[1..]);
+        return chainTail(ctx, inner_unwrapped, next_cls, rest[2..]);
     }
     return failExpr(ctx, "unhandled chain");
 }
@@ -547,9 +955,44 @@ fn matchParen(toks: []const Tok) ?usize {
     return null;
 }
 
-/// Split comma-separated args and translate each.
+fn matchBracket(toks: []const Tok) ?usize {
+    // toks[0] == '['; return index of the matching ']'
+    var depth: usize = 0;
+    for (toks, 0..) |t, i| {
+        if (t.kind == .op and std.mem.eql(u8, t.text, "[")) depth += 1;
+        if (t.kind == .op and std.mem.eql(u8, t.text, "]")) {
+            depth -= 1;
+            if (depth == 0) return i;
+        }
+    }
+    return null;
+}
+
+/// The elem class of a dict/array-typed ref on an owner class (the
+/// collection `owner.<ref>` yields).
+fn dictElemClass(ctx: *ExprCtx, owner_cls: *const ir.Class, ref_name: []const u8) ?*const ir.Class {
+    for (owner_cls.refs) |r| {
+        if (!std.mem.eql(u8, r.name, ref_name)) continue;
+        const target = ctx.a.classByName(r.target) orelse return null;
+        const role = ctx.a.roleOf(target);
+        if (role == .array) {
+            return ctx.a.classByName(target.elem_class);
+        }
+        if (role != .dict and role != .dyna_dict) return null;
+        for (ctx.a.dicts) |d| {
+            if (std.mem.eql(u8, d.class.name, r.target)) {
+                return ctx.a.classByName(d.elem);
+            }
+        }
+    }
+    return null;
+}
+
+/// Split comma-separated args and translate each. An EMPTY arg list
+/// is zero args (never a phantom "empty expr" entry).
 fn argList(ctx: *ExprCtx, toks: []const Tok) []XExpr {
     var out: std.ArrayListUnmanaged(XExpr) = .empty;
+    if (toks.len == 0) return out.toOwnedSlice(ctx.alloc) catch &.{};
     var start: usize = 0;
     var depth: usize = 0;
     for (toks, 0..) |t, i| {
@@ -564,6 +1007,76 @@ fn argList(ctx: *ExprCtx, toks: []const Tok) []XExpr {
         out.append(ctx.alloc, translateExpr(ctx, toks[start..], 0)) catch return &.{};
     }
     return out.toOwnedSlice(ctx.alloc) catch &.{};
+}
+
+/// The EMITTED Zig field name for a schema field (refs drop the `my`
+/// prefix; attrs snake) — null when the ref was SKIPPED in emission
+/// (e.g. controller refs on non-keyed classes: "reach via inverse").
+fn zigFieldName(ctx: *ExprCtx, cls: *const ir.Class, name: []const u8) ?[]const u8 {
+    const is_ref = fieldIsRef(ctx, cls, name);
+    if (is_ref) {
+        for (ctx.a.decisions.list.items) |dec| {
+            if (std.mem.eql(u8, dec.entity, name) and std.mem.eql(u8, dec.action, "skipped ref")) return null;
+        }
+        // the controller ref becomes the Root link on keyed classes
+        if (ctx.a.classByName(cls.name) == null) return null;
+        var cur: ?*const ir.Class = cls;
+        var hops: usize = 0;
+        while (cur) |cc| : (hops += 1) {
+            if (hops > 128) break;
+            for (cc.refs) |*r| {
+                if (!std.mem.eql(u8, r.name, name)) continue;
+                if (ctx.a.controller.len > 0 and std.mem.eql(u8, r.target, ctx.a.controller)) {
+                    if (hasRootExtent(ctx, cc.name)) return "root";
+                    return null; // skipped (reach via inverse)
+                }
+            }
+            if (cc.parent.len == 0 or std.mem.eql(u8, cc.parent, "?")) break;
+            cur = ctx.a.classByName(cc.parent);
+        }
+        return map.refFieldName(ctx.alloc, name) catch null;
+    }
+    // computed/unmapped attrs have no zom field (derived helpers
+    // instead) — reads/writes stay TODO. Mirrors emit's predicate.
+    var cur: ?*const ir.Class = cls;
+    var hops: usize = 0;
+    while (cur) |cc| : (hops += 1) {
+        if (hops > 128) break;
+        for (cc.attrs) |*at| {
+            if (!std.mem.eql(u8, at.name, name)) continue;
+            const row = map.typeRow(at.jade_type);
+            if (row.kind == .computed or row.kind == .unmapped) return null;
+            if (at.jade_type == .decimal_scaled and (at.readonly or at.virtual_)) return null;
+        }
+        if (cc.parent.len == 0 or std.mem.eql(u8, cc.parent, "?")) break;
+        cur = ctx.a.classByName(cc.parent);
+    }
+    return map.snake(ctx.alloc, name) catch null;
+}
+
+/// True when Cls has a root-owned extent (the emitted all-iterator):
+/// some controller-owned dict yields Cls elements.
+fn hasRootExtent(ctx: *ExprCtx, cls_name: []const u8) bool {
+    for (ctx.a.dicts) |d| {
+        if (!std.mem.eql(u8, d.elem, cls_name)) continue;
+        if (ctx.a.controller.len > 0 and std.mem.eql(u8, d.owner_class, ctx.a.controller)) return true;
+    }
+    return false;
+}
+
+/// Ancestor-aware: is this field a REF (optional) rather than an attr?
+fn fieldIsRef(ctx: *ExprCtx, cls: *const ir.Class, name: []const u8) bool {
+    var cur: ?*const ir.Class = cls;
+    var hops: usize = 0;
+    while (cur) |cc| : (hops += 1) {
+        if (hops > 128) break;
+        for (cc.refs) |*r| {
+            if (std.mem.eql(u8, r.name, name)) return true;
+        }
+        if (cc.parent.len == 0 or std.mem.eql(u8, cc.parent, "?")) break;
+        cur = ctx.a.classByName(cc.parent);
+    }
+    return false;
 }
 
 fn fieldExists(ctx: *ExprCtx, cls: *const ir.Class, name: []const u8) bool {
@@ -597,14 +1110,24 @@ fn refTargetClass(ctx: *ExprCtx, cls: *const ir.Class, name: []const u8) ?*const
 /// arg→field mapping resolved from Cls's own create body (its
 /// `self.f := param` assignments, positional).
 fn translateCreate(ctx: *ExprCtx, toks: []const Tok) XExpr {
-    if (toks.len < 4) return failExpr(ctx, "malformed create");
-    const cls_name = toks[1].text;
+    if (toks.len < 3) return failExpr(ctx, "malformed create");
+    // `create Cls ...` names the class; `create var persistent` infers
+    // it from the variable's declared type
+    var cls_name: []const u8 = toks[1].text;
+    if (ctx.a.classByName(cls_name) == null) {
+        if (ctx.localType(cls_name)) |ty| {
+            cls_name = ty;
+        }
+    }
     const cls = ctx.a.classByName(cls_name) orelse return failExpr(ctx, "create of unknown class");
-    if (ctx.a.roleOf(cls) != .domain) return failExpr(ctx, "create of non-domain");
+    if (ctx.a.roleOf(cls) != .domain) {
+        if (ctx.a.roleOf(cls) == .array) return failExpr(ctx, "transient array create (hand-chosen shape)");
+        return failExpr(ctx, "create of non-domain");
+    }
 
     var args: []XExpr = &.{};
     var after: usize = toks.len;
-    if (toks[2].kind == .op and std.mem.eql(u8, toks[2].text, "(")) {
+    if (toks.len >= 3 and toks[2].kind == .op and std.mem.eql(u8, toks[2].text, "(")) {
         const close = matchParen(toks[2..]) orelse return failExpr(ctx, "unbalanced create args");
         args = argList(ctx, toks[3 .. 2 + close]);
         after = 2 + close + 1;
@@ -615,14 +1138,25 @@ fn translateCreate(ctx: *ExprCtx, toks: []const Tok) XExpr {
         return failExpr(ctx, "trailing tokens after create");
     }
 
+    // `create X persistent` (no args): fields are assigned after
+    if (args.len == 0) {
+        const z = std.fmt.allocPrint(ctx.alloc, "try tx.create(models.{s}, .{{}})", .{cls_name}) catch return failExpr(ctx, "oom");
+        return .{ .zig = z, .kind = .ref };
+    }
+
     // resolve Cls.create's param→field assignments
     const mapping = createParamFields(ctx, cls) orelse return failExpr(ctx, "no create-body mapping for Cls (fill by hand)");
     if (mapping.len != args.len) return failExpr(ctx, "create arg count mismatch");
 
-    var fields: std.ArrayListUnmanaged(u8) = .empty;
+        var fields: std.ArrayListUnmanaged(u8) = .empty;
     for (mapping, args, 0..) |f, arg, i| {
         if (arg.kind == .unknown) return arg;
-        const fname = map.snake(ctx.alloc, f) catch return failExpr(ctx, "oom");
+        // the create body's `self.x := p` names the SCHEMA field —
+        // emit the model's name (refs drop the `my` prefix)
+        const fname = zigFieldName(ctx, cls, f) orelse return failExpr(ctx, "create field skipped in emission");
+        // create struct fields accept optionals (?Ref fields) — pass RAW
+        // (unwrapping breaks required member-key refs, which are
+        // non-optional reads)
         fields.print(ctx.alloc, "{s}    .{s} = {s},\n", .{ if (i > 0) "" else "", fname, arg.zig }) catch return failExpr(ctx, "oom");
     }
     const z = std.fmt.allocPrint(ctx.alloc, "try tx.create(models.{s}, .{{\n{s}    }})", .{ cls_name, fields.items }) catch return failExpr(ctx, "oom");
@@ -632,6 +1166,12 @@ fn translateCreate(ctx: *ExprCtx, toks: []const Tok) XExpr {
 /// The create-body param→field mapping: `self.x := p` lines in the
 /// source of Cls.create (positional order).
 fn createParamFields(ctx: *ExprCtx, cls: *const ir.Class) ?[]const []const u8 {
+    // Cls.create's own params — the RHS must be a bare param name for
+    // the mapping to be positional-faithful
+    var create_params: []const ir.Param = &.{};
+    for (cls.methods) |*mm| {
+        if (std.mem.eql(u8, mm.name, "create")) create_params = mm.params;
+    }
     for (ctx.a.schema.sources) |src| {
         if (!std.mem.eql(u8, src.class, cls.name)) continue;
         if (!std.mem.eql(u8, src.method, "create")) continue;
@@ -644,15 +1184,17 @@ fn createParamFields(ctx: *ExprCtx, cls: *const ir.Class) ?[]const []const u8 {
             const assign = std.mem.indexOf(u8, line, ":=") orelse continue;
             const lhs = std.mem.trim(u8, line[0..assign], " \t\r");
             const rhs = std.mem.trim(u8, line[assign + 2 ..], " \t\r;");
-            if (!std.mem.endsWith(u8, lhs, "")) {}
             // strip "self." prefix
             if (lhs.len <= 5) continue;
             const field = lhs[5..];
-            // rhs must be a bare param name (setUser → user mapping done
-            // by matching the create signature order is too clever;
-            // simple corpus shape: rhs is exactly the param)
+            // rhs must be EXACTLY a create param (computed defaults like
+            // `self.timestamp := app.getUTCTime()` are NOT forwarded)
+            var is_param = false;
+            for (create_params) |p| {
+                if (std.mem.eql(u8, p.name, rhs)) is_param = true;
+            }
+            if (!is_param) continue;
             out.append(ctx.alloc, field) catch return null;
-            _ = rhs;
         }
         return out.toOwnedSlice(ctx.alloc) catch null;
     }
@@ -669,7 +1211,7 @@ fn translateStmt(ctx: *ExprCtx, loopvars: *std.ArrayListUnmanaged(Local), line_i
     var line = std.mem.trim(u8, line_in, " \t\r");
     if (line.len == 0) return true;
     if (std.mem.startsWith(u8, line, "//")) {
-        try out.print(alloc, "    {s}\n", .{line});
+        try out.print(alloc, "    {s}\n", .{try sanitizeComment(alloc, line)});
         return true;
     }
     // trailing `;` is JADE statement punctuation
@@ -677,6 +1219,38 @@ fn translateStmt(ctx: *ExprCtx, loopvars: *std.ArrayListUnmanaged(Local), line_i
 
     ctx.err = null; // per-statement: report THIS line's failure
     const toks = try tokenizeLine(alloc, line);
+
+    // inside an untranslated block: keep everything as comments so a
+    // mid-block `return` can't strand following statements; openers
+    // still push failed blocks so their closers stay balanced
+    if (ctx.blocks.items.len > 0) {
+        const top = &ctx.blocks.items[ctx.blocks.items.len - 1];
+        if (!top.ok) {
+            const w0 = if (toks.len > 0 and toks[0].kind == .ident) toks[0].text else "";
+            const is_closer = std.mem.eql(u8, w0, "endif") or std.mem.eql(u8, w0, "else") or
+                std.mem.eql(u8, w0, "elseif") or std.mem.eql(u8, w0, "endforeach") or
+                std.mem.eql(u8, w0, "endfor") or std.mem.eql(u8, w0, "endwhile") or
+                std.mem.eql(u8, w0, "endswitch") or std.mem.eql(u8, w0, "case") or
+                std.mem.eql(u8, w0, "default");
+            if (!is_closer) {
+                const is_opener = std.mem.eql(u8, w0, "if") or std.mem.eql(u8, w0, "foreach") or
+                    std.mem.eql(u8, w0, "while") or std.mem.eql(u8, w0, "switch");
+                if (is_opener) {
+                    const kind: BlockKind = if (std.mem.eql(u8, w0, "if"))
+                        .if_blk
+                    else if (std.mem.eql(u8, w0, "foreach"))
+                        .loop
+                    else if (std.mem.eql(u8, w0, "while"))
+                        .while_blk
+                    else
+                        .switch_blk;
+                    try ctx.blocks.append(alloc, .{ .kind = kind, .ok = false });
+                }
+                try out.print(alloc, "    // JADE {s}\n", .{try sanitizeComment(alloc, std.mem.trim(u8, line, " \t\r"))});
+                return false;
+            }
+        }
+    }
 
     // `self.field := expr` → tx.set
     if (toks.len > 2 and toks[0].kind == .ident and std.mem.eql(u8, toks[0].text, "self") and
@@ -686,11 +1260,65 @@ fn translateStmt(ctx: *ExprCtx, loopvars: *std.ArrayListUnmanaged(Local), line_i
         const field = toks[2].text;
         const val = translateExpr(ctx, toks[4..], 0);
         if (val.kind != .unknown) {
-            try out.print(alloc, "    try tx.set(self, .{s}, {s});\n", .{ try map.snake(alloc, field), val.zig });
+            // null only stores into OPTIONAL fields (refs); scalar
+            // attrs are non-optional in the emitted models
+            if (std.mem.eql(u8, val.zig, "null") and !fieldIsRef(ctx, ctx.cls, field)) {
+                try todoLine(alloc, out, line, "null into non-optional field");
+                return false;
+            }
+            const fname = zigFieldName(ctx, ctx.cls, field) orelse {
+                try todoLine(alloc, out, line, "ref skipped in emission (reach via inverse)");
+                return false;
+            };
+            try out.print(alloc, "    try tx.set(self, .{s}, {s});\n", .{ fname, val.zig });
             return true;
         }
         try todoLine(alloc, out, line, ctx.err);
         return false;
+    }
+
+    // `x.coll[i] := v` — indexed write on a dict/array-typed ref
+    if (toks.len > 5 and toks[0].kind == .ident and
+        (std.mem.eql(u8, toks[0].text, "self") or ctx.localType(toks[0].text) != null or ctx.isLoopVar(toks[0].text) != null) and
+        toks[1].kind == .op and std.mem.eql(u8, toks[1].text, ".") and toks[2].kind == .ident and
+        toks[3].kind == .op and std.mem.eql(u8, toks[3].text, "["))
+    {
+        const close = matchBracket(toks[3..]) orelse {
+            try todoLine(alloc, out, line, "unbalanced index write");
+            return false;
+        };
+        if (3 + close + 1 < toks.len and toks[3 + close + 1].kind == .op and std.mem.eql(u8, toks[3 + close + 1].text, ":=")) {
+            const base = toks[0].text;
+            const coll = toks[2].text;
+            const idx = translateExpr(ctx, toks[4 .. 3 + close], 0);
+            const val = translateExpr(ctx, toks[3 + close + 2 ..], 0);
+            if (idx.kind != .unknown and val.kind != .unknown) {
+                var owner_cls2: ?*const ir.Class = null;
+                var owner_zig2: []const u8 = base;
+                if (std.mem.eql(u8, base, "self")) {
+                    owner_cls2 = ctx.cls;
+                } else if (ctx.isLoopVar(base)) |ty| {
+                    owner_cls2 = ctx.a.classByName(ty);
+                } else if (ctx.localType(base)) |ty| {
+                    owner_cls2 = ctx.a.classByName(ty);
+                    if (owner_cls2 != null and !ctx.isParam(base)) {
+                        owner_zig2 = std.fmt.allocPrint(alloc, "({s} orelse return error.JadeNull)", .{base}) catch return failStmt(alloc, out, line, "oom");
+                    }
+                }
+                if (owner_cls2 != null) {
+                    if (dictAccessor(alloc, ctx.a, owner_cls2.?, coll)) |acc| {
+                        const seq_zig = std.fmt.allocPrint(alloc, "try models.{s}(tx, {s})", .{ acc, owner_zig2 }) catch return failStmt(alloc, out, line, "oom");
+                        const val_zig = argZig(alloc, val) catch return failStmt(alloc, out, line, "oom");
+                        try out.print(alloc, "    try tx.seqSetAt({s}, @intCast({s}), {s});\n", .{ seq_zig, idx.zig, val_zig });
+                        return true;
+                    }
+                }
+                try todoLine(alloc, out, line, "indexed write on non-collection");
+                return false;
+            }
+            try todoLine(alloc, out, line, ctx.err);
+            return false;
+        }
     }
 
     // `x.field := e` where x is a ref (param/local/loopvar)
@@ -699,71 +1327,187 @@ fn translateStmt(ctx: *ExprCtx, loopvars: *std.ArrayListUnmanaged(Local), line_i
         toks[3].kind == .op and std.mem.eql(u8, toks[3].text, ":=") and
         (ctx.localType(toks[0].text) != null or ctx.isLoopVar(toks[0].text) != null))
     {
-        const base = try map.snake(alloc, toks[0].text);
+        const base = toks[0].text; // verbatim — JADE idents are valid Zig
         const field = toks[2].text;
         const val = translateExpr(ctx, toks[4..], 0);
         if (val.kind != .unknown) {
-            try out.print(alloc, "    try tx.set({s}, .{s}, {s});\n", .{ base, try map.snake(alloc, field), val.zig });
+            const fcls: *const ir.Class = blk: {
+                if (ctx.isLoopVar(base)) |ty| break :blk ctx.a.classByName(ty) orelse ctx.cls;
+                if (ctx.localType(base)) |ty| break :blk ctx.a.classByName(ty) orelse ctx.cls;
+                break :blk ctx.cls;
+            };
+            if (std.mem.eql(u8, val.zig, "null") and !fieldIsRef(ctx, fcls, field)) {
+                try todoLine(alloc, out, line, "null into non-optional field");
+                return false;
+            }
+            const fname = zigFieldName(ctx, fcls, field) orelse {
+                try todoLine(alloc, out, line, "ref skipped in emission (reach via inverse)");
+                return false;
+            };
+            var owner_zig: []const u8 = base;
+            const wrapped_loopvar = ctx.isLoopVar(base) != null and ctx.isWrappedLoopVar(base);
+            if (!ctx.isParam(base) and (ctx.isLoopVar(base) == null or wrapped_loopvar)) {
+                owner_zig = std.fmt.allocPrint(alloc, "({s} orelse return error.JadeNull)", .{base}) catch return failStmt(alloc, out, line, "oom");
+            }
+            try out.print(alloc, "    try tx.set({s}, .{s}, {s});\n", .{ owner_zig, fname, val.zig });
             return true;
         }
         try todoLine(alloc, out, line, ctx.err);
         return false;
     }
 
-    // `local := expr`
-    if (toks.len > 1 and toks[toks.len - 2].kind == .op and std.mem.eql(u8, toks[toks.len - 2].text, ":=")) {
-        // find the := position (first)
+    // `local += e` and friends (compound assignment on i64 locals)
+    {
+        var cat: ?usize = null;
+        var cop: []const u8 = "";
         for (toks, 0..) |t, i| {
-            if (t.kind == .op and std.mem.eql(u8, t.text, ":=")) {
-                const target_toks = toks[0..i];
-                if (target_toks.len == 1 and target_toks[0].kind == .ident) {
-                    const val = translateExpr(ctx, toks[i + 1 ..], 0);
-                    if (val.kind != .unknown) {
-                        try out.print(alloc, "    {s} = {s};\n", .{ try map.snake(alloc, target_toks[0].text), val.zig });
-                        return true;
-                    }
-                }
+            if (t.kind == .op and (std.mem.eql(u8, t.text, "+=") or std.mem.eql(u8, t.text, "-=") or
+                std.mem.eql(u8, t.text, "*=") or std.mem.eql(u8, t.text, "/=")))
+            {
+                cat = i;
+                cop = t.text;
                 break;
             }
         }
-        try todoLine(alloc, out, line, ctx.err);
-        return false;
+        if (cat) |i| {
+            if (i == 1 and toks[0].kind == .ident) {
+                const name = toks[0].text;
+                const val = translateExpr(ctx, toks[i + 1 ..], 0);
+                if (val.kind != .unknown and localIsWritable(ctx, name) and
+                    (ctx.localType(name) != null and std.mem.eql(u8, ctx.localType(name).?, "Integer")))
+                {
+                    try out.print(alloc, "    {s} {s} {s};\n", .{ name, cop, val.zig });
+                    return true;
+                }
+            }
+            try todoLine(alloc, out, line, ctx.err orelse "compound assign target");
+            return false;
+        }
     }
 
-    // `if expr then`
+    // `local := expr` (the := may sit anywhere — binary RHS)
+    {
+        var assign_at: ?usize = null;
+        for (toks, 0..) |t, i| {
+            if (t.kind == .op and std.mem.eql(u8, t.text, ":=")) {
+                assign_at = i;
+                break;
+            }
+        }
+        if (assign_at) |i| {
+            const target_toks = toks[0..i];
+            if (target_toks.len == 1 and target_toks[0].kind == .ident) {
+                const name = target_toks[0].text;
+                const val = translateExpr(ctx, toks[i + 1 ..], 0);
+                if (val.kind == .iter) {
+                    // `iter := coll.createIterator()` — the iterator's
+                    // var decl (Iterator locals emit none)
+                    try ctx.iters.append(alloc, name);
+                    try out.print(alloc, "    var {s} = {s};\n", .{ name, val.zig });
+                    return true;
+                }
+                if (val.kind != .unknown and localIsWritable(ctx, name)) {
+                    // io scalar params are pointers — assign through
+                    const deref: []const u8 = if (ctx.paramIsIoScalar(name)) ".*" else "";
+                    try out.print(alloc, "    {s}{s} = {s};\n", .{ name, deref, val.zig });
+                    return true;
+                }
+                if (val.kind != .unknown and !localIsWritable(ctx, name)) {
+                    try todoLine(alloc, out, line, "assignment to unsupported-type local");
+                    return false;
+                }
+            }
+            try todoLine(alloc, out, line, ctx.err);
+            return false;
+        }
+    }
+
+    // `if expr then` — block stack: closers must mirror the opener
     if (toks.len >= 2 and toks[0].kind == .ident and std.mem.eql(u8, toks[0].text, "if") and
         toks[toks.len - 1].kind == .ident and std.mem.eql(u8, toks[toks.len - 1].text, "then"))
     {
         const cond = translateExpr(ctx, toks[1 .. toks.len - 1], 0);
         if (cond.kind != .unknown) {
             try out.print(alloc, "    if ({s}) {{\n", .{cond.zig});
+            try ctx.blocks.append(alloc, .{ .kind = .if_blk, .ok = true });
             return true;
         }
+        try ctx.blocks.append(alloc, .{ .kind = .if_blk, .ok = false });
         try todoLine(alloc, out, line, ctx.err);
         return false;
     }
-    if (toks.len == 4 and toks[0].kind == .ident and std.mem.eql(u8, toks[0].text, "else") and
-        toks[1].kind == .ident and std.mem.eql(u8, toks[1].text, "if"))
+    // `elseif expr then` (JADE single word) / `else if expr then`
+    if (toks.len >= 3 and toks[0].kind == .ident and
+        (std.mem.eql(u8, toks[0].text, "elseif") or
+            (std.mem.eql(u8, toks[0].text, "else") and toks.len >= 4 and toks[1].kind == .ident and std.mem.eql(u8, toks[1].text, "if"))) and
+        toks[toks.len - 1].kind == .ident and std.mem.eql(u8, toks[toks.len - 1].text, "then"))
     {
-        // `else if expr then` → `} else if (...) {`
-        if (toks[toks.len - 1].kind == .ident and std.mem.eql(u8, toks[toks.len - 1].text, "then")) {
-            const cond = translateExpr(ctx, toks[2 .. toks.len - 1], 0);
+        const cond_start: usize = if (std.mem.eql(u8, toks[0].text, "elseif")) 1 else 2;
+        const opened = ctx.blocks.items.len > 0 and ctx.blocks.items[ctx.blocks.items.len - 1].kind == .if_blk and ctx.blocks.items[ctx.blocks.items.len - 1].ok;
+        if (opened) {
+            const cond = translateExpr(ctx, toks[cond_start .. toks.len - 1], 0);
             if (cond.kind != .unknown) {
                 try out.print(alloc, "    }} else if ({s}) {{\n", .{cond.zig});
                 return true;
             }
+            // cond failed: no braces (depth unchanged); endif still
+            // closes the original if
+            try todoLine(alloc, out, line, ctx.err);
+            return false;
         }
-        try todoLine(alloc, out, line, ctx.err);
-        return false;
+        try out.print(alloc, "    // JADE elseif (parent if untranslated)\n", .{});
+        return true;
     }
     if (toks.len == 1 and toks[0].kind == .ident) {
         const w = toks[0].text;
         if (std.mem.eql(u8, w, "else")) {
-            try out.print(alloc, "    }} else {{\n", .{});
+            if (ctx.blocks.pop()) |b| {
+                if (b.kind == .if_blk and b.ok) {
+                    try out.print(alloc, "    }} else {{\n", .{});
+                    // re-open: the endif still needs its closer
+                    try ctx.blocks.append(alloc, .{ .kind = .if_blk, .ok = true });
+                    return true;
+                }
+                try ctx.blocks.append(alloc, b);
+            }
+            try out.print(alloc, "    // JADE else (parent if untranslated)\n", .{});
             return true;
         }
         if (std.mem.eql(u8, w, "endif")) {
-            try out.print(alloc, "    }}\n", .{});
+            if (ctx.blocks.pop()) |b| {
+                if (b.kind == .if_blk and b.ok) {
+                    try out.print(alloc, "    }}\n", .{});
+                    return true;
+                }
+                try out.print(alloc, "    // JADE endif (if untranslated)\n", .{});
+                return true;
+            }
+            try out.print(alloc, "    // JADE endif (stray)\n", .{});
+            return true;
+        }
+        if (std.mem.eql(u8, w, "endwhile")) {
+            if (ctx.blocks.pop()) |b| {
+                if (b.kind == .while_blk and b.ok) {
+                    try out.print(alloc, "    }}\n", .{});
+                    return true;
+                }
+                try out.print(alloc, "    // JADE endwhile (while untranslated)\n", .{});
+                return true;
+            }
+            try out.print(alloc, "    // JADE endwhile (stray)\n", .{});
+            return true;
+        }
+        if (std.mem.eql(u8, w, "endswitch")) {
+            if (ctx.blocks.pop()) |b| {
+                if (b.kind == .switch_blk and b.ok) {
+                    if (!b.has_default) try out.print(alloc, "    else => {{}},\n", .{});
+                    try out.print(alloc, "    }}\n", .{});
+                    return true;
+                }
+                try out.print(alloc, "    // JADE endswitch (switch untranslated)\n", .{});
+                return true;
+            }
+            try out.print(alloc, "    // JADE endswitch (stray)\n", .{});
             return true;
         }
         if (std.mem.eql(u8, w, "begin")) {
@@ -783,6 +1527,162 @@ fn translateStmt(ctx: *ExprCtx, loopvars: *std.ArrayListUnmanaged(Local), line_i
         }
     }
 
+    // `while expr do` / `endwhile`
+    if (toks.len >= 3 and toks[0].kind == .ident and std.mem.eql(u8, toks[0].text, "while") and
+        toks[toks.len - 1].kind == .ident and std.mem.eql(u8, toks[toks.len - 1].text, "do"))
+    {
+        const cond = translateExpr(ctx, toks[1 .. toks.len - 1], 0);
+        if (cond.kind != .unknown) {
+            try out.print(alloc, "    while ({s}) {{\n", .{cond.zig});
+            try ctx.blocks.append(alloc, .{ .kind = .while_blk, .ok = true });
+            return true;
+        }
+        try ctx.blocks.append(alloc, .{ .kind = .while_blk, .ok = false });
+        try todoLine(alloc, out, line, ctx.err);
+        return false;
+    }
+
+    // `switch expr do` / `case label: stmts` / `default:` / `endswitch`
+    if (toks.len >= 3 and toks[0].kind == .ident and std.mem.eql(u8, toks[0].text, "switch") and
+        toks[toks.len - 1].kind == .ident and std.mem.eql(u8, toks[toks.len - 1].text, "do"))
+    {
+        const operand = translateExpr(ctx, toks[1 .. toks.len - 1], 0);
+        if (operand.kind != .unknown) {
+            try out.print(alloc, "    switch ({s}) {{\n", .{operand.zig});
+            try ctx.blocks.append(alloc, .{ .kind = .switch_blk, .ok = true });
+            return true;
+        }
+        try ctx.blocks.append(alloc, .{ .kind = .switch_blk, .ok = false });
+        try todoLine(alloc, out, line, ctx.err);
+        return false;
+    }
+    if (toks.len >= 2 and toks[0].kind == .ident and
+        (std.mem.eql(u8, toks[0].text, "case") or std.mem.eql(u8, toks[0].text, "default")) and
+        ctx.blocks.items.len > 0)
+    {
+        const top = &ctx.blocks.items[ctx.blocks.items.len - 1];
+        if (top.kind == .switch_blk and top.ok) {
+            const is_default = std.mem.eql(u8, toks[0].text, "default");
+            // find the label/body separator ':'
+            var colon: ?usize = null;
+            var depth: usize = 0;
+            for (toks, 0..) |t, i| {
+                if (i == 0) continue;
+                if (t.kind == .op and std.mem.eql(u8, t.text, "(")) depth += 1;
+                if (t.kind == .op and std.mem.eql(u8, t.text, ")")) depth -|= 1;
+                if (depth == 0 and t.kind == .op and std.mem.eql(u8, t.text, ":")) {
+                    colon = i;
+                    break;
+                }
+            }
+            const colon_at = colon orelse {
+                top.case_failed = true;
+                try todoLine(alloc, out, line, "case without label separator");
+                return false;
+            };
+            // label: int literal or a class/schema const
+            var label: ?[]const u8 = null;
+            if (!is_default) {
+                const ltoks = toks[1..colon_at];
+                if (ltoks.len == 1 and ltoks[0].kind == .int) {
+                    label = ltoks[0].text;
+                } else if (ltoks.len == 1 and ltoks[0].kind == .ident) {
+                    const cname = ltoks[0].text;
+                    for (ctx.cls.consts) |k| {
+                        if (std.mem.eql(u8, k.name, cname)) {
+                            label = std.fmt.allocPrint(alloc, "models.{s}_{s}", .{ try map.snake(alloc, ctx.cls.name), try map.snake(alloc, cname) }) catch null;
+                        }
+                    }
+                    if (label == null) {
+                        for (ctx.a.schema.consts) |k| {
+                            if (std.mem.eql(u8, k.name, cname)) {
+                                label = std.fmt.allocPrint(alloc, "models.{s}", .{try map.snake(alloc, cname)}) catch null;
+                            }
+                        }
+                    }
+                }
+                if (label == null) {
+                    top.case_failed = true;
+                    try todoLine(alloc, out, line, "unresolvable case label");
+                    return false;
+                }
+            } else {
+                top.has_default = true;
+            }
+            const prong = if (is_default) "else" else label.?;
+            try out.print(alloc, "    {s} => {{\n", .{prong});
+            // body statements (same line, ';'-separated)
+            var body = std.mem.trim(u8, line[std.mem.indexOf(u8, line, ":").? + 1 ..], " \t\r");
+            if (std.mem.endsWith(u8, body, ";")) body = std.mem.trim(u8, body[0 .. body.len - 1], " \t\r");
+            if (body.len > 0) {
+                var sub: std.ArrayListUnmanaged(u8) = .empty;
+                var si: usize = 0;
+                while (si < body.len) {
+                    // quote-aware statement split (';' inside strings)
+                    var j = si;
+                    var in_str = false;
+                    var end: ?usize = null;
+                    while (j < body.len) : (j += 1) {
+                        if (body[j] == '"') in_str = !in_str;
+                        if (body[j] == ';' and !in_str) {
+                            end = j;
+                            break;
+                        }
+                    }
+                    const seg_txt = if (end) |e| body[si..e] else body[si..];
+                    si = if (end) |e| e + 1 else body.len;
+                    const p = std.mem.trim(u8, seg_txt, " \t\r");
+                    if (p.len == 0) continue;
+                    _ = try translateStmt(ctx, loopvars, p, &sub, alloc);
+                }
+                // indent the sub-emission one level deeper
+                var iter_lines = std.mem.splitScalar(u8, sub.items, '\n');
+                while (iter_lines.next()) |ln| {
+                    if (ln.len > 0) try out.print(alloc, "    {s}\n", .{ln}) else try out.print(alloc, "\n", .{});
+                }
+            }
+            try out.print(alloc, "    }},\n", .{});
+            return true;
+        }
+        // switch untranslated — keep the case as a comment
+        try out.print(alloc, "    // JADE {s}\n", .{try sanitizeComment(alloc, std.mem.trim(u8, line, " \t\r"))});
+        return true;
+    }
+
+    // `delete obj` — domain refs delete; iterators/arrays are no-ops
+    // (zom has no transient objects)
+    if (toks.len == 2 and toks[0].kind == .ident and std.mem.eql(u8, toks[0].text, "delete")) {
+        const target = toks[1].text;
+        if (ctx.localType(target)) |ty| {
+            if (std.mem.eql(u8, ty, "Iterator")) {
+                try out.print(alloc, "    // JADE delete iterator — subsumed (zom seq iterators are values)\n", .{});
+                return true;
+            }
+            const c = ctx.a.classByName(ty);
+            if (c != null and ctx.a.roleOf(c.?) == .array) {
+                try out.print(alloc, "    // TODO(xlate): delete of transient array {s} (hand-chosen shape)\n", .{target});
+                return true;
+            }
+            if (c != null and ctx.a.roleOf(c.?) == .domain) {
+                const owner_zig: []const u8 = if (ctx.isParam(target)) target else "";
+                if (owner_zig.len > 0) {
+                    try out.print(alloc, "    try tx.delete({s});\n", .{target});
+                } else {
+                    try out.print(alloc, "    try tx.delete(({s} orelse return error.JadeNull));\n", .{target});
+                }
+                return true;
+            }
+        }
+        // expression target (self.x, chains) — translate and delete
+        const val = translateExpr(ctx, toks[1..], 0);
+        if (val.kind != .unknown) {
+            try out.print(alloc, "    try tx.delete(({s} orelse return error.JadeNull));\n", .{val.zig});
+            return true;
+        }
+        try todoLine(alloc, out, line, ctx.err);
+        return false;
+    }
+
     // `return expr` / bare `return`
     if (toks.len >= 1 and toks[0].kind == .ident and std.mem.eql(u8, toks[0].text, "return")) {
         if (toks.len == 1) {
@@ -791,7 +1691,9 @@ fn translateStmt(ctx: *ExprCtx, loopvars: *std.ArrayListUnmanaged(Local), line_i
         }
         const val = translateExpr(ctx, toks[1..], 0);
         if (val.kind != .unknown) {
-            try out.print(alloc, "    return {s};\n", .{val.zig});
+            // nullable locals unwrap at return (engine fns return Ref)
+            const rz = argZig(ctx.alloc, val) catch return failStmt(alloc, out, line, "oom");
+            try out.print(alloc, "    return {s};\n", .{rz});
             return true;
         }
         try todoLine(alloc, out, line, ctx.err);
@@ -819,7 +1721,8 @@ fn translateStmt(ctx: *ExprCtx, loopvars: *std.ArrayListUnmanaged(Local), line_i
     }
 
     // self.method(args) / self.method — dispatch to the generated
-    // engine fn <class>_<method>(tx, self, ...)
+    // engine fn <class>_<method>(tx, self, ...) — the method must be
+    // DECLARED (emitted); inherited/framework calls stay TODO
     if (toks.len >= 3 and toks[0].kind == .ident and std.mem.eql(u8, toks[0].text, "self") and
         toks[1].kind == .op and std.mem.eql(u8, toks[1].text, ".") and toks[2].kind == .ident)
     {
@@ -833,41 +1736,96 @@ fn translateStmt(ctx: *ExprCtx, loopvars: *std.ArrayListUnmanaged(Local), line_i
             for (args, 0..) |aa, ai| {
                 if (aa.kind == .unknown) return failStmt(alloc, out, line, ctx.err);
                 if (ai > 0) try args_zig.appendSlice(alloc, ", ");
-                try args_zig.appendSlice(alloc, aa.zig);
+                try args_zig.appendSlice(alloc, try argZig(alloc, aa));
             }
         } else if (toks.len != 3) {
             // not a direct self-call (e.g. self.dict.add(x)) — fall
             // through to the general expression path
             const val0 = translateExpr(ctx, toks, 0);
             if (val0.kind != .unknown) {
-                try out.print(alloc, "    {s};\n", .{val0.zig});
+                try printExprStmt(alloc, out, val0.zig);
                 return true;
             }
             return failStmt(alloc, out, line, ctx.err);
         }
+        if (!ctx.methodExists(ctx.cls, mname)) return failStmt(alloc, out, line, "self-dispatch to undeclared method");
         const cls_snake = try map.snake(alloc, ctx.cls.name);
         const m_snake = try map.snake(alloc, mname);
-        try out.print(alloc, "    try {s}_{s}(tx, self{s}{s});\n", .{ cls_snake, m_snake, if (args_zig.items.len > 0) ", " else "", args_zig.items });
+        const discard: []const u8 = if (ctx.methodRet(ctx.cls, mname).len > 0) "_ = " else "";
+        try out.print(alloc, "    {s}try {s}_{s}(tx, self, alloc{s}{s});\n", .{ discard, cls_snake, m_snake, if (args_zig.items.len > 0) ", " else "", args_zig.items });
         return true;
     }
 
-    // foreach v in <coll> do — the JADE dealer loop form
-    if (toks.len >= 6 and toks[0].kind == .ident and std.mem.eql(u8, toks[0].text, "foreach") and
+    // foreach v in <coll> do — the JADE dealer loop form. Every
+    // foreach line pushes a loop block; endforeach pops it and closes
+    // by shape (instances: 1 brace, seqIter/numeric: 2).
+    if (toks.len >= 5 and toks[0].kind == .ident and std.mem.eql(u8, toks[0].text, "foreach") and
         toks[2].kind == .ident and std.mem.eql(u8, toks[2].text, "in") and
         toks[toks.len - 1].kind == .ident and std.mem.eql(u8, toks[toks.len - 1].text, "do"))
     {
         const vname = toks[1].text;
         const coll_toks = toks[3 .. toks.len - 1];
+        // numeric range: `foreach i in <lo> to <hi> [reversed] do`
+        {
+            var to_at: ?usize = null;
+            var reversed = false;
+            for (coll_toks, 0..) |t, i| {
+                if (t.kind == .ident and std.mem.eql(u8, t.text, "to") and to_at == null) to_at = i;
+            }
+                if (to_at) |ta| {
+                    var hi_toks = coll_toks[ta + 1 ..];
+                    if (hi_toks.len >= 2 and hi_toks[hi_toks.len - 1].kind == .ident and std.mem.eql(u8, hi_toks[hi_toks.len - 1].text, "reversed")) {
+                        reversed = true;
+                        hi_toks = hi_toks[0 .. hi_toks.len - 1];
+                    }
+                    const lo = translateExpr(ctx, coll_toks[0..ta], 0);
+                    const hi = translateExpr(ctx, hi_toks, 0);
+                    if (lo.kind != .unknown and hi.kind != .unknown) {
+                        const wrapped = isDeclaredVar(ctx, vname);
+                        try loopvars.append(alloc, .{ .name = vname, .type_name = "Integer", .wrapped = wrapped });
+                        ctx.loopvars = loopvars.items;
+                        const ctr = std.fmt.allocPrint(alloc, "{s}__it", .{vname}) catch return failStmt(alloc, out, line, "oom");
+                        if (reversed) {
+                            if (wrapped) {
+                                try out.print(alloc, "    {{\n        var {s}: i64 = {s};\n        while ({s} >= {s}) : ({s} -= 1) {{\n            {s} = {s};\n", .{ ctr, hi.zig, ctr, lo.zig, ctr, vname, ctr });
+                            } else {
+                                try out.print(alloc, "    {{\n        var {s}: i64 = {s};\n        while ({s} >= {s}) : ({s} -= 1) {{\n            const {s} = {s};\n", .{ ctr, hi.zig, ctr, lo.zig, ctr, vname, ctr });
+                            }
+                        } else {
+                            if (wrapped) {
+                                try out.print(alloc, "    {{\n        var {s}: i64 = {s};\n        while ({s} <= {s}) : ({s} += 1) {{\n            {s} = {s};\n", .{ ctr, lo.zig, ctr, hi.zig, ctr, vname, ctr });
+                            } else {
+                                try out.print(alloc, "    {{\n        var {s}: i64 = {s};\n        while ({s} <= {s}) : ({s} += 1) {{\n            const {s} = {s};\n", .{ ctr, lo.zig, ctr, hi.zig, ctr, vname, ctr });
+                            }
+                        }
+                        try ctx.blocks.append(alloc, .{ .kind = .loop, .ok = true, .shape = .numeric });
+                        return true;
+                    }
+                }
+        }
         // Cls.instances → the all-iterator slice (plain for loop)
         if (coll_toks.len == 3 and coll_toks[0].kind == .ident and
             coll_toks[1].kind == .op and std.mem.eql(u8, coll_toks[1].text, ".") and
             coll_toks[2].kind == .ident and std.mem.eql(u8, coll_toks[2].text, "instances"))
         {
-            const c = ctx.a.classByName(coll_toks[0].text) orelse return failStmt(alloc, out, line, "instances of unknown class");
-            if (ctx.a.roleOf(c) == .domain) {
-                try loopvars.append(alloc, .{ .name = vname, .type_name = c.name });
+            const c = ctx.a.classByName(coll_toks[0].text) orelse {
+                try ctx.blocks.append(alloc, .{ .kind = .loop, .ok = false });
+                return failStmt(alloc, out, line, "instances of unknown class");
+            };
+            // foreach instances guard mirrors the emission predicate
+    if (ctx.a.roleOf(c) == .domain and hasRootExtent(ctx, c.name)) {
+                const wrapped = isDeclaredVar(ctx, vname);
+                try loopvars.append(alloc, .{ .name = vname, .type_name = c.name, .wrapped = wrapped });
                 ctx.loopvars = loopvars.items;
-                try out.print(alloc, "    for (models.all{s}(tx, try models.ensureRoot(tx), alloc)) |{s}| {{\n", .{ c.name, vname });
+                if (wrapped) {
+                    // JADE semantics: the vars-declared loop var persists
+                    // after the loop — bind a mutable var per iteration
+                    const cap = std.fmt.allocPrint(alloc, "__{s}_capture", .{vname}) catch return failStmt(alloc, out, line, "oom");
+                    try out.print(alloc, "    for (models.all{s}(tx, try models.ensureRoot(tx), alloc)) |{s}| {{\n        {s} = {s};\n", .{ c.name, cap, vname, cap });
+                } else {
+                    try out.print(alloc, "    for (models.all{s}(tx, try models.ensureRoot(tx), alloc)) |{s}| {{\n", .{ c.name, vname });
+                }
+                try ctx.blocks.append(alloc, .{ .kind = .loop, .ok = true, .shape = .instances });
                 return true;
             }
         }
@@ -876,20 +1834,49 @@ fn translateStmt(ctx: *ExprCtx, loopvars: *std.ArrayListUnmanaged(Local), line_i
             // the collection's elem type: dict-ref on the chain owner —
             // resolve via the accessor's dict elem (look up the ref)
             if (collectionElemClass(ctx, coll_toks)) |elem| {
-                try loopvars.append(alloc, .{ .name = vname, .type_name = elem.name });
+                const wrapped = isDeclaredVar(ctx, vname);
+                try loopvars.append(alloc, .{ .name = vname, .type_name = elem.name, .wrapped = wrapped });
                 ctx.loopvars = loopvars.items;
-                try out.print(alloc, "    {{\n        var it_{s} = try tx.seqIter({s});\n        while (it_{s}.next()) |entry_{s}| {{\n            const {s} = entry_{s}.member;\n", .{ vname, coll.zig, vname, vname, vname, vname });
+                if (wrapped) {
+                    // bind each element into the persistent var
+                    try out.print(alloc, "    {{\n        var it_{s} = try tx.seqIter({s});\n        while (it_{s}.next()) |entry_{s}| {{\n            {s} = entry_{s}.member;\n", .{ vname, coll.zig, vname, vname, vname, vname });
+                } else {
+                    try out.print(alloc, "    {{\n        var it_{s} = try tx.seqIter({s});\n        while (it_{s}.next()) |entry_{s}| {{\n            const {s} = entry_{s}.member;\n", .{ vname, coll.zig, vname, vname, vname, vname });
+                }
+                try ctx.blocks.append(alloc, .{ .kind = .loop, .ok = true, .shape = .seq });
                 return true;
             }
         }
+        try ctx.blocks.append(alloc, .{ .kind = .loop, .ok = false });
         return failStmt(alloc, out, line, "foreach over unresolvable collection");
     }
     if (toks.len == 1 and toks[0].kind == .ident and std.mem.eql(u8, toks[0].text, "break")) {
-        try out.print(alloc, "    break;\n", .{});
+        // only inside a TRANSLATED loop (otherwise it would escape the fn)
+        var in_loop = false;
+        for (ctx.blocks.items) |b| {
+            if (b.kind == .loop and b.ok) in_loop = true;
+        }
+        if (in_loop) {
+            try out.print(alloc, "    break;\n", .{});
+            return true;
+        }
+        try out.print(alloc, "    // JADE break (loop untranslated)\n", .{});
         return true;
     }
     if (toks.len == 1 and toks[0].kind == .ident and (std.mem.eql(u8, toks[0].text, "endfor") or std.mem.eql(u8, toks[0].text, "endforeach"))) {
-        try out.print(alloc, "        }}\n    }}\n", .{});
+        if (ctx.blocks.pop()) |b| {
+            if (b.kind == .loop and b.ok) {
+                switch (b.shape) {
+                    .instances => try out.print(alloc, "    }}\n", .{}),
+                    .seq, .numeric => try out.print(alloc, "        }}\n    }}\n", .{}),
+                    .none => try out.print(alloc, "    }}\n", .{}),
+                }
+                return true;
+            }
+            try out.print(alloc, "    // JADE endforeach (foreach untranslated)\n", .{});
+            return true;
+        }
+        try out.print(alloc, "    // JADE endforeach (stray)\n", .{});
         return true;
     }
 
@@ -903,7 +1890,26 @@ fn translateStmt(ctx: *ExprCtx, loopvars: *std.ArrayListUnmanaged(Local), line_i
                 return true;
             }
         }
-        try out.print(alloc, "    // JADE {s}: {s}\n", .{ toks[0].text, line });
+        try out.print(alloc, "    // JADE {s}: {s}\n", .{ toks[0].text, try sanitizeComment(alloc, line) });
+        return true;
+    }
+
+    // `X.updateObjectEdition(...)` / `X.touch(...)` on any receiver —
+    // zom tracks editions automatically (plan rule 4)
+    if (toks.len >= 4 and toks[1].kind == .op and std.mem.eql(u8, toks[1].text, ".") and
+        toks[2].kind == .ident and
+        (std.mem.eql(u8, toks[2].text, "updateObjectEdition") or std.mem.eql(u8, toks[2].text, "touch")))
+    {
+        try out.print(alloc, "    // JADE edition bookkeeping ({s}) — automatic in zom\n", .{std.mem.trim(u8, line, " \t\r")});
+        return true;
+    }
+
+    // `app.doWindowEvents(n)` — JADE UI pump; no UI in zom ports
+    if (toks.len >= 4 and toks[0].kind == .ident and std.mem.eql(u8, toks[0].text, "app") and
+        toks[1].kind == .op and std.mem.eql(u8, toks[1].text, ".") and toks[2].kind == .ident and
+        std.mem.eql(u8, toks[2].text, "doWindowEvents"))
+    {
+        try out.print(alloc, "    // JADE app.doWindowEvents — no UI pump in zom\n", .{});
         return true;
     }
 
@@ -930,8 +1936,14 @@ fn translateStmt(ctx: *ExprCtx, loopvars: *std.ArrayListUnmanaged(Local), line_i
                 // our own class first (implicit self)
                 for (ctx.cls.methods) |*mm| {
                     if (std.mem.eql(u8, mm.name, mname)) {
-                        const z = std.fmt.allocPrint(alloc, "try {s}_{s}(tx, self{s}{s})", .{ map.snake(alloc, ctx.cls.name) catch return failStmt(alloc, out, line, "oom"), map.snake(alloc, mname) catch return failStmt(alloc, out, line, "oom"), if (argz.items.len > 0) ", " else "", argz.items }) catch return failStmt(alloc, out, line, "oom");
-                        try out.print(alloc, "    {s};\n", .{z});
+                        var argz_final: std.ArrayListUnmanaged(u8) = .empty;
+                        for (args, 0..) |aa, ai| {
+                            if (ai > 0) argz_final.appendSlice(alloc, ", ") catch {};
+                            argz_final.appendSlice(alloc, try argZig(alloc, aa)) catch {};
+                        }
+                        const z = std.fmt.allocPrint(alloc, "try {s}_{s}(tx, self, alloc{s}{s})", .{ map.snake(alloc, ctx.cls.name) catch return failStmt(alloc, out, line, "oom"), map.snake(alloc, mname) catch return failStmt(alloc, out, line, "oom"), if (argz_final.items.len > 0) ", " else "", argz_final.items }) catch return failStmt(alloc, out, line, "oom");
+                        const discard: []const u8 = if (ctx.methodRet(ctx.cls, mname).len > 0) "_ = " else "";
+                        try out.print(alloc, "    {s}{s};\n", .{ discard, z });
                         return true;
                     }
                 }
@@ -942,17 +1954,46 @@ fn translateStmt(ctx: *ExprCtx, loopvars: *std.ArrayListUnmanaged(Local), line_i
         }
     }
 
+    // bare `create var persistent` — rebinds the variable to a fresh
+    // object (fields are assigned after)
+    if (toks.len == 3 and toks[0].kind == .ident and std.mem.eql(u8, toks[0].text, "create") and
+        toks[2].kind == .ident and (std.mem.eql(u8, toks[2].text, "persistent") or std.mem.eql(u8, toks[2].text, "transient")))
+    {
+        const name = toks[1].text;
+        if (ctx.localType(name)) |ty| {
+            const c = ctx.a.classByName(ty);
+            if (c != null and ctx.a.roleOf(c.?) == .domain) {
+                if (!localIsWritable(ctx, name) and ctx.isLoopVar(name) == null) {
+                    try todoLine(alloc, out, line, "create into unwritable local");
+                    return false;
+                }
+                try out.print(alloc, "    {s} = try tx.create(models.{s}, .{{}});\n", .{ name, ty });
+                return true;
+            }
+        }
+        try todoLine(alloc, out, line, "bare create of unknown target");
+        return false;
+    }
+
     // expression statement (e.g. a membership mutation call)
     {
         const val = translateExpr(ctx, toks, 0);
         if (val.kind != .unknown) {
-            try out.print(alloc, "    {s};\n", .{val.zig});
+            try printExprStmt(alloc, out, val.zig);
             return true;
         }
     }
 
     try todoLine(alloc, out, line, ctx.err);
     return false;
+}
+
+/// true when a local is a vars-declared (non-param) local — the JADE
+/// loop vars that ALSO live in `vars` persist after their loop.
+fn isDeclaredVar(ctx: *ExprCtx, name: []const u8) bool {
+    if (ctx.isParam(name)) return false;
+    if (ctx.localType(name) == null) return false;
+    return true;
 }
 
 /// Resolve the elem class of a collection expression's dict-ref chain
@@ -996,34 +2037,106 @@ fn containsName(names: []const []const u8, n: []const u8) bool {
     return false;
 }
 
+/// Print an expression statement, discarding non-void values (the
+/// known-void mutation shapes stay bare).
+fn printExprStmt(alloc: std.mem.Allocator, out: *std.ArrayListUnmanaged(u8), zig: []const u8) !void {
+    const known_void = std.mem.indexOf(u8, zig, "xlateSeqAppend(") != null or
+        std.mem.indexOf(u8, zig, "xlateSeqRemove(") != null or
+        std.mem.indexOf(u8, zig, "xlateSeqClear(") != null or
+        std.mem.indexOf(u8, zig, "xlateSeqRemoveAt(") != null or
+        std.mem.indexOf(u8, zig, "tx.seqRemoveAt(") != null or
+        std.mem.indexOf(u8, zig, "tx.seqSetAt(") != null or
+        std.mem.indexOf(u8, zig, ".startAtObject(") != null or
+        std.mem.indexOf(u8, zig, ".startAtIndex(") != null;
+    const discard: []const u8 = if (known_void) "" else "_ = ";
+    try out.print(alloc, "    {s}{s};\n", .{ discard, zig });
+}
+
 fn failStmt(alloc: std.mem.Allocator, out: *std.ArrayListUnmanaged(u8), line: []const u8, why: ?[]const u8) !bool {
     try todoLine(alloc, out, line, why);
     return false;
 }
 
 fn todoLine(alloc: std.mem.Allocator, out: *std.ArrayListUnmanaged(u8), line: []const u8, why: ?[]const u8) !void {
+    // Zig forbids tab bytes in comments — sanitize the echoed source
+    const clean = try sanitizeComment(alloc, std.mem.trim(u8, line, " \t\r"));
     if (why) |w| {
-        try out.print(alloc, "    // TODO(xlate:{s}): {s}\n", .{ w, std.mem.trim(u8, line, " \t\r") });
+        try out.print(alloc, "    // TODO(xlate:{s}): {s}\n", .{ w, clean });
     } else {
-        try out.print(alloc, "    // TODO(xlate): {s}\n", .{std.mem.trim(u8, line, " \t\r")});
+        try out.print(alloc, "    // TODO(xlate): {s}\n", .{clean});
     }
+}
+
+/// Tabs and non-ASCII (em-dashes in JADE comments) are illegal in Zig
+/// comments — replace with spaces.
+fn sanitizeComment(alloc: std.mem.Allocator, s: []const u8) ![]const u8 {
+    const out = try alloc.dupe(u8, s);
+    for (out) |*c| {
+        if (c.* == '\t' or c.* >= 0x80) c.* = ' ';
+    }
+    return out;
 }
 
 /// Translate one method body (raw JADE text from the IR Source) into
 /// Zig function-body lines. Statement coverage counted per source line
 /// (excluding blanks/comments/braces).
-/// A JADE local: name + type (domain class, scalar, or unknown).
+/// One JADE local: name + type (domain class, scalar, Iterator, or
+/// unknown). `loop` records the foreach shape when this local is a
+/// loop variable; `wrapped` marks foreach vars that ALSO live in the
+/// vars block (JADE semantics: the var persists after the loop) —
+/// they get a mutable `var X: ?Ref` instead of the loop capture.
 const Local = struct {
     name: []const u8,
     type_name: []const u8,
+    loop: LoopShape = .none,
+    wrapped: bool = false,
 };
 
+/// true when a local's shape supports plain assignment (decl exists
+/// and is mutable — iterators excluded: they bind at createIterator).
+fn localIsWritable(ctx: *ExprCtx, name: []const u8) bool {
+    const ty = ctx.localType(name) orelse return false;
+    if (std.mem.eql(u8, ty, "Iterator")) return false; // bound via createIterator
+    if (ctx.a.classByName(ty)) |c| {
+        return ctx.a.roleOf(c) == .domain;
+    }
+    return localSupported(ty);
+}
+
+/// true when a local can be READ as a plain Zig value.
+fn localIsReadable(ctx: *ExprCtx, name: []const u8, ty: []const u8) bool {
+    _ = name;
+    if (ctx.a.classByName(ty)) |c| {
+        return ctx.a.roleOf(c) == .domain or std.mem.eql(u8, ty, "Iterator");
+    }
+    return localSupported(ty);
+}
+
+/// Locals whose JADE type has no faithful Zig local shape
+/// (Time/Date/TimeStamp/Decimal glue): they emit NO decl, and reads
+/// or assignments targeting them stay TODO (honest hand-fill sites).
+fn localSupported(ty: []const u8) bool {
+    if (std.mem.eql(u8, ty, "Integer") or std.mem.eql(u8, ty, "Integer64")) return true;
+    if (std.mem.eql(u8, ty, "Boolean")) return true;
+    if (std.mem.eql(u8, ty, "String") or std.mem.eql(u8, ty, "StringUtf8")) return true;
+    if (std.mem.eql(u8, ty, "Real")) return true;
+    if (std.mem.eql(u8, ty, "Iterator")) return true; // decl via createIterator
+    return false;
+}
+
 fn zigLocalDecl(alloc: std.mem.Allocator, a: *map.Analysis, l: Local) ![]const u8 {
+    // Iterator locals get their var decl at `x := coll.createIterator()`
+    if (std.mem.eql(u8, l.type_name, "Iterator")) return "";
     // Domain class locals are nullable refs; scalars get zero values.
     if (a.classByName(l.type_name)) |c| {
         if (a.roleOf(c) == .domain) {
-            return std.fmt.allocPrint(alloc, "    var {s}: ?Ref({s}) = null;\n", .{ l.name, l.type_name });
+            return std.fmt.allocPrint(alloc, "    var {s}: ?Ref(models.{s}) = null;\n", .{ l.name, l.type_name });
         }
+        // arrays and other collection classes: hand-chosen shapes
+        return std.fmt.allocPrint(alloc, "    // TODO(xlate): local {s} : {s} (hand-chosen shape)\n", .{ l.name, l.type_name });
+    }
+    if (!localSupported(l.type_name)) {
+        return std.fmt.allocPrint(alloc, "    // TODO(xlate): local {s} : {s}\n", .{ l.name, l.type_name });
     }
     if (std.mem.eql(u8, l.type_name, "Integer") or std.mem.eql(u8, l.type_name, "Integer64")) {
         return std.fmt.allocPrint(alloc, "    var {s}: i64 = 0;\n", .{l.name});
@@ -1031,15 +2144,184 @@ fn zigLocalDecl(alloc: std.mem.Allocator, a: *map.Analysis, l: Local) ![]const u
     if (std.mem.eql(u8, l.type_name, "Boolean")) {
         return std.fmt.allocPrint(alloc, "    var {s}: bool = false;\n", .{l.name});
     }
+    if (std.mem.eql(u8, l.type_name, "Real")) {
+        return std.fmt.allocPrint(alloc, "    var {s}: f64 = 0;\n", .{l.name});
+    }
     if (std.mem.eql(u8, l.type_name, "String") or std.mem.eql(u8, l.type_name, "StringUtf8")) {
         return std.fmt.allocPrint(alloc, "    var {s}: []const u8 = \"\";\n", .{l.name});
     }
     return std.fmt.allocPrint(alloc, "    var {s}: ?{s} = null; // TODO(xlate): local type {s}\n", .{ l.name, l.type_name, l.type_name });
 }
 
+/// Post-pass: emitted `var NAME: ...` decls that the body never uses
+/// are dropped (Zig: unused local), and never-mutated ones become
+/// `const` (Zig: local variable is never mutated). Comment text is
+/// ignored (TODO lines echo source names).
+fn pruneDecls(alloc: std.mem.Allocator, body: []const u8) ![]const u8 {
+    var out: std.ArrayListUnmanaged(u8) = .empty;
+    var lines = std.mem.splitScalar(u8, body, '\n');
+    var all: std.ArrayListUnmanaged([]const u8) = .empty;
+    while (lines.next()) |l| try all.append(alloc, l);
+    for (all.items, 0..) |l, li| {
+        // decl shapes: `var NAME: ...` (locals) and `var NAME = ...`
+        // (iterator bindings), any indent
+        const ind_len = l.len - std.mem.trimStart(u8, l, " ").len;
+        const ind = l[0..ind_len];
+        const body_part = l[ind_len..];
+        if (!std.mem.startsWith(u8, body_part, "var ")) {
+            try out.appendSlice(alloc, l);
+            try out.appendSlice(alloc, "\n");
+            continue;
+        }
+        const rest = body_part["var ".len..];
+        const terminator: u8 = if (std.mem.indexOfScalar(u8, rest, ':') != null) ':' else '=';
+        const term_at = std.mem.indexOfScalar(u8, rest, terminator) orelse {
+            try out.print(alloc, "{s}\n", .{l});
+            continue;
+        };
+        const name = std.mem.trim(u8, rest[0..term_at], " \t");
+        // scan the other lines (code only, comments stripped)
+        var used = false;
+        var mutated = false;
+        for (all.items, 0..) |other, oi| {
+            if (oi == li) continue;
+            var code = other;
+            if (std.mem.indexOf(u8, code, "//")) |c| code = code[0..c];
+            var i: usize = 0;
+            while (std.mem.indexOfPos(u8, code, i, name)) |at| {
+                const before_ok = at == 0 or !std.ascii.isAlphanumeric(code[at - 1]) and code[at - 1] != '_';
+                const end = at + name.len;
+                const after_ok = end >= code.len or !std.ascii.isAlphanumeric(code[end]) and code[end] != '_';
+                if (before_ok and after_ok) {
+                    used = true;
+                    // mutation: NAME [space]* = (not ==)
+                    var j = end;
+                    while (j < code.len and (code[j] == ' ' or code[j] == '\t')) j += 1;
+                    if (j < code.len) {
+                        const op = code[j];
+                        // = (not ==), += -= *= /=
+                        if (op == '=' and (j + 1 >= code.len or code[j + 1] != '=')) mutated = true;
+                        if ((op == '+' or op == '-' or op == '*' or op == '/') and j + 1 < code.len and code[j + 1] == '=') mutated = true;
+                    }
+                }
+                i = at + 1;
+            }
+        }
+        if (!used) continue; // drop the decl
+        if (!mutated and terminator == ':') {
+            try out.print(alloc, "{s}const {s}\n", .{ ind, rest });
+        } else {
+            try out.print(alloc, "{s}\n", .{l});
+        }
+    }
+    return out.toOwnedSlice(alloc);
+}
+
+/// Translate the epilog section into a `defer` block (finally
+/// semantics; runs after every exit — plan rule 2/3 territory).
+fn emitEpilogDefer(ctx: *ExprCtx, loopvars: *std.ArrayListUnmanaged(Local), epilog_lines: []const []const u8, out: *std.ArrayListUnmanaged(u8), alloc: std.mem.Allocator) !void {
+    if (epilog_lines.len == 0) return;
+    var sub: std.ArrayListUnmanaged(u8) = .empty;
+    // epilog gets a FRESH block stack (the main body's is mid-flight)
+    var epi_blocks: std.ArrayListUnmanaged(Block) = .empty;
+    const saved_blocks = ctx.blocks;
+    ctx.blocks = &epi_blocks;
+    try sub.appendSlice(alloc, "    // JADE epilog — finally-block semantics (runs after every exit)\n    defer {\n");
+    for (epilog_lines) |el| {
+        _ = try translateStmt(ctx, loopvars, el, &sub, alloc);
+    }
+    // any unclosed blocks inside the epilog: close them
+    while (epi_blocks.items.len > 0) {
+        _ = epi_blocks.pop();
+        try sub.appendSlice(alloc, "    }\n");
+    }
+    ctx.blocks = saved_blocks;
+    try sub.appendSlice(alloc, "    }\n");
+    // defer blocks cannot `try` — `try X;` becomes `X catch {};`
+    // (epilog cleanup failures are swallowed; the main path's errors
+    // propagate from the body itself)
+    const fixed = try rewriteTryForDefer(alloc, sub.items);
+    // indent one level deeper
+    var it = std.mem.splitScalar(u8, fixed, '\n');
+    while (it.next()) |ln| {
+        if (ln.len > 0) {
+            try out.appendSlice(alloc, "    ");
+            try out.appendSlice(alloc, ln);
+        }
+        try out.appendSlice(alloc, "\n");
+    }
+}
+
+/// `try X;` → `X catch {};` line-by-line (defer-safe).
+fn rewriteTryForDefer(alloc: std.mem.Allocator, text: []const u8) ![]const u8 {
+    var out: std.ArrayListUnmanaged(u8) = .empty;
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    while (lines.next()) |raw| {
+        const trimmed = std.mem.trimStart(u8, raw, " ");
+        if (std.mem.startsWith(u8, trimmed, "try ") and std.mem.endsWith(u8, trimmed, ";")) {
+            const ind_len = raw.len - trimmed.len;
+            try out.appendSlice(alloc, raw[0..ind_len]);
+            try out.appendSlice(alloc, trimmed["try ".len .. trimmed.len - 1]);
+            try out.appendSlice(alloc, " catch {};\n");
+        } else {
+            try out.appendSlice(alloc, raw);
+            try out.appendSlice(alloc, "\n");
+        }
+    }
+    return out.toOwnedSlice(alloc);
+}
+
+/// Join `if`/`elseif` continuation lines: a bare `if` (no `then`)
+/// absorbs following lines (conditions, `and`/`or` leaders) until the
+/// `then` line; likewise `elseif`. Blank/comment lines end nothing.
+fn joinMultilineConditions(alloc: std.mem.Allocator, body: []const u8) ![]const u8 {
+    var out: std.ArrayListUnmanaged(u8) = .empty;
+    var it = std.mem.splitScalar(u8, body, '\n');
+    var pending: std.ArrayListUnmanaged(u8) = .empty;
+    var in_cond = false;
+    while (it.next()) |raw| {
+        const line = std.mem.trim(u8, raw, " \t\r");
+        if (in_cond) {
+            if (std.mem.eql(u8, line, "then")) {
+                // close the joined condition
+                try pending.appendSlice(alloc, " then");
+                try out.appendSlice(alloc, pending.items);
+                try out.appendSlice(alloc, "\n");
+                pending = .empty;
+                in_cond = false;
+                continue;
+            }
+            if (line.len > 0) {
+                try pending.appendSlice(alloc, " ");
+                try pending.appendSlice(alloc, line);
+            }
+            continue;
+        }
+        if (std.mem.eql(u8, line, "if")) {
+            in_cond = true;
+            try pending.appendSlice(alloc, "if");
+            continue;
+        }
+        if (std.mem.startsWith(u8, line, "elseif") and !std.mem.endsWith(u8, line, "then") and std.mem.indexOf(u8, line, " then") == null) {
+            in_cond = true;
+            try pending.appendSlice(alloc, line);
+            continue;
+        }
+        try out.appendSlice(alloc, line);
+        try out.appendSlice(alloc, "\n");
+    }
+    if (pending.items.len > 0) {
+        try out.appendSlice(alloc, pending.items);
+        try out.appendSlice(alloc, "\n");
+    }
+    return out.toOwnedSlice(alloc);
+}
+
 pub fn translateMethod(alloc: std.mem.Allocator, a: *map.Analysis, cls: *const ir.Class, method: *const ir.Method, body: []const u8) !MethodXlation {
     var out: std.ArrayListUnmanaged(u8) = .empty;
     var locals: std.ArrayListUnmanaged(Local) = .empty;
+    var blocks: std.ArrayListUnmanaged(Block) = .empty;
+    var iters: std.ArrayListUnmanaged([]const u8) = .empty;
     // params are typed locals (Phase B): create calls and chains read them
     for (method.params) |p| {
         try locals.append(alloc, .{ .name = p.name, .type_name = p.jade_type });
@@ -1058,11 +2340,32 @@ pub fn translateMethod(alloc: std.mem.Allocator, a: *map.Analysis, cls: *const i
             }
         }
     }
-    var ctx = ExprCtx{ .alloc = alloc, .a = a, .cls = cls, .locals = locals.items, .params = method.params, .method = method.name, .loopvars = loopvars.items };
+    // JADE `epilog` sections are FINALLY blocks — they run after every
+    // exit (including returns). Translate them into a `defer` emitted
+    // with the decls, and skip the lines in the main walk.
+    var epilog_lines: std.ArrayListUnmanaged([]const u8) = .empty;
+    {
+        var scan = std.mem.splitScalar(u8, body, '\n');
+        var in_epilog = false;
+        while (scan.next()) |raw| {
+            const t = std.mem.trim(u8, raw, " \t\r");
+            if (!in_epilog) {
+                if (std.mem.eql(u8, t, "epilog")) in_epilog = true;
+                continue;
+            }
+            if (std.mem.eql(u8, t, "end;") or std.mem.eql(u8, t, "end")) break;
+            if (t.len == 0 or std.mem.startsWith(u8, t, "//")) continue;
+            try epilog_lines.append(alloc, t);
+        }
+    }
+    var ctx = ExprCtx{ .alloc = alloc, .a = a, .cls = cls, .locals = locals.items, .params = method.params, .method = method.name, .loopvars = loopvars.items, .blocks = &blocks, .iters = &iters };
     var done: usize = 0;
     var total: usize = 0;
 
-    var lines = std.mem.splitScalar(u8, body, '\n');
+    // multi-line conditions: JADE allows `if\n  cond\n  and cond\nthen` —
+    // join continuation lines into single statements before the walk
+    const joined_body = joinMultilineConditions(alloc, body) catch body;
+    var lines = std.mem.splitScalar(u8, joined_body, '\n');
     // the parser includes the signature line (`name(params);`) — skip it
     var seen_begin = false;
     if (lines.next()) |first| {
@@ -1083,6 +2386,7 @@ pub fn translateMethod(alloc: std.mem.Allocator, a: *map.Analysis, cls: *const i
     }
     var in_vars = false;
     var locals_emitted = false;
+    var in_main_epilog = false;
     while (lines.next()) |raw| {
         const line = std.mem.trim(u8, raw, " \t\r");
         if (line.len == 0) continue;
@@ -1093,7 +2397,9 @@ pub fn translateMethod(alloc: std.mem.Allocator, a: *map.Analysis, cls: *const i
         }
         if (in_vars) {
             if (std.mem.eql(u8, line, "begin") or std.mem.indexOfScalar(u8, line, ':') == null) {
-                // blank/begin terminates the vars block
+                // `begin` (or a non-decl line) terminates the vars
+                // block — BOTH styles: single-line (`vars x: T; y: U;`)
+                // and one-decl-per-line (dealer/jvsummit shape).
                 in_vars = false;
                 locals_emitted = true;
                 for (locals.items) |l| {
@@ -1101,12 +2407,15 @@ pub fn translateMethod(alloc: std.mem.Allocator, a: *map.Analysis, cls: *const i
                     for (method.params) |p| {
                         if (std.mem.eql(u8, p.name, l.name)) is_param = true;
                     }
-                    if (!is_param and !containsName(foreach_names.items, l.name)) {
+                    // vars-declared foreach names are WRAPPED loop vars:
+                    // their decl must exist (loop capture binds into it)
+                    if (!is_param) {
                         try out.appendSlice(alloc, try zigLocalDecl(alloc, a, l));
                     }
                 }
                 if (std.mem.eql(u8, line, "begin")) {
                     seen_begin = true;
+                    try emitEpilogDefer(&ctx, &loopvars, epilog_lines.items, &out, alloc);
                     continue;
                 }
                 continue;
@@ -1122,19 +2431,8 @@ pub fn translateMethod(alloc: std.mem.Allocator, a: *map.Analysis, cls: *const i
                 try locals.append(alloc, .{ .name = name, .type_name = ty });
                 ctx.locals = locals.items;
             }
-            if (std.mem.endsWith(u8, line, ";")) {
-                in_vars = false;
-                locals_emitted = true;
-                for (locals.items) |l| {
-                    var is_param = false;
-                    for (method.params) |p| {
-                        if (std.mem.eql(u8, p.name, l.name)) is_param = true;
-                    }
-                    if (!is_param and !containsName(foreach_names.items, l.name)) {
-                        try out.appendSlice(alloc, try zigLocalDecl(alloc, a, l));
-                    }
-                }
-            }
+            // a decl line does NOT terminate the block — the next
+            // line may be another decl (multi-line vars)
             continue;
         }
         if (!seen_begin) {
@@ -1146,9 +2444,10 @@ pub fn translateMethod(alloc: std.mem.Allocator, a: *map.Analysis, cls: *const i
             continue;
         }
         if (std.mem.eql(u8, line, "epilog")) {
-            try out.print(alloc, "    // JADE epilog (unlock etc. — subsumed by zom transactions)\n", .{});
+            in_main_epilog = true;
             continue;
         }
+        if (in_main_epilog) continue; // translated into the defer
         if (std.mem.eql(u8, line, "end;")) continue;
         total += 1;
         const ok = try translateStmt(&ctx, &loopvars, line, &out, alloc);
@@ -1161,10 +2460,10 @@ pub fn translateMethod(alloc: std.mem.Allocator, a: *map.Analysis, cls: *const i
             for (method.params) |p| {
                 if (std.mem.eql(u8, p.name, l.name)) is_param = true;
             }
-            if (!is_param and !containsName(foreach_names.items, l.name)) {
+            if (!is_param) {
                 try out.appendSlice(alloc, try zigLocalDecl(alloc, a, l));
             }
         }
     }
-    return .{ .body = try out.toOwnedSlice(alloc), .done = done, .total = total };
+    return .{ .body = try pruneDecls(alloc, try out.toOwnedSlice(alloc)), .done = done, .total = total };
 }
