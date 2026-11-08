@@ -1860,9 +1860,12 @@ fn translateStmt(ctx: *ExprCtx, loopvars: *std.ArrayListUnmanaged(Local), line_i
                     try todoLine(alloc, out, line, "assignment to unsupported-type local");
                     return false;
                 }
+                try todoLine(alloc, out, line, ctx.err);
+                return false;
             }
-            try todoLine(alloc, out, line, ctx.err);
-            return false;
+            // multi-token target (e.g. a `case X: stmt` line whose
+            // inline body contains :=) — not an assignment statement;
+            // fall through to the remaining handlers
         }
     }
 
@@ -2000,6 +2003,9 @@ fn translateStmt(ctx: *ExprCtx, loopvars: *std.ArrayListUnmanaged(Local), line_i
         try todoLine(alloc, out, line, ctx.err);
         return false;
     }
+    if (toks.len >= 2 and toks[0].kind == .ident and
+        (std.mem.eql(u8, toks[0].text, "case") or std.mem.eql(u8, toks[0].text, "default")))
+    {}
     if (toks.len >= 2 and toks[0].kind == .ident and
         (std.mem.eql(u8, toks[0].text, "case") or std.mem.eql(u8, toks[0].text, "default")) and
         ctx.blocks.items.len > 0)
