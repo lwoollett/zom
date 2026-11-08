@@ -66,6 +66,15 @@ fn tokenizeLine(alloc: std.mem.Allocator, line: []const u8) ![]Tok {
             i = j + 1;
             continue;
         }
+        if (c == '\'') {
+            // JADE character literal 'x' — a 1-char string for our
+            // purposes (reversePos(':') et al)
+            var j = i + 1;
+            while (j < line.len and line[j] != '\'') j += 1;
+            try out.append(alloc, .{ .kind = .str, .text = line[i + 1 .. @min(j, line.len)] });
+            i = j + 1;
+            continue;
+        }
         if (std.ascii.isDigit(c)) {
             var j = i;
             while (j < line.len and std.ascii.isDigit(line[j])) j += 1;
@@ -197,7 +206,7 @@ const ExprCtx = struct {
 /// assignments, unwrapped (orelse error.JadeNull) at arg/value sites.
 const XExpr = struct {
     zig: []const u8,
-    kind: enum { value, int, str, ref, ref_opt, cond, iter, opt, unknown },
+    kind: enum { value, int, str, ref, ref_opt, cond, iter, opt, time, unknown },
 };
 
 /// Argument-position zig text: nullable locals unwrap.
@@ -217,6 +226,7 @@ fn failExpr(ctx: *ExprCtx, why: []const u8) XExpr {
 fn scalarKind(ty: []const u8) @TypeOf(@as(XExpr, undefined).kind) {
     if (std.mem.eql(u8, ty, "String") or std.mem.eql(u8, ty, "StringUtf8")) return .str;
     if (std.mem.eql(u8, ty, "Integer") or std.mem.eql(u8, ty, "Integer64")) return .int;
+    if (std.mem.eql(u8, ty, "Time") or std.mem.eql(u8, ty, "TimeStamp") or std.mem.eql(u8, ty, "Date")) return .time;
     return .ref;
 }
 
@@ -308,10 +318,21 @@ fn translateExpr(ctx: *ExprCtx, toks: []const Tok, depth: usize) XExpr {
                 // field read or an .opt local); scalars are non-optional
                 if (std.mem.eql(u8, l.zig, "null") or std.mem.eql(u8, r.zig, "null")) {
                     const other: XExpr = if (std.mem.eql(u8, l.zig, "null")) r else l;
-                    if (other.kind == .str or other.kind == .int or other.kind == .ref) {
+                    if (other.kind == .int or other.kind == .ref or other.kind == .time) {
                         return failExpr(ctx, "null comparison on non-optional value");
                     }
+                    // JADE null STRING vs zom "" — merged at the storage
+                    // boundary; null-test becomes an emptiness test
+                    if (other.kind == .str) {
+                        const z = std.fmt.allocPrint(ctx.alloc, "({s}).len {s} 0", .{ other.zig, if (std.mem.eql(u8, t.text, "=")) "==" else "!=" }) catch return failExpr(ctx, "oom");
+                        return .{ .zig = z, .kind = .cond };
+                    }
                     return .{ .zig = std.fmt.allocPrint(ctx.alloc, "{s}{s}{s}", .{ l.zig, zop, r.zig }) catch return failExpr(ctx, "oom"), .kind = .cond };
+                }
+                // civil Time values compare on millis
+                if (l.kind == .time and r.kind == .time) {
+                    const z = std.fmt.allocPrint(ctx.alloc, "({s}).millis {s} ({s}).millis", .{ l.zig, zop, r.zig }) catch return failExpr(ctx, "oom");
+                    return .{ .zig = z, .kind = .cond };
                 }
                 // ref comparisons compare identity (optionals of
                 // structs cannot use ==)
@@ -348,6 +369,11 @@ fn translateExpr(ctx: *ExprCtx, toks: []const Tok, depth: usize) XExpr {
                 const r = translateExpr(ctx, toks[i..], depth + 1);
                 if (l.kind == .unknown) return l;
                 if (r.kind == .unknown) return r;
+                // civil Time values order on millis
+                if (l.kind == .time and r.kind == .time) {
+                    const z = std.fmt.allocPrint(ctx.alloc, "({s}).millis {s} ({s}).millis", .{ l.zig, t.text, r.zig }) catch return failExpr(ctx, "oom");
+                    return .{ .zig = z, .kind = .cond };
+                }
                 return .{ .zig = std.fmt.allocPrint(ctx.alloc, "{s} {s} {s}", .{ l.zig, t.text, r.zig }) catch return failExpr(ctx, "oom"), .kind = .cond };
             }
         }
@@ -388,6 +414,11 @@ fn translateExpr(ctx: *ExprCtx, toks: []const Tok, depth: usize) XExpr {
                 const r = translateExpr(ctx, toks[i..], depth + 1);
                 if (l.kind == .unknown) return l;
                 if (r.kind == .unknown) return r;
+                // Time − Time → the millis difference (JADE duration)
+                if (t.text.len == 1 and t.text[0] == '-' and l.kind == .time and r.kind == .time) {
+                    const z = std.fmt.allocPrint(ctx.alloc, "({s}).millis - ({s}).millis", .{ l.zig, r.zig }) catch return failExpr(ctx, "oom");
+                    return .{ .zig = z, .kind = .int };
+                }
                 const kind: @TypeOf(l.kind) = if (l.kind == .int and r.kind == .int) .int else .value;
                 return .{ .zig = std.fmt.allocPrint(ctx.alloc, "{s} {s} {s}", .{ l.zig, t.text, r.zig }) catch return failExpr(ctx, "oom"), .kind = kind };
             }
@@ -458,7 +489,21 @@ fn translatePrimary(ctx: *ExprCtx, toks: []const Tok) XExpr {
 
     if (t0.kind == .str) {
         if (toks.len > 1) return failExpr(ctx, "trailing tokens after string literal");
-        return .{ .zig = std.fmt.allocPrint(ctx.alloc, "\"{s}\"", .{t0.text}) catch return failExpr(ctx, "oom"), .kind = .str };
+        // single-quoted JADE strings may embed double quotes — escape
+        // for the emitted Zig literal
+        var esc: std.ArrayListUnmanaged(u8) = .empty;
+        for (t0.text) |ch| {
+            if (ch == '"' or ch == '\\') esc.append(ctx.alloc, '\\') catch return failExpr(ctx, "oom");
+            esc.append(ctx.alloc, ch) catch return failExpr(ctx, "oom");
+        }
+        return .{ .zig = std.fmt.allocPrint(ctx.alloc, "\"{s}\"", .{esc.items}) catch return failExpr(ctx, "oom"), .kind = .str };
+    }
+    // `@"".Conversion` — JADE empty-name method literal on the empty
+    // string; any scalar conversion of "" is ""
+    if (t0.kind == .op and std.mem.eql(u8, t0.text, "@") and toks.len == 3 and
+        toks[1].kind == .str and toks[2].kind == .ident)
+    {
+        return .{ .zig = "\"\"", .kind = .str };
     }
     if (t0.kind == .int) {
         if (toks.len > 1) return failExpr(ctx, "trailing tokens after int literal");
@@ -504,7 +549,8 @@ fn translatePrimary(ctx: *ExprCtx, toks: []const Tok) XExpr {
         if (ctx.a.roleOf(c) != .domain) return failExpr(ctx, "firstInstance of non-domain");
         const getter = std.fmt.allocPrint(ctx.alloc, "try models.get{s}(tx)", .{w}) catch return failExpr(ctx, "oom");
         if (toks.len == 3) {
-            return .{ .zig = getter, .kind = .ref };
+            // the singleton helper returns ?Ref — nullable at rest
+            return .{ .zig = getter, .kind = .ref_opt };
         }
         const unwrapped = std.fmt.allocPrint(ctx.alloc, "({s} orelse return error.JadeNull)", .{getter}) catch return failExpr(ctx, "oom");
         return chainTail(ctx, unwrapped, c, toks[3..]);
@@ -530,7 +576,8 @@ fn translatePrimary(ctx: *ExprCtx, toks: []const Tok) XExpr {
     if (toks.len >= 3 and std.mem.eql(u8, w, "app") and toks[1].kind == .op and std.mem.eql(u8, toks[1].text, ".")) {
         const fn_name = toks[2].text;
         if (std.mem.eql(u8, fn_name, "getUTCTime") and toks.len == 3) {
-            return .{ .zig = "zom.wallClockMillis()", .kind = .value };
+            // JADE app.getUTCTime(): civil Time — epoch millis mod day
+            return .{ .zig = "zom.Time{ .millis = @mod(zom.wallClockMillis(), 86_400_000) }", .kind = .time };
         }
         return failExpr(ctx, "app.<framework call> (engine glue)");
     }
@@ -602,7 +649,15 @@ fn translatePrimary(ctx: *ExprCtx, toks: []const Tok) XExpr {
         return failExpr(ctx, "unknown identifier");
     }
 
-    // Walk the chain: [base, ., seg, (., seg)*] then suffix
+    // Walk the chain: [base, ., seg, (., seg)*] then suffix — but a
+    // STRING local may index directly (time[1:pos - 1]) with no dot
+    if (toks.len >= 2 and toks[1].kind == .op and std.mem.eql(u8, toks[1].text, "[")) {
+        if (ctx.localType(w)) |ty| {
+            if (std.mem.eql(u8, ty, "String") or std.mem.eql(u8, ty, "StringUtf8")) {
+                return chainScalar(ctx, w, ty, toks[1..]);
+            }
+        }
+    }
     if (!(toks.len >= 3 and toks[1].kind == .op and std.mem.eql(u8, toks[1].text, "."))) {
         return failExpr(ctx, "unhandled expression form");
     }
@@ -735,6 +790,13 @@ fn arraySeqOp(ctx: *ExprCtx, base: []const u8, arr_cls: *const ir.Class, rest: [
             if (args.len != 1 or args[0].kind == .unknown) return failExpr(ctx, "array at arity");
             return .{ .zig = std.fmt.allocPrint(ctx.alloc, "try tx.seqGet({s}, @intCast({s}))", .{ base, args[0].zig }) catch return failExpr(ctx, "oom"), .kind = .ref_opt };
         }
+        if (std.mem.eql(u8, op, "copy")) {
+            // arr.copy(collection) — append a seq's members into the
+            // param seq (the hand port's drain-copy, non-destructive)
+            if (args.len != 1 or args[0].kind == .unknown) return failExpr(ctx, "copy arity");
+            const z = std.fmt.allocPrint(ctx.alloc, "try xlateSeqCopy(tx, {s}, {s})", .{ args[0].zig, base }) catch return failExpr(ctx, "oom");
+            return .{ .zig = z, .kind = .value };
+        }
     }
     return failExpr(ctx, "unsupported array-param op");
 }
@@ -805,6 +867,47 @@ fn isDictLocal(ctx: *ExprCtx, name: []const u8) bool {
 
 /// Conversion suffixes on scalar locals: `x.String` (int → string).
 fn chainScalar(ctx: *ExprCtx, base: []const u8, ty: []const u8, rest: []const Tok) XExpr {
+    if (std.mem.eql(u8, ty, "String") or std.mem.eql(u8, ty, "StringUtf8")) {
+        // s[a:b] — JADE 1-based INCLUSIVE slicing (b<=0 → to end)
+        if (rest.len >= 2 and rest[0].kind == .op and std.mem.eql(u8, rest[0].text, "[")) {
+            const close = matchBracket(rest[0..]) orelse return failExpr(ctx, "unbalanced slice");
+            if (1 + close + 1 == rest.len) {
+                const inner = rest[1 .. 1 + close];
+                var colon_at: ?usize = null;
+                for (inner, 0..) |t, i| {
+                    if (t.kind == .op and std.mem.eql(u8, t.text, ":")) colon_at = i;
+                }
+                if (colon_at) |ci| {
+                    const a = translateExpr(ctx, inner[0..ci], 0);
+                    const b = translateExpr(ctx, inner[ci + 1 ..], 0);
+                    if (a.kind == .unknown) return a;
+                    if (b.kind == .unknown) return b;
+                    const z = std.fmt.allocPrint(ctx.alloc, "xlateSlice({s}, {s}, {s})", .{ base, a.zig, b.zig }) catch return failExpr(ctx, "oom");
+                    return .{ .zig = z, .kind = .str };
+                }
+            }
+        }
+        // s.pos(needle[, from]) / s.reversePos(needle) — 1-based, 0=miss
+        if (rest.len >= 4 and rest[0].kind == .ident and rest[1].kind == .op and
+            std.mem.eql(u8, rest[1].text, "("))
+        {
+            const op = rest[0].text;
+            const close = matchParen(rest[1..]) orelse return failExpr(ctx, "unbalanced str call");
+            if (1 + close + 1 != rest.len) return failExpr(ctx, "trailing tokens after str call");
+            const args = argList(ctx, rest[2 .. 1 + close]);
+            if (std.mem.eql(u8, op, "pos")) {
+                if (args.len < 1 or args.len > 2) return failExpr(ctx, "pos arity");
+                const from = if (args.len == 2) args[1].zig else "1";
+                const z = std.fmt.allocPrint(ctx.alloc, "xlateStrPos({s}, {s}, {s})", .{ base, args[0].zig, from }) catch return failExpr(ctx, "oom");
+                return .{ .zig = z, .kind = .int };
+            }
+            if (std.mem.eql(u8, op, "reversePos")) {
+                if (args.len != 1) return failExpr(ctx, "reversePos arity");
+                const z = std.fmt.allocPrint(ctx.alloc, "xlateStrRPos({s}, {s})", .{ base, args[0].zig }) catch return failExpr(ctx, "oom");
+                return .{ .zig = z, .kind = .int };
+            }
+        }
+    }
     if (rest.len == 1 and rest[0].kind == .ident and std.mem.eql(u8, rest[0].text, "String")) {
         if (std.mem.eql(u8, ty, "Integer") or std.mem.eql(u8, ty, "Integer64")) {
             const z = std.fmt.allocPrint(ctx.alloc, "try xlateIntStr(alloc, {s})", .{base}) catch return failExpr(ctx, "oom");
@@ -2470,7 +2573,15 @@ fn localSupported(ty: []const u8) bool {
     if (std.mem.eql(u8, ty, "String") or std.mem.eql(u8, ty, "StringUtf8")) return true;
     if (std.mem.eql(u8, ty, "Real")) return true;
     if (std.mem.eql(u8, ty, "Iterator")) return true; // decl via createIterator
+    if (std.mem.eql(u8, ty, "Time") or std.mem.eql(u8, ty, "TimeStamp") or std.mem.eql(u8, ty, "Date")) return true;
     return false;
+}
+
+/// The zom type for a time-ish JADE local.
+fn timeZigType(ty: []const u8) []const u8 {
+    if (std.mem.eql(u8, ty, "Date")) return "zom.Date";
+    if (std.mem.eql(u8, ty, "TimeStamp")) return "zom.TimeStamp";
+    return "zom.Time";
 }
 
 fn zigLocalDecl(alloc: std.mem.Allocator, a: *map.Analysis, l: Local) ![]const u8 {
@@ -2487,6 +2598,9 @@ fn zigLocalDecl(alloc: std.mem.Allocator, a: *map.Analysis, l: Local) ![]const u
         const r = a.roleOf(c);
         if (r == .array or r == .dict or r == .dyna_dict) return "";
         return std.fmt.allocPrint(alloc, "    // TODO(xlate): local {s} : {s} (hand-chosen shape)\n", .{ l.name, l.type_name });
+    }
+    if (std.mem.eql(u8, l.type_name, "Time") or std.mem.eql(u8, l.type_name, "TimeStamp") or std.mem.eql(u8, l.type_name, "Date")) {
+        return std.fmt.allocPrint(alloc, "    var {s}: {s} = .{{}};\n", .{ l.name, timeZigType(l.type_name) });
     }
     if (!localSupported(l.type_name)) {
         return std.fmt.allocPrint(alloc, "    // TODO(xlate): local {s} : {s}\n", .{ l.name, l.type_name });
