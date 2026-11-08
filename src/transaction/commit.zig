@@ -477,6 +477,45 @@ pub fn applyCollectionDeltas(tx: *Transaction, conn: sqlite.Conn, new_seq: u64) 
         const d = entry.value_ptr.*;
         if (d.isEmpty()) continue;
 
+        // 0. SEQUENCE overlays: apply the materialized final list in
+        //    one REPLACE pass (zom_issues #1 — in-place op storms are
+        //    O(total entries), not O(ops × entries)). Keys ride in the
+        //    overlay (gap-preserving); membership rows rebuilt below.
+        if (d.overlay_active) {
+            var edel = try tx.db.prepareCached(
+                "DELETE FROM collection_entries WHERE collection_serial = ?;",
+            );
+            defer edel.reset();
+            try edel.bindInt(1, @intCast(serial));
+            _ = try edel.step();
+
+            for (d.overlay.items) |e| {
+                var eins = try tx.db.prepareCached(
+                    "INSERT INTO collection_entries(collection_serial, key, member_serial) VALUES(?, ?, ?);",
+                );
+                defer eins.reset();
+                try eins.bindInt(1, @intCast(serial));
+                try eins.bindBlob(2, e.key);
+                try eins.bindInt(3, @intCast(e.member));
+                _ = try eins.step();
+
+                var mins = try tx.db.prepareCached(
+                    "INSERT OR REPLACE INTO collection_membership(member_serial, collection_serial) VALUES(?, ?);",
+                );
+                defer mins.reset();
+                try mins.bindInt(1, @intCast(e.member));
+                try mins.bindInt(2, @intCast(serial));
+                _ = try mins.step();
+            }
+            tx.db.event_log.log(
+                "collection_entries_replaced",
+                "collection={d} entries={d}",
+                .{ serial, d.overlay.items.len },
+            );
+            try finishCollectionApply(tx, serial, new_seq);
+            continue;
+        }
+
         // 1. Apply the op log sequentially (INSERT OR REPLACE gives
         //    idempotent adds; the remove-all in front of unique puts
         //    replaces keys).
@@ -523,28 +562,31 @@ pub fn applyCollectionDeltas(tx: *Transaction, conn: sqlite.Conn, new_seq: u64) 
             }
         }
 
-        // 2. Repair the membership inventory: drop rows for members
-        //    that no longer hold any entry in this collection. Repair
-        //    (not eager cleanup) keeps the member-deletion propagation
-        //    inventory correct when a member still holds other keys.
-        if (d.ops.items.len > 0) {
-            var repair = try tx.db.prepareCached(
-                \\DELETE FROM collection_membership WHERE collection_serial = ? AND member_serial NOT IN (
-                \\  SELECT member_serial FROM collection_entries WHERE collection_serial = ?
-                \\);
-            );
-            defer repair.reset();
-            try repair.bindInt(1, @intCast(serial));
-            try repair.bindInt(2, @intCast(serial));
-            _ = try repair.step();
-        }
-
-        var rev = try tx.db.prepareCached("UPDATE collections SET revision = ? WHERE serial = ?;");
-        defer rev.reset();
-        try rev.bindInt(1, @intCast(new_seq));
-        try rev.bindInt(2, @intCast(serial));
-        _ = try rev.step();
+        try finishCollectionApply(tx, serial, new_seq);
     }
+}
+
+/// Shared collection-apply tail: membership repair (drop rows for
+/// members that no longer hold any entry — repair, not eager cleanup,
+/// keeps member-deletion propagation correct) + revision bump.
+fn finishCollectionApply(tx: *Transaction, serial: u64, new_seq: u64) Error!void {
+    {
+        var repair = try tx.db.prepareCached(
+            \\DELETE FROM collection_membership WHERE collection_serial = ? AND member_serial NOT IN (
+            \\  SELECT member_serial FROM collection_entries WHERE collection_serial = ?
+            \\);
+        );
+        defer repair.reset();
+        try repair.bindInt(1, @intCast(serial));
+        try repair.bindInt(2, @intCast(serial));
+        _ = try repair.step();
+    }
+
+    var rev = try tx.db.prepareCached("UPDATE collections SET revision = ? WHERE serial = ?;");
+    defer rev.reset();
+    try rev.bindInt(1, @intCast(new_seq));
+    try rev.bindInt(2, @intCast(serial));
+    _ = try rev.step();
 }
 
 /// Deleting a member removes its maintained memberships through the
@@ -1656,6 +1698,19 @@ pub fn computeDigest(tx: *Transaction) Error![32]u8 {
         hasher.update(&coll_header);
         if (deleted_here) continue;
         if (tx.collection_deltas.get(cs)) |d| {
+            // sequence overlays hash the FINAL entry list (same
+            // idempotency coverage as the op log — two transactions
+            // producing the same final state digest identically)
+            if (d.overlay_active) {
+                var ocount: [8]u8 = undefined;
+                std.mem.writeInt(u64, &ocount, d.overlay.items.len, .little);
+                hasher.update(&ocount);
+                for (d.overlay.items) |e| {
+                    hasher.update(&[1]u8{1});
+                    hashEntry(&hasher, e.key, e.member);
+                }
+                continue;
+            }
             var count: [8]u8 = undefined;
             std.mem.writeInt(u64, &count, d.ops.items.len, .little);
             hasher.update(&count);

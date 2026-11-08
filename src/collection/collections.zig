@@ -152,13 +152,28 @@ pub const DeltaOp = union(enum) {
 };
 
 /// Transaction-local delta for one collection.
+///
+/// Two representations, by collection kind:
+///  - SETS/DICTS keep the append-only `ops` log (small op counts;
+///    keyed replay is cheap).
+///  - SEQUENCES use the materialized `overlay` (the read-your-writes
+///    entry list, real position keys, gap-preserving): in-place op
+///    storms (Fisher–Yates) cost one list mutation each instead of an
+///    O(entries × ops) replay + shift-rewrite per op, and commit
+///    applies the final list in one REPLACE pass (zom_issues #1).
 pub const CollectionDelta = struct {
     ops: std.ArrayList(DeltaOp) = .empty,
     base_revision: u64 = 0,
     /// True when the collection row is created in this same transaction.
     created_here: bool = false,
+    /// Sequence overlays: `overlay_active` flips on the first staged
+    /// sequence mutation; `overlay` then IS the authoritative
+    /// read-your-writes state (sorted by key).
+    overlay: std.ArrayListUnmanaged(Entry) = .empty,
+    overlay_active: bool = false,
 
     pub fn isEmpty(self: *const CollectionDelta) bool {
+        if (self.overlay_active) return false; // a cleared seq is a write
         return self.ops.items.len == 0;
     }
 };

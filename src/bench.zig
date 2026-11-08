@@ -235,6 +235,7 @@ pub fn main(init: std.process.Init) !void {
     benchTraversal(init.io, alloc, w) catch |e| try w.print("reference_traversal: {s}\n", .{@errorName(e)});
     benchIndependentUpdates(init.io, alloc, w) catch |e| try w.print("independent_updates: {s}\n", .{@errorName(e)});
     benchSharedCollectionInserts(init.io, alloc, w) catch |e| try w.print("shared_collection_inserts: {s}\n", .{@errorName(e)});
+    benchSeqInPlaceStorm(init.io, alloc, w) catch |e| try w.print("seq_inplace_storm: {s}\n", .{@errorName(e)});
     benchMemberKeyUpdates(init.io, alloc, w) catch |e| try w.print("member_key_updates: {s}\n", .{@errorName(e)});
     benchCascadeDeletes(init.io, alloc, w) catch |e| try w.print("parent_child_deletion: {s}\n", .{@errorName(e)});
     benchRemoteReads(init.io, alloc, w) catch |e| try w.print("remote_batched_reads: {s}\n", .{@errorName(e)});
@@ -430,6 +431,48 @@ fn benchSharedCollectionInserts(io: Io, alloc: std.mem.Allocator, w: *Io.Writer)
         conflicts,
         @as(u64, 50),
     });
+}
+
+fn benchSeqInPlaceStorm(io: Io, alloc: std.mem.Allocator, w: *Io.Writer) !void {
+    var b = try Bench.open(io, alloc, "seqstorm", true);
+    defer b.close();
+    // zom_issues #1's exact shape: Fisher–Yates via in-place
+    // removeAt+insertAt on a 200-element seq in ONE transaction
+    // (the 52-card dealer shuffle, scaled). Before the sequence
+    // overlay this was O(n^3) (per-op finalEntries replay + shift
+    // rewrites); now one list mutation per op + one REPLACE at commit.
+    const n: u64 = 200;
+
+    var seq_oid: zom.Oid = undefined;
+    {
+        var tx = try b.session.begin(.read_write);
+        defer tx.deinit();
+        const seq = try tx.createSeq(Order);
+        var i: u64 = 0;
+        while (i < n) : (i += 1) {
+            const o = try tx.create(Order, .{ .order_number = @intCast(i), .amount = 1, .customer = null });
+            try tx.seqAppend(seq, o);
+        }
+        seq_oid = seq.oid;
+        _ = tx.commit() catch {};
+    }
+
+    const seq = zom.SeqRef(Order).fromOid(seq_oid);
+    const t0 = now();
+    {
+        var tx = try b.session.begin(.read_write);
+        defer tx.deinit();
+        var i: u64 = n;
+        while (i > 1) : (i -= 1) {
+            const j: u64 = @as(u64, zom.randomBelow(@intCast(i)));
+            const member = (try tx.seqGet(seq, j)).?;
+            try tx.seqRemoveAt(seq, j);
+            try tx.seqInsertAt(seq, @as(u64, zom.randomBelow(@intCast(i))), member);
+        }
+        _ = tx.commit() catch {};
+    }
+    const dt = now() - t0;
+    try w.print("seq_inplace_storm: {d} in-place ops on {d} entries: {d} us total\n", .{ n, n, dt / 1000 });
 }
 
 fn benchMemberKeyUpdates(io: Io, alloc: std.mem.Allocator, w: *Io.Writer) !void {
