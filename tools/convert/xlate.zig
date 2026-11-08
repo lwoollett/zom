@@ -276,6 +276,18 @@ fn fieldKind(ctx: *ExprCtx, cls: *const ir.Class, name: []const u8) @TypeOf(@as(
 /// Phase A: literals, comparisons, and/or/not, string concat `&`,
 /// arithmetic, self/locals, `.size`, `.includes(e)`, null checks,
 /// property reads on self (tx.get).
+/// True when the token at `at` sits at bracket-depth 0 (not inside a
+/// []/() group): operators inside slices/call args are NOT binary
+/// split points (time[1:pos - 1] must not split on the minus).
+fn depthZeroAt(toks: []const Tok, at: usize) bool {
+    var d: usize = 0;
+    for (toks[0..at]) |t| {
+        if (t.kind == .op and (std.mem.eql(u8, t.text, "[") or std.mem.eql(u8, t.text, "("))) d += 1;
+        if (t.kind == .op and (std.mem.eql(u8, t.text, "]") or std.mem.eql(u8, t.text, ")"))) d -|= 1;
+    }
+    return d == 0;
+}
+
 fn translateExpr(ctx: *ExprCtx, toks: []const Tok, depth: usize) XExpr {
     if (depth > 32) return failExpr(ctx, "expr too deep");
     if (toks.len == 0) return failExpr(ctx, "empty expr");
@@ -292,7 +304,7 @@ fn translateExpr(ctx: *ExprCtx, toks: []const Tok, depth: usize) XExpr {
         var i: usize = toks.len;
         while (i > 0) : (i -= 1) {
             const t = toks[i - 1];
-            if (t.kind == .ident and (std.mem.eql(u8, t.text, "and") or std.mem.eql(u8, t.text, "or"))) {
+            if (t.kind == .ident and (std.mem.eql(u8, t.text, "and") or std.mem.eql(u8, t.text, "or")) and depthZeroAt(toks, i - 1)) {
                 const l = translateExpr(ctx, toks[0 .. i - 1], depth + 1);
                 const r = translateExpr(ctx, toks[i..], depth + 1);
                 if (l.kind == .unknown) return l;
@@ -307,7 +319,7 @@ fn translateExpr(ctx: *ExprCtx, toks: []const Tok, depth: usize) XExpr {
         var i: usize = toks.len;
         while (i > 0) : (i -= 1) {
             const t = toks[i - 1];
-            if (t.kind == .op and (std.mem.eql(u8, t.text, "=") or std.mem.eql(u8, t.text, "<>"))) {
+            if (t.kind == .op and (std.mem.eql(u8, t.text, "=") or std.mem.eql(u8, t.text, "<>")) and depthZeroAt(toks, i - 1)) {
                 const l = translateExpr(ctx, toks[0 .. i - 1], depth + 1);
                 const r = translateExpr(ctx, toks[i..], depth + 1);
                 if (l.kind == .unknown) return l;
@@ -363,7 +375,7 @@ fn translateExpr(ctx: *ExprCtx, toks: []const Tok, depth: usize) XExpr {
         while (i > 0) : (i -= 1) {
             const t = toks[i - 1];
             if (t.kind == .op and (std.mem.eql(u8, t.text, "<") or std.mem.eql(u8, t.text, "<=") or
-                std.mem.eql(u8, t.text, ">") or std.mem.eql(u8, t.text, ">=")))
+                std.mem.eql(u8, t.text, ">") or std.mem.eql(u8, t.text, ">=")) and depthZeroAt(toks, i - 1))
             {
                 const l = translateExpr(ctx, toks[0 .. i - 1], depth + 1);
                 const r = translateExpr(ctx, toks[i..], depth + 1);
@@ -383,7 +395,7 @@ fn translateExpr(ctx: *ExprCtx, toks: []const Tok, depth: usize) XExpr {
     {
         var i: usize = toks.len;
         while (i > 0) : (i -= 1) {
-            if (toks[i - 1].kind == .op and std.mem.eql(u8, toks[i - 1].text, "&")) {
+            if (toks[i - 1].kind == .op and std.mem.eql(u8, toks[i - 1].text, "&") and depthZeroAt(toks, i - 1)) {
                 const l = translateExpr(ctx, toks[0 .. i - 1], depth + 1);
                 const r = translateExpr(ctx, toks[i..], depth + 1);
                 if (l.kind == .unknown) return l;
@@ -409,7 +421,7 @@ fn translateExpr(ctx: *ExprCtx, toks: []const Tok, depth: usize) XExpr {
         var i: usize = toks.len;
         while (i > 0) : (i -= 1) {
             const t = toks[i - 1];
-            if (t.kind == .op and (std.mem.eql(u8, t.text, "+") or std.mem.eql(u8, t.text, "-")) and i - 1 > 0) {
+            if (t.kind == .op and (std.mem.eql(u8, t.text, "+") or std.mem.eql(u8, t.text, "-")) and i - 1 > 0 and depthZeroAt(toks, i - 1)) {
                 const l = translateExpr(ctx, toks[0 .. i - 1], depth + 1);
                 const r = translateExpr(ctx, toks[i..], depth + 1);
                 if (l.kind == .unknown) return l;
@@ -431,7 +443,7 @@ fn translateExpr(ctx: *ExprCtx, toks: []const Tok, depth: usize) XExpr {
             const t = toks[i - 1];
             const is_mul = t.kind == .op and (std.mem.eql(u8, t.text, "*") or std.mem.eql(u8, t.text, "/"));
             const is_mod = t.kind == .ident and std.mem.eql(u8, t.text, "mod");
-            if ((is_mul or is_mod) and i - 1 > 0) {
+            if ((is_mul or is_mod) and i - 1 > 0 and depthZeroAt(toks, i - 1)) {
                 const l = translateExpr(ctx, toks[0 .. i - 1], depth + 1);
                 const r = translateExpr(ctx, toks[i..], depth + 1);
                 if (l.kind == .unknown) return l;
@@ -544,7 +556,7 @@ fn translatePrimary(ctx: *ExprCtx, toks: []const Tok) XExpr {
         // BEFORE the domain role — the controller is not a domain class)
         if (ctx.a.controller.len > 0 and std.mem.eql(u8, w, ctx.a.controller)) {
             if (toks.len == 3) return .{ .zig = "try models.ensureRoot(tx)", .kind = .ref };
-            return chainTail(ctx, "try models.ensureRoot(tx)", ctx.a.classByName("Root") orelse return failExpr(ctx, "no Root class"), toks[3..]);
+            return chainTail(ctx, "try models.ensureRoot(tx)", ctx.a.classByName("Root") orelse return failExpr(ctx, "no Root class"), toks[4..]);
         }
         if (ctx.a.roleOf(c) != .domain) return failExpr(ctx, "firstInstance of non-domain");
         const getter = std.fmt.allocPrint(ctx.alloc, "try models.get{s}(tx)", .{w}) catch return failExpr(ctx, "oom");
@@ -553,7 +565,7 @@ fn translatePrimary(ctx: *ExprCtx, toks: []const Tok) XExpr {
             return .{ .zig = getter, .kind = .ref_opt };
         }
         const unwrapped = std.fmt.allocPrint(ctx.alloc, "({s} orelse return error.JadeNull)", .{getter}) catch return failExpr(ctx, "oom");
-        return chainTail(ctx, unwrapped, c, toks[3..]);
+        return chainTail(ctx, unwrapped, c, toks[4..]);
     }
 
     // Cls.CONST → the generated class-prefixed const (base must BE a
@@ -756,11 +768,11 @@ fn translatePrimary(ctx: *ExprCtx, toks: []const Tok) XExpr {
 /// Ops on an Array-class PARAM (a zom SeqRef): clear/size/at/add.
 fn arraySeqOp(ctx: *ExprCtx, base: []const u8, arr_cls: *const ir.Class, rest: []const Tok) XExpr {
     _ = arr_cls;
-    if (rest.len < 2 or rest[0].kind != .op or !std.mem.eql(u8, rest[0].text, "."))
+    if (rest.len < 1 or rest[0].kind != .ident)
         return failExpr(ctx, "bad array-param chain");
-    const op = if (rest.len >= 2 and rest[1].kind == .ident) rest[1].text else "";
+    const op = rest[0].text;
     // paren-less property forms
-    if (rest.len == 2) {
+    if (rest.len == 1) {
         if (std.mem.eql(u8, op, "clear") or std.mem.eql(u8, op, "purge")) {
             return .{ .zig = std.fmt.allocPrint(ctx.alloc, "try xlateSeqClear(tx, {s})", .{base}) catch return failExpr(ctx, "oom"), .kind = .value };
         }
@@ -769,10 +781,10 @@ fn arraySeqOp(ctx: *ExprCtx, base: []const u8, arr_cls: *const ir.Class, rest: [
         }
     }
     // call forms: op(args)
-    if (rest.len >= 4 and rest[2].kind == .op and std.mem.eql(u8, rest[2].text, "(")) {
-        const close = matchParen(rest[2..]) orelse return failExpr(ctx, "unbalanced array op");
-        if (2 + close + 1 != rest.len) return failExpr(ctx, "trailing tokens after array op");
-        const args = argList(ctx, rest[3 .. 2 + close]);
+    if (rest.len >= 3 and rest[1].kind == .op and std.mem.eql(u8, rest[1].text, "(")) {
+        const close = matchParen(rest[1..]) orelse return failExpr(ctx, "unbalanced array op");
+        if (1 + close + 1 != rest.len) return failExpr(ctx, "trailing tokens after array op");
+        const args = argList(ctx, rest[2 .. 1 + close]);
         if (std.mem.eql(u8, op, "clear") or std.mem.eql(u8, op, "purge")) {
             if (args.len != 0) return failExpr(ctx, "clear arity");
             return .{ .zig = std.fmt.allocPrint(ctx.alloc, "try xlateSeqClear(tx, {s})", .{base}) catch return failExpr(ctx, "oom"), .kind = .value };
@@ -804,10 +816,10 @@ fn arraySeqOp(ctx: *ExprCtx, base: []const u8, arr_cls: *const ir.Class, rest: [
 /// Ops on a transient array LOCAL (XlateArr prelude wrapper).
 fn arrayArrOp(ctx: *ExprCtx, base: []const u8, arr_cls: *const ir.Class, rest: []const Tok) XExpr {
     _ = arr_cls;
-    if (rest.len < 2 or rest[0].kind != .op or !std.mem.eql(u8, rest[0].text, "."))
+    if (rest.len < 1 or rest[0].kind != .ident)
         return failExpr(ctx, "bad array-local chain");
-    const op = if (rest[1].kind == .ident) rest[1].text else "";
-    if (rest.len == 2) {
+    const op = rest[0].text;
+    if (rest.len == 1) {
         if (std.mem.eql(u8, op, "clear")) {
             return .{ .zig = std.fmt.allocPrint(ctx.alloc, "{s}.clear()", .{base}) catch return failExpr(ctx, "oom"), .kind = .value };
         }
@@ -815,10 +827,10 @@ fn arrayArrOp(ctx: *ExprCtx, base: []const u8, arr_cls: *const ir.Class, rest: [
             return .{ .zig = std.fmt.allocPrint(ctx.alloc, "{s}.size()", .{base}) catch return failExpr(ctx, "oom"), .kind = .int };
         }
     }
-    if (rest.len >= 4 and rest[2].kind == .op and std.mem.eql(u8, rest[2].text, "(")) {
-        const close = matchParen(rest[2..]) orelse return failExpr(ctx, "unbalanced array-local op");
-        if (2 + close + 1 != rest.len) return failExpr(ctx, "trailing tokens after array-local op");
-        const args = argList(ctx, rest[3 .. 2 + close]);
+    if (rest.len >= 3 and rest[1].kind == .op and std.mem.eql(u8, rest[1].text, "(")) {
+        const close = matchParen(rest[1..]) orelse return failExpr(ctx, "unbalanced array-local op");
+        if (1 + close + 1 != rest.len) return failExpr(ctx, "trailing tokens after array-local op");
+        const args = argList(ctx, rest[2 .. 1 + close]);
         if (std.mem.eql(u8, op, "clear")) {
             if (args.len != 0) return failExpr(ctx, "clear arity");
             return .{ .zig = std.fmt.allocPrint(ctx.alloc, "{s}.clear()", .{base}) catch return failExpr(ctx, "oom"), .kind = .value };
@@ -840,7 +852,7 @@ fn arrayArrOp(ctx: *ExprCtx, base: []const u8, arr_cls: *const ir.Class, rest: [
             // x.copy(dst) — JADE Array.copy(dst): x is itself a
             // transient array local here (seq→arr copies go through
             // the chainTail path) — append x's elements into dst
-            const raw = rest[3 .. 2 + close];
+            const raw = rest[2 .. 1 + close];
             if (raw.len != 1 or raw[0].kind != .ident) return failExpr(ctx, "copy arity");
             if (!isArrayLocal(ctx, raw[0].text)) return failExpr(ctx, "copy target not an array local");
             return .{ .zig = std.fmt.allocPrint(ctx.alloc, "try {s}.copyFromArr(alloc, &{s})", .{ raw[0].text, base }) catch return failExpr(ctx, "oom"), .kind = .value };
@@ -1170,7 +1182,7 @@ fn chainTail(ctx: *ExprCtx, owner_zig: []const u8, owner_cls: *const ir.Class, r
         // seq.copy(arr) — JADE Array.copy(dst): append every member
         // of this collection into the transient array local
         if (std.mem.eql(u8, op_name, "copy")) {
-            const raw = rest[4 .. 3 + close];
+            const raw = rest[2 .. 1 + close];
             if (raw.len != 1 or raw[0].kind != .ident) return failExpr(ctx, "copy arity");
             if (!isArrayLocal(ctx, raw[0].text)) return failExpr(ctx, "copy target not an array local");
             if (dictAccessor(ctx.alloc, ctx.a, owner_cls, seg_name)) |acc| {
