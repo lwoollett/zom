@@ -133,12 +133,9 @@ test "scaffold routes from mini.scm match pinned table" {
     // The mini fixture registers 6 routes (VIEW /, POST /content-submit
     // added at the P2 scaffold landing; the pre-existing RouteHome/
     // RouteUser/live entries). VIEW maps to GET.
-    try std.testing.expect(std.mem.indexOf(u8, text,
-        ".{ .method = \"GET\", .path = \"/\", .handler = \"LoginViewRoute\" },") != null);
-    try std.testing.expect(std.mem.indexOf(u8, text,
-        ".{ .method = \"POST\", .path = \"/content-submit\", .handler = \"ContentSubmitRoute\" },") != null);
-    try std.testing.expect(std.mem.indexOf(u8, text,
-        ".{ .method = \"GET\", .path = \"/user\", .handler = \"RouteUser\" },") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, ".{ .method = \"GET\", .path = \"/\", .handler = \"LoginViewRoute\" },") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, ".{ .method = \"POST\", .path = \"/content-submit\", .handler = \"ContentSubmitRoute\" },") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, ".{ .method = \"GET\", .path = \"/user\", .handler = \"RouteUser\" },") != null);
 }
 
 test "xlate: mini toggleWatching honest pin (member-key dict)" {
@@ -291,4 +288,127 @@ test "emitted models compile and run against zom" {
         const got = try models.userByUsername(&tx, root, "luke");
         try std.testing.expect(got != null);
     }
+}
+
+// --- TAF transaction agents (Phase E): TA hook params as prelude structs ---
+
+const taf_mini_src =
+    \\jadeVersionNumber "25.0.01";
+    \\schemaDefinition
+    \\TafMini subschemaOf RootSchema completeDefinition;
+    \\localeDefinitions
+    \\    5129 "English (New Zealand)" schemaDefaultLocale;
+    \\typeHeaders
+    \\    TafMini subclassOf RootSchemaApp transient, sharedTransientAllowed, transientAllowed, subclassSharedTransientAllowed, subclassTransientAllowed;
+    \\    Controllers subclassOf Object;
+    \\    TAFPersistentTA subclassOf TAFTransient transient;
+    \\    AlbumTA subclassOf TAFPersistentTA transient;
+    \\    Items subclassOf Object;
+    \\    User subclassOf Items;
+    \\    TAFPersistent subclassOf TAFObject abstract;
+    \\    Album subclassOf TAFPersistent;
+    \\typeDefinitions
+    \\    Object completeDefinition
+    \\    (
+    \\    )
+    \\    RootSchemaApp completeDefinition
+    \\    (
+    \\    )
+    \\    TafMini completeDefinition
+    \\    (
+    \\    )
+    \\    TAFPersistentTA completeDefinition
+    \\    (
+    \\    attributeDefinitions
+    \\        guid:                          String[39];
+    \\    )
+    \\    AlbumTA completeDefinition
+    \\    (
+    \\    attributeDefinitions
+    \\        name:                         StringUtf8[100];
+    \\    referenceDefinitions
+    \\        user:                          User ;
+    \\    )
+    \\    User completeDefinition
+    \\    (
+    \\    attributeDefinitions
+    \\        email:                        StringUtf8[100];
+    \\    )
+    \\    Album completeDefinition
+    \\    (
+    \\    attributeDefinitions
+    \\        title:                        StringUtf8[100];
+    \\    referenceDefinitions
+    \\        myUser:                       User ;
+    \\    jadeMethodDefinitions
+    \\        onCreate(pTA: AlbumTA) updating;
+    \\    )
+    \\typeSources
+    \\    Album (
+    \\    jadeMethodSources
+    \\onCreate
+    \\{
+    \\onCreate(pTA: AlbumTA) updating;
+    \\vars
+    \\begin
+    \\    inheritMethod(pTA);
+    \\    title := pTA.name;
+    \\    myUser := pTA.user;
+    \\end;
+    \\}
+    \\)
+    \\
+;
+
+test "xlate: TAF hook params translate as prelude-struct field copies" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var schema = try parse.parse(alloc, "tafmini.scm", taf_mini_src);
+    var analysis = try map.analyze(alloc, &schema);
+    // role classification: AlbumTA is TRANSIENT (prelude-struct
+    // territory), Album survives the TAF rescue as domain
+    try std.testing.expect(analysis.roleOf(analysis.classByName("AlbumTA").?) == .transient);
+    try std.testing.expect(analysis.roleOf(analysis.classByName("Album").?) == .domain);
+
+    const album = analysis.classByName("Album").?;
+    var m: ir.Method = .{ .name = "onCreate", .params = &.{
+        .{ .name = "pTA", .jade_type = "AlbumTA" },
+    }, .updating = true };
+    var body: []const u8 = "";
+    for (schema.sources) |src| {
+        if (std.mem.eql(u8, src.class, "Album") and std.mem.eql(u8, src.method, "onCreate")) body = src.body;
+    }
+    try std.testing.expect(body.len > 0);
+    const x = try xlate.translateMethod(alloc, &analysis, album, &m, body);
+    // inheritMethod no-ops (TAF chain base is framework state);
+    // implicit self-field writes copy TA struct fields verbatim
+    try std.testing.expect(x.full());
+    try std.testing.expect(std.mem.indexOf(u8, x.body, "// JADE inheritMethod — TAF chain base is framework state (no-op)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, x.body, "try tx.set(self, .title, pTA.name);") != null);
+    try std.testing.expect(std.mem.indexOf(u8, x.body, "try tx.set(self, .user, pTA.user);") != null);
+    try std.testing.expect(std.mem.indexOf(u8, x.body, "TODO(xlate:") == null);
+}
+
+test "scaffold: TA hook params materialize as prelude structs" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var schema = try parse.parse(alloc, "tafmini.scm", taf_mini_src);
+    var analysis = try map.analyze(alloc, &schema);
+    const files = try scaffold.emitApp(alloc, &analysis, "taf-mini");
+    var engine: []const u8 = "";
+    for (files) |f| {
+        if (std.mem.endsWith(u8, f.path, "engine_stubs.generated.zig")) engine = f.body;
+    }
+    try std.testing.expect(engine.len > 0);
+    // the struct: scalar attrs + domain refs, VERBATIM JADE field names
+    try std.testing.expect(std.mem.indexOf(u8, engine, "pub const AlbumTA = struct {") != null);
+    try std.testing.expect(std.mem.indexOf(u8, engine, "name: []const u8 = \"\",") != null);
+    try std.testing.expect(std.mem.indexOf(u8, engine, "user: ?Ref(models.User) = null,") != null);
+    // the hook signature carries the struct BY VALUE
+    try std.testing.expect(std.mem.indexOf(u8, engine, "pTA: AlbumTA)") != null);
+    // param-driven only: TAFPersistentTA (no hook param of this type
+    // in this schema) must NOT materialize
+    try std.testing.expect(std.mem.indexOf(u8, engine, "pub const TAFPersistentTA") == null);
 }

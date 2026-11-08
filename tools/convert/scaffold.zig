@@ -35,6 +35,12 @@ fn zigType(a: *map.Analysis, tn: []const u8) []const u8 {
             const p = std.fmt.allocPrint(a.alloc, "zom.SeqRef(models.{s})", .{c.elem_class}) catch return "[]const u8";
             return p;
         }
+        // TAF transaction agents + transient hook-param classes: the
+        // prelude STRUCTS (emitTaStructs), by value. Only PARAM types
+        // get structs — locals of these classes keep hand-shape TODOs.
+        if (a.roleOf(c) == .taf or a.roleOf(c) == .transient) {
+            return tn;
+        }
     }
     if (std.mem.eql(u8, tn, "String") or std.mem.eql(u8, tn, "StringUtf8")) return "[]const u8";
     if (std.mem.eql(u8, tn, "Integer") or std.mem.eql(u8, tn, "Integer64")) return "i64";
@@ -141,6 +147,7 @@ fn emitEngineStubs(alloc: std.mem.Allocator, a: *map.Analysis) ![]u8 {
         try w.p("// (the schema declares no domain methods)\n", .{});
         return w.buf.toOwnedSlice(alloc);
     }
+    try emitTaStructs(&w, alloc, a, methods);
     for (methods) |mr| {
         const m = mr.method;
         const c = mr.class;
@@ -260,6 +267,96 @@ fn emitEngineStubs(alloc: std.mem.Allocator, a: *map.Analysis) ![]u8 {
         try w.p("}}\n\n", .{});
     }
     return w.buf.toOwnedSlice(alloc);
+}
+
+/// TAF transaction-agent structs (plan: method-body-translation —
+/// the jadestudio TAF hooks). TA classes are TRANSIENT framework
+/// carriers typed as hook params (`onCreate(pTA: PhotoTA)`); they
+/// materialize here as plain structs — NOT zom objects (nothing
+/// persisted, no relationships). Field names are the VERBATIM JADE
+/// names (myUser, first_name) so `pTA.myUser` reads translate
+/// verbatim. Framework state on TAFPersistentTA (guid, editions,
+/// error arrays) is deliberately NOT modeled: domain hooks never
+/// touch it — zom transactions subsume it (the TAF rescue mapping).
+fn emitTaStructs(w: *W, alloc: std.mem.Allocator, a: *map.Analysis, methods: []const MethodRef) !void {
+    var emitted: std.ArrayListUnmanaged([]const u8) = .empty;
+    for (methods) |mr| {
+        for (mr.method.params) |prm| {
+            const c = a.classByName(prm.jade_type) orelse continue;
+            const role = a.roleOf(c);
+            if (role != .taf and role != .transient) continue;
+            var dup = false;
+            for (emitted.items) |x| {
+                if (std.mem.eql(u8, x, c.name)) dup = true;
+            }
+            if (dup) continue;
+            try emitted.append(alloc, c.name);
+        }
+    }
+    if (emitted.items.len == 0) return;
+    try w.p("// --- TAF transaction-agent structs (hook params; verbatim field names) ---\n\n", .{});
+    for (emitted.items) |name| {
+        const c = a.classByName(name).?;
+        if (c.attrs.len == 0 and c.refs.len == 0) {
+            try w.p("pub const {s} = struct {{}}; // framework carrier — state not modeled\n\n", .{name});
+            continue;
+        }
+        try w.p("pub const {s} = struct {{\n", .{name});
+        for (c.attrs) |at| {
+            const ft = structFieldType(at.type_name) orelse {
+                // class-typed attrs (framework wrappers like Integer)
+                // and glue types stay OUT — reads are honest TODOs
+                try w.p("    // {s}: {s} — not modeled (framework/glue type)\n", .{ at.name, at.type_name });
+                continue;
+            };
+            try w.p("    {s}: {s} = {s},\n", .{ at.name, ft, structDefault(ft) });
+        }
+        for (c.refs) |rr| {
+            const rt = a.classByName(rr.target);
+            if (rt != null and a.roleOf(rt.?) == .domain) {
+                try w.p("    {s}: ?Ref(models.{s}) = null,\n", .{ rr.name, rr.target });
+            } else if (rt != null and (a.roleOf(rt.?) == .taf or a.roleOf(rt.?) == .transient) and
+                containsName(emitted.items, rr.target))
+            {
+                // another materialized TA struct (must be in `emitted` —
+                // the gate caught a bare TAFPersistent target once)
+                try w.p("    {s}: ?{s} = null,\n", .{ rr.name, rr.target });
+            } else {
+                try w.p("    // {s}: {s} — not modeled (framework/non-domain target)\n", .{ rr.name, rr.target });
+            }
+        }
+        try w.p("}};\n\n", .{});
+    }
+}
+
+/// TA-struct attr types: SCALARS ONLY (by design — a class-typed
+/// attr on a TA is framework state; refs go through the refs loop).
+fn structFieldType(tn: []const u8) ?[]const u8 {
+    if (std.mem.eql(u8, tn, "String") or std.mem.eql(u8, tn, "StringUtf8") or
+        std.mem.eql(u8, tn, "Binary")) return "[]const u8";
+    if (std.mem.eql(u8, tn, "Integer") or std.mem.eql(u8, tn, "Integer64")) return "i64";
+    if (std.mem.eql(u8, tn, "Boolean")) return "bool";
+    if (std.mem.eql(u8, tn, "Real")) return "f64";
+    if (std.mem.eql(u8, tn, "Date")) return "zom.Date";
+    if (std.mem.eql(u8, tn, "Time")) return "zom.Time";
+    if (std.mem.eql(u8, tn, "TimeStamp")) return "zom.TimeStamp";
+    if (std.mem.eql(u8, tn, "Decimal")) return "zom.Decimal";
+    return null;
+}
+
+fn containsName(names: []const []const u8, name: []const u8) bool {
+    for (names) |x| {
+        if (std.mem.eql(u8, x, name)) return true;
+    }
+    return false;
+}
+
+fn structDefault(zig: []const u8) []const u8 {
+    if (std.mem.eql(u8, zig, "[]const u8")) return "\"\"";
+    if (std.mem.eql(u8, zig, "i64")) return "0";
+    if (std.mem.eql(u8, zig, "bool")) return "false";
+    if (std.mem.eql(u8, zig, "f64")) return "0";
+    return ".{}";
 }
 
 fn emitMain(alloc: std.mem.Allocator, a: *map.Analysis, app_name: []const u8) ![]u8 {

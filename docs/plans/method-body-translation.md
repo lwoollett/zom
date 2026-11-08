@@ -11,7 +11,8 @@ models, replacing the P2 TODO stubs.
 | **A** | expression core, assignment, if/else, literals, self-field access | **DELIVERED** (`75f7304`) |
 | **B** | create/constructor resolution, dict membership, singletons, foreach | **DELIVERED** (`75f7304`, `6e29a7d`) |
 | **C** | method-call dispatch, loops, iterator protocol, delete, switch | **DELIVERED** (`7fe68f1`) |
-| **D** | corpus coverage gate | **DONE for the convertible corpus** — jvsummit 74%, anylist 77%, dealer 74% (target ≥70%), zero failed compiles; jadestudio 29% (see below) |
+| **D** | corpus coverage gate | **DONE for the convertible corpus** — jvsummit 74%, anylist 77%, dealer 74% (target ≥70%), zero failed compiles; jadestudio 29% (then) |
+| **E** | TAF hook params as prelude structs (`inheritMethod`, implicit self-field writes), ref-field method dispatch (`self.myFelt.bet(...)`) | **DELIVERED** — jadestudio 29→82%, dealer 74→76% |
 
 **The compile gate is real and green**: scaffolded `main.zig` and
 `tests.zig` reference every engine fn (a comptime walk of the module's
@@ -27,17 +28,25 @@ passes `zig build test`.
 | --- | --- | --- | --- | --- |
 | JVSummit | 152 | 113 | **74%** | 8/21 |
 | AnyList | 116 | 90 | **77%** | 15/25 |
-| Dealer | 597 | 443 | **74%** | 23/62 |
-| JadeStudio (merged) | 34 | 10 | 29% | 0/9 |
+| Dealer | 597 | 459 | **76%** | 34/62 |
+| JadeStudio (merged) | 34 | 28 | **82%** | 5/9 |
 
-**Jadestudio is a documented exception**: its untranslated residue is
-almost entirely the TAF constructor lifecycle (`onCreate`/
-`setCommonProperties` over `TAFPersistentTA`/`AlbumTA` params). The TA
-classes carry no attrs in the IR (`pTA.guid` is framework state the
-schema never declares), so translating them means reinventing TAF —
-which the plan's non-goals exclude permanently. Its domain statements
-(the null-lock sets, `getFirstPhotoGuid`-style reads) translate or
-TODO honestly.
+**Jadestudio's TAF hooks translate (Phase E)**: the TA classes
+(`AlbumTA`/`PhotoTA`/`UserTA`, role `.transient`) materialize as
+plain Zig STRUCTS in the engine prelude (scaffold `emitTaStructs`:
+param-driven, scalar attrs + domain refs, VERBATIM field names;
+framework state on `TAFPersistentTA` deliberately unmodeled), hook
+params carry them by value, `inheritMethod` no-ops (the TAF chain
+base is framework state zom subsumes), and implicit self-field
+writes (`email := pTA.email`) emit `tx.set(self, ...)`. What remains
+honestly TODO on jadestudio: `pTA.photo.base64Encode` (scalar-method
+chain), `app.*` route glue, and `photos.size`/`photos.at(i)` on
+owned-seq fields (getFirstPhotoGuid). **The TAF orchestration engine
+(~70 methods: doCreate/persistEntity/lockForCreate/checkEdition)
+stays a permanent non-goal** — the controllers' `create XTA →
+persistEntity` blocks map to direct `tx.create` route glue (the hand
+port's shape), and zom's transactions/conflicts subsume the
+framework's job.
 
 ### What Phase C delivered (and the bugs the real gate flushed)
 
@@ -149,5 +158,8 @@ emitted bodies had never compiled. The fixes, all in `7fe68f1`:
 
 - Where-filtered foreach (`foreach x in dict where pred`), transient
   Array locals (`create arr transient`), member-key dict iterators
-  (anylist's activity feeds), scalar-method calls (`reversePos`),
-  `Orb@`/route glue, jadestudio's TAF lifecycle (permanent non-goal).
+  (anylist's activity feeds), scalar-method calls (`reversePos`,
+  `base64Encode`), `Orb@`/route glue, JADE timer framework calls
+  (`beginTimer`/`endTimer`), foreach over nested-ref collections
+  (`self.myFelt.seats`), `.size`/`.at(i)` on owned-seq fields, and
+  jadestudio's TAF orchestration engine (permanent non-goal, above).

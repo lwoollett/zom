@@ -292,7 +292,7 @@ fn translateExpr(ctx: *ExprCtx, toks: []const Tok, depth: usize) XExpr {
             }
         }
     }
-            // comparison E (= <>) — non-associative
+    // comparison E (= <>) — non-associative
     {
         var i: usize = toks.len;
         while (i > 0) : (i -= 1) {
@@ -546,6 +546,7 @@ fn translatePrimary(ctx: *ExprCtx, toks: []const Tok) XExpr {
             if (!localIsReadable(ctx, w, ty)) return failExpr(ctx, "read of unsupported-type local");
             if (ctx.a.classByName(ty)) |c| {
                 if (ctx.a.roleOf(c) == .domain and !ctx.isParam(w)) return .{ .zig = w, .kind = .opt };
+                if (isTaStructClass(ctx, c) and ctx.isParam(w)) return .{ .zig = w, .kind = .value };
             }
             if (ctx.paramIsIoScalar(w)) return .{ .zig = std.fmt.allocPrint(ctx.alloc, "{s}.*", .{w}) catch return failExpr(ctx, "oom"), .kind = .ref };
             return .{ .zig = w, .kind = scalarKind(ty) };
@@ -633,6 +634,11 @@ fn translatePrimary(ctx: *ExprCtx, toks: []const Tok) XExpr {
             owner_cls = c;
         } else if (c != null and ctx.a.roleOf(c.?) == .array) {
             return failExpr(ctx, "array-typed local (hand-chosen shape)");
+        } else if (c != null and isTaStructClass(ctx, c.?) and ctx.isParam(base)) {
+            // TA hook params (TAF transaction agents): prelude
+            // STRUCTS by value — member reads are plain field access
+            owner_zig = base;
+            owner_cls = c;
         } else {
             // scalar local with a conversion suffix (`x.String`) or a
             // method — resolve through chainScalar
@@ -680,7 +686,7 @@ fn iteratorCall(ctx: *ExprCtx, name: []const u8, rest: []const Tok) XExpr {
     const close = matchParen(rest[1..]) orelse return failExpr(ctx, "unbalanced iterator call");
     if (1 + close + 1 != rest.len) return failExpr(ctx, "trailing tokens after iterator call");
     const args = argList(ctx, rest[2..close]);
-            if (std.mem.eql(u8, op, "next") or std.mem.eql(u8, op, "back")) {
+    if (std.mem.eql(u8, op, "next") or std.mem.eql(u8, op, "back")) {
         if (args.len != 1 or (args[0].kind != .ref and args[0].kind != .opt)) return failExpr(ctx, "iterator next/back needs an out ref");
         const m = if (std.mem.eql(u8, op, "next")) "next" else "back";
         // boolean expr that also assigns the element into the out var
@@ -707,6 +713,27 @@ fn chainTail(ctx: *ExprCtx, owner_zig: []const u8, owner_cls: *const ir.Class, r
     const seg = rest[0];
     if (seg.kind != .ident) return failExpr(ctx, "bad chain segment");
     const seg_name = seg.text;
+
+    // TA-struct owner (TAF hook params — scaffold emitTaStructs):
+    // fields are plain struct members with VERBATIM JADE names — no
+    // tx.get, nothing persisted. Only plain field reads are covered;
+    // method chains on TA fields (base64Encode) are honest TODOs.
+    if (isTaStructClass(ctx, owner_cls)) {
+        if (rest.len == 1) {
+            for (owner_cls.attrs) |at| {
+                if (!std.mem.eql(u8, at.name, seg_name)) continue;
+                const z = std.fmt.allocPrint(ctx.alloc, "{s}.{s}", .{ owner_zig, seg_name }) catch return failExpr(ctx, "oom");
+                return .{ .zig = z, .kind = taAttrKind(at.type_name) };
+            }
+            for (owner_cls.refs) |rr| {
+                if (!std.mem.eql(u8, rr.name, seg_name)) continue;
+                const z = std.fmt.allocPrint(ctx.alloc, "{s}.{s}", .{ owner_zig, seg_name }) catch return failExpr(ctx, "oom");
+                return .{ .zig = z, .kind = .ref_opt };
+            }
+            return failExpr(ctx, "unknown TA field");
+        }
+        return failExpr(ctx, "method on TA field (framework glue)");
+    }
 
     // plain field read: self.f  (rest.len == 1)
     if (rest.len == 1) {
@@ -876,7 +903,12 @@ fn chainTail(ctx: *ExprCtx, owner_zig: []const u8, owner_cls: *const ir.Class, r
             }
             return failExpr(ctx, "membership on non-collection field");
         }
-        return failExpr(ctx, "chain method call (Phase C)");
+        // Not a collection op or collection-dispatched method: when
+        // the segment is a REF field the method may dispatch on its
+        // TARGET class (`self.myFelt.bet(player, amount)`) — fall
+        // through to the nested-chain path at the bottom instead of
+        // failing here.
+        if (!fieldExists(ctx, owner_cls, seg_name)) return failExpr(ctx, "chain method call (Phase C)");
     }
 
     // direct call suffix: seg(args)
@@ -1148,7 +1180,7 @@ fn translateCreate(ctx: *ExprCtx, toks: []const Tok) XExpr {
     const mapping = createParamFields(ctx, cls) orelse return failExpr(ctx, "no create-body mapping for Cls (fill by hand)");
     if (mapping.len != args.len) return failExpr(ctx, "create arg count mismatch");
 
-        var fields: std.ArrayListUnmanaged(u8) = .empty;
+    var fields: std.ArrayListUnmanaged(u8) = .empty;
     for (mapping, args, 0..) |f, arg, i| {
         if (arg.kind == .unknown) return arg;
         // the create body's `self.x := p` names the SCHEMA field —
@@ -1404,6 +1436,23 @@ fn translateStmt(ctx: *ExprCtx, loopvars: *std.ArrayListUnmanaged(Local), line_i
                     // var decl (Iterator locals emit none)
                     try ctx.iters.append(alloc, name);
                     try out.print(alloc, "    var {s} = {s};\n", .{ name, val.zig });
+                    return true;
+                }
+                // implicit self-field write (`email := ...` — JADE
+                // drops the `self.`): not a local/loopvar, but a field
+                // of the enclosing class
+                if (val.kind != .unknown and ctx.localType(name) == null and
+                    ctx.isLoopVar(name) == null and fieldExists(ctx, ctx.cls, name))
+                {
+                    if (std.mem.eql(u8, val.zig, "null") and !fieldIsRef(ctx, ctx.cls, name)) {
+                        try todoLine(alloc, out, line, "null into non-optional field");
+                        return false;
+                    }
+                    const fname = zigFieldName(ctx, ctx.cls, name) orelse {
+                        try todoLine(alloc, out, line, "ref skipped in emission (reach via inverse)");
+                        return false;
+                    };
+                    try out.print(alloc, "    try tx.set(self, .{s}, {s});\n", .{ fname, val.zig });
                     return true;
                 }
                 if (val.kind != .unknown and localIsWritable(ctx, name)) {
@@ -1718,6 +1767,14 @@ fn translateStmt(ctx: *ExprCtx, loopvars: *std.ArrayListUnmanaged(Local), line_i
                 return true;
             }
         }
+        if (std.mem.eql(u8, w0, "inheritMethod")) {
+            // JADE super-call. TAF hook chains bottom out at
+            // TAFPersistentTA's onCreate — pure framework state
+            // (guid/locking/editions) zom subsumes; no-op. A DOMAIN
+            // parent hook would dispatch; the corpus has none.
+            try out.print(alloc, "    // JADE inheritMethod — TAF chain base is framework state (no-op)\n", .{});
+            return true;
+        }
     }
 
     // self.method(args) / self.method — dispatch to the generated
@@ -1772,36 +1829,36 @@ fn translateStmt(ctx: *ExprCtx, loopvars: *std.ArrayListUnmanaged(Local), line_i
             for (coll_toks, 0..) |t, i| {
                 if (t.kind == .ident and std.mem.eql(u8, t.text, "to") and to_at == null) to_at = i;
             }
-                if (to_at) |ta| {
-                    var hi_toks = coll_toks[ta + 1 ..];
-                    if (hi_toks.len >= 2 and hi_toks[hi_toks.len - 1].kind == .ident and std.mem.eql(u8, hi_toks[hi_toks.len - 1].text, "reversed")) {
-                        reversed = true;
-                        hi_toks = hi_toks[0 .. hi_toks.len - 1];
-                    }
-                    const lo = translateExpr(ctx, coll_toks[0..ta], 0);
-                    const hi = translateExpr(ctx, hi_toks, 0);
-                    if (lo.kind != .unknown and hi.kind != .unknown) {
-                        const wrapped = isDeclaredVar(ctx, vname);
-                        try loopvars.append(alloc, .{ .name = vname, .type_name = "Integer", .wrapped = wrapped });
-                        ctx.loopvars = loopvars.items;
-                        const ctr = std.fmt.allocPrint(alloc, "{s}__it", .{vname}) catch return failStmt(alloc, out, line, "oom");
-                        if (reversed) {
-                            if (wrapped) {
-                                try out.print(alloc, "    {{\n        var {s}: i64 = {s};\n        while ({s} >= {s}) : ({s} -= 1) {{\n            {s} = {s};\n", .{ ctr, hi.zig, ctr, lo.zig, ctr, vname, ctr });
-                            } else {
-                                try out.print(alloc, "    {{\n        var {s}: i64 = {s};\n        while ({s} >= {s}) : ({s} -= 1) {{\n            const {s} = {s};\n", .{ ctr, hi.zig, ctr, lo.zig, ctr, vname, ctr });
-                            }
-                        } else {
-                            if (wrapped) {
-                                try out.print(alloc, "    {{\n        var {s}: i64 = {s};\n        while ({s} <= {s}) : ({s} += 1) {{\n            {s} = {s};\n", .{ ctr, lo.zig, ctr, hi.zig, ctr, vname, ctr });
-                            } else {
-                                try out.print(alloc, "    {{\n        var {s}: i64 = {s};\n        while ({s} <= {s}) : ({s} += 1) {{\n            const {s} = {s};\n", .{ ctr, lo.zig, ctr, hi.zig, ctr, vname, ctr });
-                            }
-                        }
-                        try ctx.blocks.append(alloc, .{ .kind = .loop, .ok = true, .shape = .numeric });
-                        return true;
-                    }
+            if (to_at) |ta| {
+                var hi_toks = coll_toks[ta + 1 ..];
+                if (hi_toks.len >= 2 and hi_toks[hi_toks.len - 1].kind == .ident and std.mem.eql(u8, hi_toks[hi_toks.len - 1].text, "reversed")) {
+                    reversed = true;
+                    hi_toks = hi_toks[0 .. hi_toks.len - 1];
                 }
+                const lo = translateExpr(ctx, coll_toks[0..ta], 0);
+                const hi = translateExpr(ctx, hi_toks, 0);
+                if (lo.kind != .unknown and hi.kind != .unknown) {
+                    const wrapped = isDeclaredVar(ctx, vname);
+                    try loopvars.append(alloc, .{ .name = vname, .type_name = "Integer", .wrapped = wrapped });
+                    ctx.loopvars = loopvars.items;
+                    const ctr = std.fmt.allocPrint(alloc, "{s}__it", .{vname}) catch return failStmt(alloc, out, line, "oom");
+                    if (reversed) {
+                        if (wrapped) {
+                            try out.print(alloc, "    {{\n        var {s}: i64 = {s};\n        while ({s} >= {s}) : ({s} -= 1) {{\n            {s} = {s};\n", .{ ctr, hi.zig, ctr, lo.zig, ctr, vname, ctr });
+                        } else {
+                            try out.print(alloc, "    {{\n        var {s}: i64 = {s};\n        while ({s} >= {s}) : ({s} -= 1) {{\n            const {s} = {s};\n", .{ ctr, hi.zig, ctr, lo.zig, ctr, vname, ctr });
+                        }
+                    } else {
+                        if (wrapped) {
+                            try out.print(alloc, "    {{\n        var {s}: i64 = {s};\n        while ({s} <= {s}) : ({s} += 1) {{\n            {s} = {s};\n", .{ ctr, lo.zig, ctr, hi.zig, ctr, vname, ctr });
+                        } else {
+                            try out.print(alloc, "    {{\n        var {s}: i64 = {s};\n        while ({s} <= {s}) : ({s} += 1) {{\n            const {s} = {s};\n", .{ ctr, lo.zig, ctr, hi.zig, ctr, vname, ctr });
+                        }
+                    }
+                    try ctx.blocks.append(alloc, .{ .kind = .loop, .ok = true, .shape = .numeric });
+                    return true;
+                }
+            }
         }
         // Cls.instances → the all-iterator slice (plain for loop)
         if (coll_toks.len == 3 and coll_toks[0].kind == .ident and
@@ -1813,7 +1870,7 @@ fn translateStmt(ctx: *ExprCtx, loopvars: *std.ArrayListUnmanaged(Local), line_i
                 return failStmt(alloc, out, line, "instances of unknown class");
             };
             // foreach instances guard mirrors the emission predicate
-    if (ctx.a.roleOf(c) == .domain and hasRootExtent(ctx, c.name)) {
+            if (ctx.a.roleOf(c) == .domain and hasRootExtent(ctx, c.name)) {
                 const wrapped = isDeclaredVar(ctx, vname);
                 try loopvars.append(alloc, .{ .name = vname, .type_name = c.name, .wrapped = wrapped });
                 ctx.loopvars = loopvars.items;
@@ -2105,11 +2162,26 @@ fn localIsWritable(ctx: *ExprCtx, name: []const u8) bool {
 
 /// true when a local can be READ as a plain Zig value.
 fn localIsReadable(ctx: *ExprCtx, name: []const u8, ty: []const u8) bool {
-    _ = name;
     if (ctx.a.classByName(ty)) |c| {
+        if (isTaStructClass(ctx, c)) return ctx.isParam(name);
         return ctx.a.roleOf(c) == .domain or std.mem.eql(u8, ty, "Iterator");
     }
     return localSupported(ty);
+}
+
+/// A transient/TAF class materialized as a prelude struct (scaffold
+/// emitTaStructs) — TA-typed HOOK PARAMS only; locals of these classes
+/// keep hand-chosen-shape TODOs (no struct is emitted for them).
+fn isTaStructClass(ctx: *ExprCtx, c: *const ir.Class) bool {
+    const r = ctx.a.roleOf(c);
+    return r == .taf or r == .transient;
+}
+
+fn taAttrKind(tn: []const u8) @TypeOf(@as(XExpr, undefined).kind) {
+    if (std.mem.eql(u8, tn, "Integer") or std.mem.eql(u8, tn, "Integer64")) return .int;
+    if (std.mem.eql(u8, tn, "Boolean")) return .cond;
+    if (std.mem.eql(u8, tn, "String") or std.mem.eql(u8, tn, "StringUtf8") or std.mem.eql(u8, tn, "Binary")) return .str;
+    return .value;
 }
 
 /// Locals whose JADE type has no faithful Zig local shape
