@@ -685,7 +685,9 @@ fn iteratorCall(ctx: *ExprCtx, name: []const u8, rest: []const Tok) XExpr {
     const op = rest[0].text;
     const close = matchParen(rest[1..]) orelse return failExpr(ctx, "unbalanced iterator call");
     if (1 + close + 1 != rest.len) return failExpr(ctx, "trailing tokens after iterator call");
-    const args = argList(ctx, rest[2..close]);
+    // close is the offset of the matching ')' WITHIN rest[1..] — the
+    // args span rest[2 .. 1+close] (rest[2..close] dropped the last arg)
+    const args = argList(ctx, rest[2 .. 1 + close]);
     if (std.mem.eql(u8, op, "next") or std.mem.eql(u8, op, "back")) {
         if (args.len != 1 or (args[0].kind != .ref and args[0].kind != .opt)) return failExpr(ctx, "iterator next/back needs an out ref");
         const m = if (std.mem.eql(u8, op, "next")) "next" else "back";
@@ -1245,6 +1247,21 @@ fn translateStmt(ctx: *ExprCtx, loopvars: *std.ArrayListUnmanaged(Local), line_i
     if (std.mem.startsWith(u8, line, "//")) {
         try out.print(alloc, "    {s}\n", .{try sanitizeComment(alloc, line)});
         return true;
+    }
+    // inline trailing comments (`stmt; // note`) — cut at // outside
+    // string literals (the tokenizer has no comment token)
+    {
+        var cut: ?usize = null;
+        var in_str = false;
+        var k: usize = 0;
+        while (k + 1 < line.len) : (k += 1) {
+            if (line[k] == '"') in_str = !in_str;
+            if (!in_str and line[k] == '/' and line[k + 1] == '/') {
+                cut = k;
+                break;
+            }
+        }
+        if (cut) |c| line = std.mem.trimEnd(u8, line[0..c], " \t\r");
     }
     // trailing `;` is JADE statement punctuation
     if (std.mem.endsWith(u8, line, ";")) line = std.mem.trim(u8, line[0 .. line.len - 1], " \t\r");
