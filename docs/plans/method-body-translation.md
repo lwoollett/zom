@@ -26,10 +26,14 @@ passes `zig build test`.
 
 | App | Statements | Translated | Coverage | Methods fully translated |
 | --- | --- | --- | --- | --- |
-| JVSummit | 152 | 113 | **74%** | 8/21 |
-| AnyList | 116 | 90 | **77%** | 15/25 |
-| Dealer | 597 | 459 | **76%** | 34/62 |
+| JVSummit | 152 | 135 | **88%** | 14/21 |
+| AnyList | 103 | 94 | **91%** | 21/25 |
+| Dealer | 597 | 558 | **93%** | 48/62 |
 | JadeStudio (merged) | 34 | 28 | **82%** | 5/9 |
+
+(AnyList's statement total shrank 116→103: get/set MAPPING methods
+over virtual Decimal attrs are subsumed whole by the computed helpers
+and count 1/1.)
 
 **Jadestudio's TAF hooks translate (Phase E)**: the TA classes
 (`AlbumTA`/`PhotoTA`/`UserTA`, role `.transient`) materialize as
