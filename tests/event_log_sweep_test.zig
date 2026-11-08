@@ -934,6 +934,8 @@ test "event log sweep: owned collections" {
             const s1 = try tx.createSeq(Whoop);
             try tx.set(h, .items, s1);
             const s2 = try tx.createSeq(Whoop);
+            const w2 = try tx.create(Whoop, .{ .v = 7 });
+            try tx.seqAppend(s2, w2); // sequence overlay apply path
             try tx.set(h, .items, s2); // s1 displaced
             switch (try tx.commit()) {
                 .committed => {},
@@ -983,4 +985,5 @@ test "event log sweep: owned collections" {
     try expectLogged(content, "collection_owned");
     try expectLogged(content, "owned_collection_deleted");
     try expectLogged(content, "collection_already_owned");
+    try expectLogged(content, "collection_entries_replaced");
 }

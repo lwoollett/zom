@@ -1733,7 +1733,31 @@ pub const Transaction = struct {
 
     /// Final merged entries of one collection (snapshot + sequential log
     /// walk), ordered by canonical key. Sequence internals.
+    /// The sequence overlay: materialized read-your-writes state with
+    /// REAL position keys (gap-preserving — member-deletion propagation
+    /// leaves stable gaps). Built once from the committed entries (plus
+    /// any legacy staged ops), then mutated in place by the sequence
+    /// write path; commit applies it as one REPLACE.
+    fn seqOverlay(self: *Transaction, serial: u64, d: *coll.CollectionDelta) Error!*std.ArrayListUnmanaged(coll.Entry) {
+        if (!d.overlay_active) {
+            const base = try self.finalEntries(serial, self.arena());
+            d.overlay = .empty;
+            try d.overlay.appendSlice(self.arena(), base.items);
+            d.overlay_active = true;
+        }
+        return &d.overlay;
+    }
+
     fn finalEntries(self: *Transaction, serial: u64, a: std.mem.Allocator) Error!std.ArrayList(coll.Entry) {
+        // sequence overlay: already materialized (this is a clone —
+        // callers treat the result as scratch)
+        if (self.collection_deltas.get(serial)) |d| {
+            if (d.overlay_active) {
+                var out: std.ArrayList(coll.Entry) = .empty;
+                try out.appendSlice(a, d.overlay.items);
+                return out;
+            }
+        }
         var raw: std.ArrayList(coll.Entry) = .empty;
         {
             const conn = self.read_conn.?;
@@ -1810,15 +1834,15 @@ pub const Transaction = struct {
         const d = try self.collectionDelta(serial, meta);
         const a = self.arena();
 
-        const entries = try self.finalEntries(serial, a);
+        const entries = try self.seqOverlay(serial, d);
         const next: u64 = if (entries.items.len == 0)
             0
         else
             std.mem.readInt(u64, entries.items[entries.items.len - 1].key[0..8], .big) + 1;
 
         var kb: [8]u8 = undefined;
-        const key = posToKey(next, &kb);
-        try d.ops.append(a, .{ .add = .{ .key = try a.dupe(u8, key), .member = member.oid.serial } });
+        const key = try a.dupe(u8, posToKey(next, &kb));
+        try entries.append(a, .{ .key = key, .member = member.oid.serial });
     }
 
     /// Insert at `position`, shifting the tail right. `position` may equal
@@ -1833,24 +1857,26 @@ pub const Transaction = struct {
         const d = try self.collectionDelta(serial, meta);
         const a = self.arena();
 
-        const entries = try self.finalEntries(serial, a);
+        const entries = try self.seqOverlay(serial, d);
         if (position > entries.items.len) return error.NotFound;
 
-        // Shift the tail right: remove each entry at pos >= `position`,
-        // re-add at +1 (descending order so removals see original keys).
+        // Shift the tail right (keys >= position get +1), then land the
+        // new entry at `position` — same final keys as the op-log form.
         var i: usize = entries.items.len;
         while (i > 0) {
             i -= 1;
             const pos = std.mem.readInt(u64, entries.items[i].key[0..8], .big);
             if (pos < position) break;
-            try d.ops.append(a, .{ .remove = .{ .key = entries.items[i].key, .member = entries.items[i].member } });
             var kb: [8]u8 = undefined;
-            const nk = posToKey(pos + 1, &kb);
-            try d.ops.append(a, .{ .add = .{ .key = try a.dupe(u8, nk), .member = entries.items[i].member } });
+            entries.items[i].key = try a.dupe(u8, posToKey(pos + 1, &kb));
         }
         var kb: [8]u8 = undefined;
-        const key = posToKey(position, &kb);
-        try d.ops.append(a, .{ .add = .{ .key = try a.dupe(u8, key), .member = member.oid.serial } });
+        const key = try a.dupe(u8, posToKey(position, &kb));
+        try entries.insert(a, blk: {
+            var at: usize = entries.items.len;
+            while (at > 0 and std.mem.readInt(u64, entries.items[at - 1].key[0..8], .big) > position) at -= 1;
+            break :blk at;
+        }, .{ .key = key, .member = member.oid.serial });
     }
 
     /// Remove at `position`, shifting the tail left.
@@ -1862,17 +1888,18 @@ pub const Transaction = struct {
         const d = try self.collectionDelta(serial, meta);
         const a = self.arena();
 
-        const entries = try self.finalEntries(serial, a);
+        const entries = try self.seqOverlay(serial, d);
         if (position >= entries.items.len) return error.NotFound;
 
-        try d.ops.append(a, .{ .remove = .{ .key = entries.items[position].key, .member = entries.items[position].member } });
-        var i: usize = position + 1;
+        // index-based (legacy semantics): drop INDEX `position`, then
+        // shift every later entry's key down one — gaps earlier in the
+        // list are preserved, exactly like the op-log form.
+        _ = entries.orderedRemove(@intCast(position));
+        var i: usize = @intCast(position);
         while (i < entries.items.len) : (i += 1) {
             const pos = std.mem.readInt(u64, entries.items[i].key[0..8], .big);
-            try d.ops.append(a, .{ .remove = .{ .key = entries.items[i].key, .member = entries.items[i].member } });
             var kb: [8]u8 = undefined;
-            const nk = posToKey(pos - 1, &kb);
-            try d.ops.append(a, .{ .add = .{ .key = try a.dupe(u8, nk), .member = entries.items[i].member } });
+            entries.items[i].key = try a.dupe(u8, posToKey(pos - 1, &kb));
         }
     }
 
@@ -1894,16 +1921,15 @@ pub const Transaction = struct {
         try self.requireWrite();
         const meta = try self.checkCollection(.sequence, serial);
         const d = try self.collectionDelta(serial, meta);
-        const a = self.arena();
+        _ = self.arena();
         _ = try staging.resolveSerial(self, member_serial);
 
-        const entries = try self.finalEntries(serial, a);
-        for (entries.items) |e| {
+        const entries = try self.seqOverlay(serial, d);
+        for (entries.items) |*e| {
             const pos = std.mem.readInt(u64, e.key[0..8], .big);
             if (pos == position) {
                 if (e.member == member_serial) return; // no-op
-                try d.ops.append(a, .{ .remove = .{ .key = e.key, .member = e.member } });
-                try d.ops.append(a, .{ .add = .{ .key = e.key, .member = member_serial } });
+                e.member = member_serial;
                 return;
             }
         }
@@ -1917,22 +1943,17 @@ pub const Transaction = struct {
         if (a_pos == b_pos) return; // no-op
         const meta = try self.checkCollection(.sequence, serial);
         const d = try self.collectionDelta(serial, meta);
-        const a = self.arena();
 
-        const entries = try self.finalEntries(serial, a);
-        var ea: ?coll.Entry = null;
-        var eb: ?coll.Entry = null;
-        for (entries.items) |e| {
+        const entries = try self.seqOverlay(serial, d);
+        var ia: ?usize = null;
+        var ib: ?usize = null;
+        for (entries.items, 0..) |e, i| {
             const pos = std.mem.readInt(u64, e.key[0..8], .big);
-            if (pos == a_pos) ea = e;
-            if (pos == b_pos) eb = e;
+            if (pos == a_pos) ia = i;
+            if (pos == b_pos) ib = i;
         }
-        if (ea == null or eb == null) return error.NotFound;
-        // Remove both first (keys are distinct), then add swapped.
-        try d.ops.append(a, .{ .remove = .{ .key = ea.?.key, .member = ea.?.member } });
-        try d.ops.append(a, .{ .remove = .{ .key = eb.?.key, .member = eb.?.member } });
-        try d.ops.append(a, .{ .add = .{ .key = ea.?.key, .member = eb.?.member } });
-        try d.ops.append(a, .{ .add = .{ .key = eb.?.key, .member = ea.?.member } });
+        if (ia == null or ib == null) return error.NotFound;
+        std.mem.swap(u64, &entries.items[ia.?].member, &entries.items[ib.?].member);
     }
 
     pub fn seqGet(self: *Transaction, seq: anytype, position: u64) Error!?ids.Ref(@TypeOf(seq).zom_element) {
