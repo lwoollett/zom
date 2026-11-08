@@ -27,7 +27,7 @@ passes `zig build test`.
 | App | Statements | Translated | Coverage | Methods fully translated |
 | --- | --- | --- | --- | --- |
 | JVSummit | 152 | 137 | **90%** | 15/21 |
-| AnyList | 103 | 96 | **93%** | 21/25 |
+| AnyList | 103 | 98 | **95%** | 22/25 |
 | Dealer | 597 | 564 | **94%** | 51/62 |
 | JadeStudio (merged) | 34 | 31 | **91%** | 6/9 |
 
@@ -160,10 +160,11 @@ emitted bodies had never compiled. The fixes, all in `7fe68f1`:
 
 ## Remaining known gaps (all honest TODOs, hand-fill sites)
 
-- Where-filtered foreach (`foreach x in dict where pred`), transient
-  Array locals (`create arr transient`), member-key dict iterators
-  (anylist's activity feeds), scalar-method calls (`reversePos`,
-  `base64Encode`), `Orb@`/route glue, JADE timer framework calls
-  (`beginTimer`/`endTimer`), foreach over nested-ref collections
-  (`self.myFelt.seats`), `.size`/`.at(i)` on owned-seq fields, and
-  jadestudio's TAF orchestration engine (permanent non-goal, above).
+- Where-filtered foreach SHIPPED (inverse-scan + inline predicate).
+  Remaining honest TODOs, hand-fill sites: `Orb@`/route glue, JADE
+  timer framework calls (`beginTimer`/`endTimer` + `Timer_OneShot`),
+  `HandEvaluator`-style schema utilities taking arrays (the glue's
+  array shape is hand-chosen), scalar time-zone chains
+  (`localToUTCTime` variants), member-key dict locals (`.purge`),
+  `app.generateUuid`, and jadestudio's TAF orchestration engine
+  (permanent non-goal, above).
