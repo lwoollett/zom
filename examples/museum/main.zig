@@ -200,12 +200,12 @@ fn dispatch(out: anytype, arena: std.mem.Allocator, db: *zom.Database, line: []c
             return out.print("no such gallery '{s}' (try: galleries)\n", .{arg});
         for (try model.ledgerFor(&tx, gallery)) |e| {
             try out.print("  {s}№{d}{s}  {s} {s}{s}{s}  insured ${s}  acquired {s}  {s}#{d}{s}\n", .{
-                ansi.dim,                                       @as(u64, @intCast(e.accession)),
-                ansi.reset,                                     e.title,
-                ansi.dim,                                       e.detail,
-                ansi.reset,                                     e.insured,
-                e.acquired,                                     ansi.dim,
-                e.serial,                                       ansi.reset,
+                ansi.dim,   @as(u64, @intCast(e.accession)),
+                ansi.reset, e.title,
+                ansi.dim,   e.detail,
+                ansi.reset, e.insured,
+                e.acquired, ansi.dim,
+                e.serial,   ansi.reset,
             });
         }
     } else if (eq(cmd, "what")) {
