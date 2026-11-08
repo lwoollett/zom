@@ -356,7 +356,7 @@ against live traffic, then `db.migrationActivate(plan)` switches over.
 
 ## Examples
 
-Three applications exercise the surfaces end to end:
+Four applications exercise the surfaces end to end:
 
 **[auction-house](examples/auction-house/)** (`zig build run-auction-house`) —
 a live auction in one binary: an embedded authority serving both the wire
@@ -381,7 +381,15 @@ online-prepared migration between two layouts of one class (shadow
 batches → atomic activate), plus `Date`/`Decimal` scalars and
 `backupTo`.
 
-Build all three with `zig build examples`.
+**[till](examples/till/)** (`zig build run-till`) — a point of sale
+for the durability surfaces: request-key idempotency with fault-
+injection crash windows (`lookupOutcome` recovery, single-use keys,
+collection watermarks), the durable outbox consumed by a separate
+shipper process with per-consumer ack positions, session-local and
+node-shared transients, the notification feed, and client-side serial
+reservation (`allocateIds`).
+
+Build all four with `zig build examples`.
 
 ## Benchmarks
 
@@ -418,7 +426,7 @@ src/
   events/       notification queues
   diagnostics/  event log, certifier
 tests/          twenty-three test suites (registered in tests/all.zig)
-examples/       auction-house (remote/durability), jukebox (collections), museum (schema over time)
+examples/       auction-house (remote/durability), jukebox (collections), museum (schema over time), till (idempotency/outbox/transients)
 ```
 
 The semantic version lives in `src/root.zig` (`zom.version`); wire
