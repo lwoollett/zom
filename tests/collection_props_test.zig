@@ -123,6 +123,17 @@ test "T-36 owned collections: attach, read, owner columns" {
         .conflict => return error.UnexpectedConflict,
     }
 
+    // The certifier agrees: owned attach columns, sequence keys (kind 4,
+    // 8-byte positions), and payload→row agreement in both directions.
+    {
+        var report = try db.certify(std.testing.allocator);
+        defer report.deinit();
+        if (!report.ok()) {
+            for (report.problems) |p| std.debug.print("cert problem: {s} serial={d} {s}\n", .{ @tagName(p.kind), p.serial, p.detail });
+        }
+        try std.testing.expect(report.ok());
+    }
+
     // Owner columns landed.
     {
         var stmt = try db.writer.prepare(
