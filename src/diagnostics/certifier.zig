@@ -86,7 +86,7 @@ pub fn certify(db: anytype, alloc: std.mem.Allocator) !Report {
         while (try stmt.step() == .row) {
             const serial: u64 = @intCast(@max(stmt.columnInt(0), 0));
             const class_id: u64 = @intCast(@max(stmt.columnInt(1), 0));
-            const layout: u32 = @intCast(std.math.clamp(stmt.columnInt(2), 0, std.math.maxInt(i32)));
+            const layout: u32 = @intCast(std.math.clamp(stmt.columnInt(2), 0, std.math.maxInt(u32)));
             const payload = stmt.columnBlob(3);
             db.certifier_counts.objects += 1;
 
@@ -137,7 +137,7 @@ pub fn certify(db: anytype, alloc: std.mem.Allocator) !Report {
         while (try stmt.step() == .row) {
             const from: u64 = @intCast(@max(stmt.columnInt(0), 0));
             const to: u64 = @intCast(@max(stmt.columnInt(2), 0));
-            const rel_id: u32 = @intCast(std.math.clamp(stmt.columnInt(3), 0, std.math.maxInt(i32)));
+            const rel_id: u32 = @intCast(std.math.clamp(stmt.columnInt(3), 0, std.math.maxInt(u32)));
             db.certifier_counts.edges += 1;
 
             const rel = db.registry.relationship(rel_id);
@@ -205,7 +205,8 @@ pub fn certify(db: anytype, alloc: std.mem.Allocator) !Report {
             db.certifier_counts.collections += 1;
             const key_size: ?usize = switch (kind_raw) {
                 0, 3 => null, // set / text
-                1, 2 => 8,
+                // int_signed / int_unsigned / sequence (8-byte BE position)
+                1, 2, 4 => 8,
                 else => {
                     try problems.append(alloc, .{ .kind = .malformed_collection_key, .serial = cserial });
                     continue;
@@ -213,11 +214,15 @@ pub fn certify(db: anytype, alloc: std.mem.Allocator) !Report {
             };
 
             var este = try conn.prepare(
-                "SELECT key, member_serial FROM collection_entries WHERE collection_serial = ?;",
+                "SELECT key, member_serial FROM collection_entries WHERE collection_serial = ? ORDER BY key;",
             );
             defer este.finalize();
             try este.bindInt(1, @intCast(cserial));
-            var last_key: ?[]const u8 = null;
+            // `columnBlob` slices die on the next step() — buffer the
+            // previous key instead of holding a dangling pointer.
+            var last_key_buf: [coll.max_key_len]u8 = undefined;
+            var last_key_len: usize = 0;
+            var have_last = false;
             while (try este.step() == .row) {
                 const key = este.columnBlob(0);
                 if (key_size) |ks| {
@@ -226,10 +231,16 @@ pub fn certify(db: anytype, alloc: std.mem.Allocator) !Report {
                     }
                 }
                 if (unique and kind_raw != 0) {
-                    if (last_key != null and std.mem.eql(u8, last_key.?, key)) {
+                    if (have_last and last_key_len == key.len and
+                        std.mem.eql(u8, last_key_buf[0..last_key_len], key))
+                    {
                         try problems.append(alloc, .{ .kind = .duplicate_unique_key, .serial = cserial });
                     }
-                    last_key = key;
+                    if (key.len <= last_key_buf.len) {
+                        @memcpy(last_key_buf[0..key.len], key);
+                        last_key_len = key.len;
+                        have_last = true;
+                    }
                 }
             }
 
@@ -278,7 +289,7 @@ pub fn certify(db: anytype, alloc: std.mem.Allocator) !Report {
             while (try stmt.step() == .row) {
                 const cserial: u64 = @intCast(@max(stmt.columnInt(0), 0));
                 const owner: u64 = @intCast(@max(stmt.columnInt(1), 0));
-                const prop: u32 = @intCast(std.math.clamp(stmt.columnInt(2), 0, std.math.maxInt(i32)));
+                const prop: u32 = @intCast(std.math.clamp(stmt.columnInt(2), 0, std.math.maxInt(u32)));
                 var ostmt = try conn.prepare("SELECT class_id, payload FROM objects WHERE serial = ?;");
                 defer ostmt.finalize();
                 try ostmt.bindInt(1, @intCast(owner));
@@ -348,7 +359,7 @@ pub fn certify(db: anytype, alloc: std.mem.Allocator) !Report {
         );
         defer istmt.finalize();
         while (try istmt.step() == .row) {
-            const rel_id: u32 = @intCast(std.math.clamp(istmt.columnInt(0), 0, std.math.maxInt(i32)));
+            const rel_id: u32 = @intCast(std.math.clamp(istmt.columnInt(0), 0, std.math.maxInt(u32)));
             const owner: u64 = @intCast(@max(istmt.columnInt(1), 0));
             const key = istmt.columnBlob(2);
             const member: u64 = @intCast(@max(istmt.columnInt(3), 0));
@@ -424,7 +435,7 @@ pub fn certify(db: anytype, alloc: std.mem.Allocator) !Report {
         var cascade_rels: std.ArrayList(u32) = .empty;
         defer cascade_rels.deinit(db.certifier_scratch.allocator());
         while (try rels.step() == .row) {
-            const rel_id: u32 = @intCast(std.math.clamp(rels.columnInt(0), 0, std.math.maxInt(i32)));
+            const rel_id: u32 = @intCast(std.math.clamp(rels.columnInt(0), 0, std.math.maxInt(u32)));
             if (db.registry.relationship(rel_id)) |rel| {
                 if (rel.policy == .cascade) try cascade_rels.append(db.certifier_scratch.allocator(), rel_id);
             }
