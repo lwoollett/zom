@@ -393,6 +393,24 @@ fn translateExpr(ctx: *ExprCtx, toks: []const Tok, depth: usize) XExpr {
             }
         }
     }
+    // multiplicative * / mod (JADE `mod` → Zig %)
+    {
+        var i: usize = toks.len;
+        while (i > 0) : (i -= 1) {
+            const t = toks[i - 1];
+            const is_mul = t.kind == .op and (std.mem.eql(u8, t.text, "*") or std.mem.eql(u8, t.text, "/"));
+            const is_mod = t.kind == .ident and std.mem.eql(u8, t.text, "mod");
+            if ((is_mul or is_mod) and i - 1 > 0) {
+                const l = translateExpr(ctx, toks[0 .. i - 1], depth + 1);
+                const r = translateExpr(ctx, toks[i..], depth + 1);
+                if (l.kind == .unknown) return l;
+                if (r.kind == .unknown) return r;
+                const zop: []const u8 = if (is_mod) " % " else std.fmt.allocPrint(ctx.alloc, " {s} ", .{t.text}) catch return failExpr(ctx, "oom");
+                const kind: @TypeOf(l.kind) = if (l.kind == .int and r.kind == .int) .int else .value;
+                return .{ .zig = std.fmt.allocPrint(ctx.alloc, "{s}{s}{s}", .{ l.zig, zop, r.zig }) catch return failExpr(ctx, "oom"), .kind = kind };
+            }
+        }
+    }
 
     // postfix chain: primary (.ident | .size | .includes(...) | .add(...) ...)*
     const prim = translatePrimary(ctx, toks);
@@ -744,6 +762,28 @@ fn chainTail(ctx: *ExprCtx, owner_zig: []const u8, owner_cls: *const ir.Class, r
             const z = std.fmt.allocPrint(ctx.alloc, "try models.{s}(tx, {s})", .{ acc, owner_zig }) catch return failExpr(ctx, "oom");
             return .{ .zig = z, .kind = .value };
         }
+        // virtual Decimal mapping (readonly/virtual scaled decimal) →
+        // the computed helper — the emitter STRIPS the stored field
+        // (decisions-authoritative: action "computed helper(s)")
+        if (computedMapping(ctx, owner_cls, seg_name)) |cm| {
+            const z = std.fmt.allocPrint(ctx.alloc, "try models.{s}Value(tx, {s})", .{ cm, owner_zig }) catch return failExpr(ctx, "oom");
+            return .{ .zig = z, .kind = .int };
+        }
+        // paren-less METHOD on the owner class (JADE drops the
+        // parens: `self.myDeck.shuffle` via the nested-ref chain)
+        {
+            var is_method = false;
+            for (owner_cls.methods) |*mm| {
+                if (std.mem.eql(u8, mm.name, seg_name)) is_method = true;
+            }
+            if (is_method) {
+                if (!ctx.methodExists(owner_cls, seg_name)) return failExpr(ctx, "dispatch to undeclared method");
+                const oc_sn = map.snake(ctx.alloc, owner_cls.name) catch return failExpr(ctx, "oom");
+                const om_sn = map.snake(ctx.alloc, seg_name) catch return failExpr(ctx, "oom");
+                const z = std.fmt.allocPrint(ctx.alloc, "try {s}_{s}(tx, {s}, alloc)", .{ oc_sn, om_sn, owner_zig }) catch return failExpr(ctx, "oom");
+                return .{ .zig = z, .kind = .value };
+            }
+        }
         // plain attribute/ref field
         if (fieldExists(ctx, owner_cls, seg_name)) {
             const fname = zigFieldName(ctx, owner_cls, seg_name) orelse return failExpr(ctx, "ref skipped in emission (reach via inverse)");
@@ -787,6 +827,14 @@ fn chainTail(ctx: *ExprCtx, owner_zig: []const u8, owner_cls: *const ir.Class, r
     if (rest.len >= 3 and rest[1].kind == .op and std.mem.eql(u8, rest[1].text, ".") and rest[2].kind == .ident) {
         const op = rest[2].text;
         if (rest.len == 3) {
+            // virtual Decimal mapping .StringUtf8/.String → the
+            // Display helper (scale-formatted, "N/A" when unrated)
+            if (std.mem.eql(u8, op, "String") or std.mem.eql(u8, op, "StringUtf8")) {
+                if (computedMapping(ctx, owner_cls, seg_name)) |cm| {
+                    const z = std.fmt.allocPrint(ctx.alloc, "try models.{s}Display(tx, {s}, try alloc.alloc(u8, 32))", .{ cm, owner_zig }) catch return failExpr(ctx, "oom");
+                    return .{ .zig = z, .kind = .str };
+                }
+            }
             if (dictAccessor(ctx.alloc, ctx.a, owner_cls, seg_name)) |acc| {
                 const seq_zig = std.fmt.allocPrint(ctx.alloc, "try models.{s}(tx, {s})", .{ acc, owner_zig }) catch return failExpr(ctx, "oom");
                 if (std.mem.eql(u8, op, "size")) {
@@ -800,6 +848,12 @@ fn chainTail(ctx: *ExprCtx, owner_zig: []const u8, owner_cls: *const ir.Class, r
                 if (std.mem.eql(u8, op, "last")) {
                     const z = std.fmt.allocPrint(ctx.alloc, "try xlateSeqLast(tx, {s})", .{seq_zig}) catch return failExpr(ctx, "oom");
                     return .{ .zig = z, .kind = .ref_opt };
+                }
+                // paren-less clear/purge (JADE property-method style:
+                // `self.playersCalled.clear`)
+                if (std.mem.eql(u8, op, "clear") or std.mem.eql(u8, op, "purge")) {
+                    const z = std.fmt.allocPrint(ctx.alloc, "try xlateSeqClear(tx, {s})", .{seq_zig}) catch return failExpr(ctx, "oom");
+                    return .{ .zig = z, .kind = .value };
                 }
             }
             if (std.mem.eql(u8, op, "String") and fieldExists(ctx, owner_cls, seg_name) and
@@ -1046,6 +1100,31 @@ fn argList(ctx: *ExprCtx, toks: []const Tok) []XExpr {
 /// The EMITTED Zig field name for a schema field (refs drop the `my`
 /// prefix; attrs snake) — null when the ref was SKIPPED in emission
 /// (e.g. controller refs on non-keyed classes: "reach via inverse").
+/// A virtual Decimal mapping on this class: the emitter strips the
+/// stored field and emits {snake}Value/Display/Count helpers instead
+/// (decisions-authoritative — same lookup style as zigFieldName's
+/// skipped-ref check). Returns the helper prefix, e.g. "rating".
+fn computedMapping(ctx: *ExprCtx, cls: *const ir.Class, name: []const u8) ?[]const u8 {
+    var cur: ?*const ir.Class = cls;
+    var hops: usize = 0;
+    while (cur) |cc| : (hops += 1) {
+        if (hops > 128) break;
+        for (cc.attrs) |*at| {
+            if (!std.mem.eql(u8, at.name, name)) continue;
+            for (ctx.a.decisions.list.items) |dec| {
+                const computed = std.mem.eql(u8, dec.action, "computed helper") or std.mem.eql(u8, dec.action, "computed helpers");
+                if (computed and std.mem.eql(u8, dec.entity, name)) {
+                    return map.snake(ctx.alloc, name) catch null;
+                }
+            }
+            return null; // the attr exists (stored) on this class
+        }
+        if (cc.parent.len == 0 or std.mem.eql(u8, cc.parent, "?")) break;
+        cur = ctx.a.classByName(cc.parent);
+    }
+    return null;
+}
+
 fn zigFieldName(ctx: *ExprCtx, cls: *const ir.Class, name: []const u8) ?[]const u8 {
     const is_ref = fieldIsRef(ctx, cls, name);
     if (is_ref) {
@@ -1790,6 +1869,21 @@ fn translateStmt(ctx: *ExprCtx, loopvars: *std.ArrayListUnmanaged(Local), line_i
             // (guid/locking/editions) zom subsumes; no-op. A DOMAIN
             // parent hook would dispatch; the corpus has none.
             try out.print(alloc, "    // JADE inheritMethod — TAF chain base is framework state (no-op)\n", .{});
+            return true;
+        }
+        // FatalError.raise_(code, "msg") — JADE fatal exception: abort
+        // the operation. Maps to the JadeFatal error every engine fn
+        // can return (the scaffold error set); the code/message ride
+        // along as a comment.
+        if (std.mem.eql(u8, w0, "FatalError") and toks.len >= 4 and toks[1].kind == .op and
+            std.mem.eql(u8, toks[1].text, ".") and toks[2].kind == .ident and
+            std.mem.startsWith(u8, toks[2].text, "raise"))
+        {
+            var note: []const u8 = "";
+            for (toks) |t| {
+                if (t.kind == .str and t.text.len > 0) note = t.text;
+            }
+            try out.print(alloc, "    return error.JadeFatal; // {s}\n", .{note});
             return true;
         }
     }

@@ -193,7 +193,9 @@ fn emitEngineStubs(alloc: std.mem.Allocator, a: *map.Analysis) ![]u8 {
         // methods — every engine fn returns an error union. The set is
         // EXPLICIT: mutual recursion (progressGame ⇄ progressUnstarted)
         // cannot use inferred error sets.
-        try w.p(") (zom.Error || error{{JadeNull}})!", .{});
+        // JadeFatal: FatalError.raise_ — JADE fatal exceptions map to
+        // an error return (xlate statement rule)
+        try w.p(") (zom.Error || error{{JadeNull, JadeFatal}})!", .{});
         try w.p("{s} {{\n", .{ret});
 
         // Translated body when the source exists; P2 TODO stub else.
