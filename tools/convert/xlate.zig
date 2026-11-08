@@ -544,6 +544,13 @@ fn translatePrimary(ctx: *ExprCtx, toks: []const Tok) XExpr {
         const close = matchParen(toks[3..]) orelse return failExpr(ctx, "unbalanced @-call");
         if (3 + close + 1 != toks.len) return failExpr(ctx, "trailing tokens after @-call");
         const cargs = argList(ctx, toks[4 .. 3 + close]);
+        // array-local args mark a hand-fill site (the JADE array is an
+        // XlateArr here; the glue's signature is hand-chosen)
+        for (toks[4 .. 3 + close]) |t| {
+            if (t.kind == .ident and isArrayLocal(ctx, t.text)) {
+                return failExpr(ctx, "@-call with array local (hand-fill site)");
+            }
+        }
         if (std.mem.eql(u8, util, "GameUtils") and std.mem.eql(u8, fname, "uniformRandom")) {
             if (cargs.len != 2) return failExpr(ctx, "uniformRandom arity");
             if (cargs[0].kind == .unknown) return cargs[0];
@@ -651,7 +658,20 @@ fn translatePrimary(ctx: *ExprCtx, toks: []const Tok) XExpr {
             }
             owner_cls = c;
         } else if (c != null and ctx.a.roleOf(c.?) == .array) {
-            return failExpr(ctx, "array-typed local (hand-chosen shape)");
+            if (ctx.isParam(base)) {
+                // Array params are zom SeqRefs at the boundary (scaffold
+                // zigType) — a bare read is the SeqRef value
+                if (toks.len == 1) return .{ .zig = base, .kind = .value };
+                return arraySeqOp(ctx, base, c.?, toks[2..]);
+            }
+            // transient array LOCAL (XlateArr; decl at `create x
+            // transient`) — bare reads pass to hand-filled @-glue
+            if (toks.len == 1) return failExpr(ctx, "array local read (hand-fill @-glue site)");
+            return arrayArrOp(ctx, base, c.?, toks[2..]);
+        } else if (c != null and (ctx.a.roleOf(c.?) == .dict or ctx.a.roleOf(c.?) == .dyna_dict)) {
+            // member-key dict local: DERIVED from keyed members — no
+            // storage, no local ops (create keys, delete unkeys)
+            return failExpr(ctx, "member-key dict local (derived — no local ops)");
         } else if (c != null and isTaStructClass(ctx, c.?) and ctx.isParam(base)) {
             // TA hook params (TAF transaction agents): prelude
             // STRUCTS by value — member reads are plain field access
@@ -676,6 +696,111 @@ fn translatePrimary(ctx: *ExprCtx, toks: []const Tok) XExpr {
     // suffix analysis on toks[2..]
     const rest = toks[2..];
     return chainTail(ctx, owner_zig, owner_cls.?, rest);
+}
+
+/// Ops on an Array-class PARAM (a zom SeqRef): clear/size/at/add.
+fn arraySeqOp(ctx: *ExprCtx, base: []const u8, arr_cls: *const ir.Class, rest: []const Tok) XExpr {
+    _ = arr_cls;
+    if (rest.len < 2 or rest[0].kind != .op or !std.mem.eql(u8, rest[0].text, "."))
+        return failExpr(ctx, "bad array-param chain");
+    const op = if (rest.len >= 2 and rest[1].kind == .ident) rest[1].text else "";
+    // paren-less property forms
+    if (rest.len == 2) {
+        if (std.mem.eql(u8, op, "clear") or std.mem.eql(u8, op, "purge")) {
+            return .{ .zig = std.fmt.allocPrint(ctx.alloc, "try xlateSeqClear(tx, {s})", .{base}) catch return failExpr(ctx, "oom"), .kind = .value };
+        }
+        if (std.mem.eql(u8, op, "size")) {
+            return .{ .zig = std.fmt.allocPrint(ctx.alloc, "@as(i64, @intCast(try tx.seqCount({s})))", .{base}) catch return failExpr(ctx, "oom"), .kind = .int };
+        }
+    }
+    // call forms: op(args)
+    if (rest.len >= 4 and rest[2].kind == .op and std.mem.eql(u8, rest[2].text, "(")) {
+        const close = matchParen(rest[2..]) orelse return failExpr(ctx, "unbalanced array op");
+        if (2 + close + 1 != rest.len) return failExpr(ctx, "trailing tokens after array op");
+        const args = argList(ctx, rest[3 .. 2 + close]);
+        if (std.mem.eql(u8, op, "clear") or std.mem.eql(u8, op, "purge")) {
+            if (args.len != 0) return failExpr(ctx, "clear arity");
+            return .{ .zig = std.fmt.allocPrint(ctx.alloc, "try xlateSeqClear(tx, {s})", .{base}) catch return failExpr(ctx, "oom"), .kind = .value };
+        }
+        if (std.mem.eql(u8, op, "size") or std.mem.eql(u8, op, "size64")) {
+            if (args.len != 0) return failExpr(ctx, "size arity");
+            return .{ .zig = std.fmt.allocPrint(ctx.alloc, "@as(i64, @intCast(try tx.seqCount({s})))", .{base}) catch return failExpr(ctx, "oom"), .kind = .int };
+        }
+        if (std.mem.eql(u8, op, "add") or std.mem.eql(u8, op, "append")) {
+            if (args.len != 1 or args[0].kind == .unknown) return failExpr(ctx, "array add arity");
+            const az = argZig(ctx.alloc, args[0]) catch return failExpr(ctx, "oom");
+            return .{ .zig = std.fmt.allocPrint(ctx.alloc, "try xlateSeqAppend(tx, {s}, {s})", .{ base, az }) catch return failExpr(ctx, "oom"), .kind = .value };
+        }
+        if (std.mem.eql(u8, op, "at")) {
+            if (args.len != 1 or args[0].kind == .unknown) return failExpr(ctx, "array at arity");
+            return .{ .zig = std.fmt.allocPrint(ctx.alloc, "try tx.seqGet({s}, @intCast({s}))", .{ base, args[0].zig }) catch return failExpr(ctx, "oom"), .kind = .ref_opt };
+        }
+    }
+    return failExpr(ctx, "unsupported array-param op");
+}
+
+/// Ops on a transient array LOCAL (XlateArr prelude wrapper).
+fn arrayArrOp(ctx: *ExprCtx, base: []const u8, arr_cls: *const ir.Class, rest: []const Tok) XExpr {
+    _ = arr_cls;
+    if (rest.len < 2 or rest[0].kind != .op or !std.mem.eql(u8, rest[0].text, "."))
+        return failExpr(ctx, "bad array-local chain");
+    const op = if (rest[1].kind == .ident) rest[1].text else "";
+    if (rest.len == 2) {
+        if (std.mem.eql(u8, op, "clear")) {
+            return .{ .zig = std.fmt.allocPrint(ctx.alloc, "{s}.clear()", .{base}) catch return failExpr(ctx, "oom"), .kind = .value };
+        }
+        if (std.mem.eql(u8, op, "size")) {
+            return .{ .zig = std.fmt.allocPrint(ctx.alloc, "{s}.size()", .{base}) catch return failExpr(ctx, "oom"), .kind = .int };
+        }
+    }
+    if (rest.len >= 4 and rest[2].kind == .op and std.mem.eql(u8, rest[2].text, "(")) {
+        const close = matchParen(rest[2..]) orelse return failExpr(ctx, "unbalanced array-local op");
+        if (2 + close + 1 != rest.len) return failExpr(ctx, "trailing tokens after array-local op");
+        const args = argList(ctx, rest[3 .. 2 + close]);
+        if (std.mem.eql(u8, op, "clear")) {
+            if (args.len != 0) return failExpr(ctx, "clear arity");
+            return .{ .zig = std.fmt.allocPrint(ctx.alloc, "{s}.clear()", .{base}) catch return failExpr(ctx, "oom"), .kind = .value };
+        }
+        if (std.mem.eql(u8, op, "size")) {
+            if (args.len != 0) return failExpr(ctx, "size arity");
+            return .{ .zig = std.fmt.allocPrint(ctx.alloc, "{s}.size()", .{base}) catch return failExpr(ctx, "oom"), .kind = .int };
+        }
+        if (std.mem.eql(u8, op, "add") or std.mem.eql(u8, op, "append")) {
+            if (args.len != 1 or args[0].kind == .unknown) return failExpr(ctx, "array add arity");
+            const az = argZig(ctx.alloc, args[0]) catch return failExpr(ctx, "oom");
+            return .{ .zig = std.fmt.allocPrint(ctx.alloc, "try {s}.add(alloc, {s})", .{ base, az }) catch return failExpr(ctx, "oom"), .kind = .value };
+        }
+        if (std.mem.eql(u8, op, "at")) {
+            if (args.len != 1 or args[0].kind == .unknown) return failExpr(ctx, "array at arity");
+            return .{ .zig = std.fmt.allocPrint(ctx.alloc, "{s}.at({s})", .{ base, args[0].zig }) catch return failExpr(ctx, "oom"), .kind = .ref_opt };
+        }
+        if (std.mem.eql(u8, op, "copy")) {
+            // x.copy(dst) — JADE Array.copy(dst): x is itself a
+            // transient array local here (seq→arr copies go through
+            // the chainTail path) — append x's elements into dst
+            const raw = rest[3 .. 2 + close];
+            if (raw.len != 1 or raw[0].kind != .ident) return failExpr(ctx, "copy arity");
+            if (!isArrayLocal(ctx, raw[0].text)) return failExpr(ctx, "copy target not an array local");
+            return .{ .zig = std.fmt.allocPrint(ctx.alloc, "try {s}.copyFromArr(alloc, &{s})", .{ raw[0].text, base }) catch return failExpr(ctx, "oom"), .kind = .value };
+        }
+    }
+    return failExpr(ctx, "unsupported array-local op");
+}
+
+/// true when name is a local (or param) whose class has the .array role.
+fn isArrayLocal(ctx: *ExprCtx, name: []const u8) bool {
+    const ty = ctx.localType(name) orelse return false;
+    const c = ctx.a.classByName(ty) orelse return false;
+    return ctx.a.roleOf(c) == .array;
+}
+
+/// true when name is a local (or param) whose class has the .dict or
+/// .dyna_dict role (member-key dictionaries — derived, no storage).
+fn isDictLocal(ctx: *ExprCtx, name: []const u8) bool {
+    const ty = ctx.localType(name) orelse return false;
+    const c = ctx.a.classByName(ty) orelse return false;
+    const r = ctx.a.roleOf(c);
+    return r == .dict or r == .dyna_dict;
 }
 
 /// Conversion suffixes on scalar locals: `x.String` (int → string).
@@ -938,6 +1063,19 @@ fn chainTail(ctx: *ExprCtx, owner_zig: []const u8, owner_cls: *const ir.Class, r
                 const z = std.fmt.allocPrint(ctx.alloc, "try {s}_{s}(tx, {s}, alloc{s}{s})", .{ oc_sn, om_sn, owner_zig, if (argz.items.len > 0) ", " else "", argz.items }) catch return failExpr(ctx, "oom");
                 return .{ .zig = z, .kind = .value };
             }
+        }
+        // seq.copy(arr) — JADE Array.copy(dst): append every member
+        // of this collection into the transient array local
+        if (std.mem.eql(u8, op_name, "copy")) {
+            const raw = rest[4 .. 3 + close];
+            if (raw.len != 1 or raw[0].kind != .ident) return failExpr(ctx, "copy arity");
+            if (!isArrayLocal(ctx, raw[0].text)) return failExpr(ctx, "copy target not an array local");
+            if (dictAccessor(ctx.alloc, ctx.a, owner_cls, seg_name)) |acc| {
+                const seq_zig = std.fmt.allocPrint(ctx.alloc, "try models.{s}(tx, {s})", .{ acc, owner_zig }) catch return failExpr(ctx, "oom");
+                const z = std.fmt.allocPrint(ctx.alloc, "try {s}.copyFromSeq(tx, alloc, {s})", .{ raw[0].text, seq_zig }) catch return failExpr(ctx, "oom");
+                return .{ .zig = z, .kind = .value };
+            }
+            return failExpr(ctx, "copy on non-collection");
         }
         if (std.mem.eql(u8, op_name, "includes") or std.mem.eql(u8, op_name, "add") or
             std.mem.eql(u8, op_name, "remove"))
@@ -1805,7 +1943,11 @@ fn translateStmt(ctx: *ExprCtx, loopvars: *std.ArrayListUnmanaged(Local), line_i
             }
             const c = ctx.a.classByName(ty);
             if (c != null and ctx.a.roleOf(c.?) == .array) {
-                try out.print(alloc, "    // TODO(xlate): delete of transient array {s} (hand-chosen shape)\n", .{target});
+                try out.print(alloc, "    // JADE delete {s} — XlateArr is arena memory (no-op)\n", .{target});
+                return true;
+            }
+            if (isDictLocal(ctx, target)) {
+                try out.print(alloc, "    // JADE delete {s} — member-key dict is derived (no-op)\n", .{target});
                 return true;
             }
             if (c != null and ctx.a.roleOf(c.?) == .domain) {
@@ -2138,6 +2280,18 @@ fn translateStmt(ctx: *ExprCtx, loopvars: *std.ArrayListUnmanaged(Local), line_i
                 try out.print(alloc, "    {s} = try tx.create(models.{s}, .{{}});\n", .{ name, ty });
                 return true;
             }
+            // transient ARRAY local — the XlateArr prelude wrapper
+            // (pure memory; JADE transient arrays never persist)
+            if (c != null and ctx.a.roleOf(c.?) == .array and c.?.elem_class.len > 0) {
+                try out.print(alloc, "    var {s} = XlateArr(models.{s}){{}};\n", .{ name, c.?.elem_class });
+                return true;
+            }
+            // member-key DICT local — derived from keyed members
+            const r = if (c) |cc| ctx.a.roleOf(cc) else .unknown;
+            if (c != null and (r == .dict or r == .dyna_dict)) {
+                try out.print(alloc, "    // {s}: {s} — derived from keyed members (no local storage)\n", .{ name, ty });
+                return true;
+            }
         }
         try todoLine(alloc, out, line, "bare create of unknown target");
         return false;
@@ -2168,6 +2322,18 @@ fn isDeclaredVar(ctx: *ExprCtx, name: []const u8) bool {
 /// (owner.<dictRef>): find the ref on the owner class, then the dict's
 /// elem. Phase B handles owner=self/param/local/loopvar single-hop.
 fn collectionElemClass(ctx: *ExprCtx, coll_toks: []const Tok) ?*const ir.Class {
+    // bare array-class local/param (`pile: CardArray` — a SeqRef at
+    // the boundary): elem straight from the array class
+    if (coll_toks.len == 1 and coll_toks[0].kind == .ident) {
+        if (ctx.localType(coll_toks[0].text)) |ty| {
+            if (ctx.a.classByName(ty)) |c| {
+                if (ctx.a.roleOf(c) == .array and c.elem_class.len > 0) {
+                    return ctx.a.classByName(c.elem_class);
+                }
+            }
+        }
+        return null;
+    }
     if (coll_toks.len != 3) return null;
     if (coll_toks[1].kind != .op or !std.mem.eql(u8, coll_toks[1].text, ".")) return null;
     const base = coll_toks[0].text;
@@ -2315,7 +2481,11 @@ fn zigLocalDecl(alloc: std.mem.Allocator, a: *map.Analysis, l: Local) ![]const u
         if (a.roleOf(c) == .domain) {
             return std.fmt.allocPrint(alloc, "    var {s}: ?Ref(models.{s}) = null;\n", .{ l.name, l.type_name });
         }
-        // arrays and other collection classes: hand-chosen shapes
+        // array/dict collection locals: the DECL lives at the
+        // `create x transient` line (XlateArr / derived comment) —
+        // nothing to emit here
+        const r = a.roleOf(c);
+        if (r == .array or r == .dict or r == .dyna_dict) return "";
         return std.fmt.allocPrint(alloc, "    // TODO(xlate): local {s} : {s} (hand-chosen shape)\n", .{ l.name, l.type_name });
     }
     if (!localSupported(l.type_name)) {
@@ -2372,7 +2542,9 @@ fn pruneDecls(alloc: std.mem.Allocator, body: []const u8) ![]const u8 {
             if (std.mem.indexOf(u8, code, "//")) |c| code = code[0..c];
             var i: usize = 0;
             while (std.mem.indexOfPos(u8, code, i, name)) |at| {
-                const before_ok = at == 0 or !std.ascii.isAlphanumeric(code[at - 1]) and code[at - 1] != '_';
+                // a preceding `.` makes it a field/method access
+                // (`models.hand(tx, p)`), not a use of the local
+                const before_ok = at == 0 or (!std.ascii.isAlphanumeric(code[at - 1]) and code[at - 1] != '_' and code[at - 1] != '.');
                 const end = at + name.len;
                 const after_ok = end >= code.len or !std.ascii.isAlphanumeric(code[end]) and code[end] != '_';
                 if (before_ok and after_ok) {
