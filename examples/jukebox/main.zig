@@ -150,10 +150,10 @@ fn dispatch(out: anytype, arena: std.mem.Allocator, db: *zom.Database, line: []c
             }
             var dbuf: [16]u8 = undefined;
             try out.print("    {s}{d:0>2}{s}  {s}  {s}{s}  {s}#{d}{s}\n", .{
-                ansi.dim,     @as(u64, @intCast(e.track_no)),
-                ansi.reset,   e.view.title,
-                ansi.dim,     model.fmtDuration(&dbuf, e.view.duration_secs),
-                ansi.dim,     e.view.serial,
+                ansi.dim,   @as(u64, @intCast(e.track_no)),
+                ansi.reset, e.view.title,
+                ansi.dim,   model.fmtDuration(&dbuf, e.view.duration_secs),
+                ansi.dim,   e.view.serial,
                 ansi.reset,
             });
         }
@@ -166,8 +166,9 @@ fn dispatch(out: anytype, arena: std.mem.Allocator, db: *zom.Database, line: []c
         for (try model.searchTracks(&tx, arg)) |t| {
             var dbuf: [16]u8 = undefined;
             try out.print("  {s} — {s} ({s}, {s}) {s}{s}  {s}#{d}{s}\n", .{
-                t.title, t.artist, t.album, t.genre,
-                ansi.dim, model.fmtDuration(&dbuf, t.duration_secs), ansi.dim, t.serial, ansi.reset,
+                t.title,    t.artist,                                  t.album,  t.genre,
+                ansi.dim,   model.fmtDuration(&dbuf, t.duration_secs), ansi.dim, t.serial,
+                ansi.reset,
             });
         }
     } else if (eq(cmd, "genres")) {
@@ -262,9 +263,9 @@ fn dispatchPl(out: anytype, arena: std.mem.Allocator, db: *zom.Database, arg: []
         for (pls) |p| {
             var dbuf: [16]u8 = undefined;
             try out.print("  {s}{s}{s}  {d} track(s)  {s}{s}{s}\n", .{
-                ansi.bold,                       p.name,
-                ansi.reset,                      p.entries,
-                ansi.dim,                        model.fmtDuration(&dbuf, p.total_secs),
+                ansi.bold,  p.name,
+                ansi.reset, p.entries,
+                ansi.dim,   model.fmtDuration(&dbuf, p.total_secs),
                 ansi.reset,
             });
         }
@@ -293,9 +294,9 @@ fn dispatchPl(out: anytype, arena: std.mem.Allocator, db: *zom.Database, arg: []
             var dbuf: [16]u8 = undefined;
             total += e.view.duration_secs;
             try out.print("  {s}{d: >2}{s}. {s} — {s} {s}{s}\n", .{
-                ansi.dim,   e.position + 1,
-                ansi.reset, e.view.title,
-                e.view.artist, ansi.dim,
+                ansi.dim,                                       e.position + 1,
+                ansi.reset,                                     e.view.title,
+                e.view.artist,                                  ansi.dim,
                 model.fmtDuration(&dbuf, e.view.duration_secs),
             });
         }
