@@ -59,7 +59,7 @@ pub fn planDeletions(tx: *Transaction) Error!void {
                 const from: u64 = @intCast(@max(stmt.columnInt(0), 0));
                 if (tx.deleted.contains(from)) continue;
                 if (tx.created.contains(from) or tx.updated.contains(from)) continue; // staged scan covers final state
-                try referrers.append(a, .{ .from = from, .rel_id = @intCast(std.math.clamp(stmt.columnInt(1), 0, std.math.maxInt(i32))) });
+                try referrers.append(a, .{ .from = from, .rel_id = @intCast(std.math.clamp(stmt.columnInt(1), 0, std.math.maxInt(u32))) });
             }
         }
         // Staged-final referrers (created or updated in this txn).
