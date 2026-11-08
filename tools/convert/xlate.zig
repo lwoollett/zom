@@ -1465,11 +1465,11 @@ fn computedMapping(ctx: *ExprCtx, cls: *const ir.Class, name: []const u8) ?[]con
         if (hops > 128) break;
         for (cc.attrs) |*at| {
             if (!std.mem.eql(u8, at.name, name)) continue;
-            for (ctx.a.decisions.list.items) |dec| {
-                const computed = std.mem.eql(u8, dec.action, "computed helper") or std.mem.eql(u8, dec.action, "computed helpers");
-                if (computed and std.mem.eql(u8, dec.entity, name)) {
-                    return map.snake(ctx.alloc, name) catch null;
-                }
+            // the EMITTER's own predicate (emit.zig), not the
+            // name-keyed decision — ContentState.rating (Integer) must
+            // not inherit Content's virtual Decimal mapping decision
+            if (at.jade_type == .decimal_scaled and (at.readonly or at.virtual_)) {
+                return map.snake(ctx.alloc, name) catch null;
             }
             return null; // the attr exists (stored) on this class
         }
@@ -2366,12 +2366,68 @@ fn translateStmt(ctx: *ExprCtx, loopvars: *std.ArrayListUnmanaged(Local), line_i
     // foreach v in <coll> do — the JADE dealer loop form. Every
     // foreach line pushes a loop block; endforeach pops it and closes
     // by shape (instances: 1 brace, seqIter/numeric: 2).
+    // `foreach v in coll WHERE pred do` — filtered iteration over a
+    // dict-typed ref: inline inverse scan + predicate guard (the dict
+    // itself is navigation sugar — member-key dicts have no seq).
     if (toks.len >= 5 and toks[0].kind == .ident and std.mem.eql(u8, toks[0].text, "foreach") and
         toks[2].kind == .ident and std.mem.eql(u8, toks[2].text, "in") and
         toks[toks.len - 1].kind == .ident and std.mem.eql(u8, toks[toks.len - 1].text, "do"))
     {
         const vname = toks[1].text;
-        const coll_toks = toks[3 .. toks.len - 1];
+        var coll_toks = toks[3 .. toks.len - 1];
+        var where_toks: ?[]const Tok = null;
+        {
+            // split at the LAST `where` (predicates may not contain it)
+            var wi: ?usize = null;
+            for (coll_toks, 0..) |t, i| {
+                if (t.kind == .ident and std.mem.eql(u8, t.text, "where")) wi = i;
+            }
+            if (wi) |w| {
+                where_toks = coll_toks[w + 1 ..];
+                coll_toks = coll_toks[0..w];
+            }
+        }
+        if (where_toks) |pred| {
+            // owner expr = coll chain minus the trailing dict segment
+            if (coll_toks.len >= 3 and coll_toks[coll_toks.len - 2].kind == .op and
+                std.mem.eql(u8, coll_toks[coll_toks.len - 2].text, "."))
+            {
+                const owner_toks = coll_toks[0 .. coll_toks.len - 2];
+                const elem = collectionElemClass(ctx, coll_toks) orelse
+                    return failStmt(alloc, out, line, "where-foreach over unresolvable elem");
+                // the owner expr must be a Ref: resolve via translateExpr
+                const owner_val = translateExpr(ctx, owner_toks, 0);
+                if (owner_val.kind == .unknown) return failStmt(alloc, out, line, ctx.err);
+                // the elem's ref back to the owner class (parentOf partner)
+                var owner_cls2 = ctx.a.classByName(ctx.cls.name);
+                if (std.mem.eql(u8, owner_toks[0].text, "self")) owner_cls2 = ctx.cls;
+                var ref_field: ?[]const u8 = null;
+                if (owner_cls2) |oc| {
+                    for (elem.refs) |*r| {
+                        if (std.mem.eql(u8, r.target, oc.name)) ref_field = map.refFieldName(alloc, r.name) catch null;
+                    }
+                }
+                const rf = ref_field orelse return failStmt(alloc, out, line, "where-foreach without parent ref");
+                // register the loopvar FIRST so the predicate resolves
+                try loopvars.append(alloc, .{ .name = vname, .type_name = elem.name, .wrapped = isDeclaredVar(ctx, vname) });
+                ctx.loopvars = loopvars.items;
+                const pred_e = translateExpr(ctx, pred, 0);
+                if (pred_e.kind == .unknown) {
+                    try ctx.blocks.append(alloc, .{ .kind = .loop, .ok = false });
+                    try todoLine(alloc, out, line, ctx.err);
+                    return false;
+                }
+                const wrapped_wq = isDeclaredVar(ctx, vname);
+                if (wrapped_wq) {
+                    try out.print(alloc, "    var it_{s} = try tx.inverseOf({s}, models.{s}, .{s});\n    while (it_{s}.next()) |entry_{s}| {{\n        {s} = entry_{s}.member;\n        if ({s}) {{\n", .{ vname, owner_val.zig, elem.name, rf, vname, vname, vname, vname, pred_e.zig });
+                } else {
+                    try out.print(alloc, "    var it_{s} = try tx.inverseOf({s}, models.{s}, .{s});\n    while (it_{s}.next()) |entry_{s}| {{\n        const {s} = entry_{s}.member;\n        if ({s}) {{\n", .{ vname, owner_val.zig, elem.name, rf, vname, vname, vname, vname, pred_e.zig });
+                }
+                try ctx.blocks.append(alloc, .{ .kind = .loop, .ok = true, .shape = .seq });
+                return true;
+            }
+            return failStmt(alloc, out, line, "where-foreach base shape");
+        }
         // numeric range: `foreach i in <lo> to <hi> [reversed] do`
         {
             var to_at: ?usize = null;
