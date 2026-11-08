@@ -267,6 +267,10 @@ pub fn initOrRecover(db: *Database) Error!void {
     db.db_id = try metaFixed(db, "database_id", 16) orelse return error.FormatVersionMismatch;
 
     db.commit_seq = try metaU64(db, "commit_seq") orelse 0;
+    // Restart after a migration (offline OR activate from another
+    // process): the epoch must be reloaded, or every write commit on
+    // this handle fails the epoch check with SchemaMismatch.
+    db.schema_epoch = try metaU64(db, "schema_epoch") orelse 1;
     const hwm = try metaU64(db, "serial_hwm") orelse 0;
     const incarnation = try metaU64(db, "incarnation") orelse 0;
 
