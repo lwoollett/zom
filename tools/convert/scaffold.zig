@@ -385,8 +385,24 @@ fn emitMain(alloc: std.mem.Allocator, a: *map.Analysis, app_name: []const u8) ![
             .{ snake, h },
         );
     }
+    // JADE Orb stylesheets (addStylesheet; <@@ orb-headers @@> links
+    // them at /orb-styles/<name>). Fill .content from the harvested
+    // paths (embed or read the CSS into the table).
+    try w.p("    const stylesheets = [_]orbkit.Stylesheet{{\n", .{});
+    try w.p("        // addStylesheet entries (name, source path):\n", .{});
+    for (a.schema.stylesheets) |s| {
+        try w.p("        // .{{ .name = \"{s}\", .content = \"...\" }},  // {s}\n", .{ s.name, s.path });
+    }
+    try w.p("    }};\n\n", .{});
+    // JADE Orb virtual directories (addVirtualDirectory) — serve with
+    // orbkit.Assets; cache = the optional maxAge seconds.
+    try w.p("    // Virtual directories (mount -> source path [cache]):\n", .{});
+    for (a.schema.virtual_dirs) |v| {
+        try w.p("    //   {s} -> {s}{s}\n", .{ v.mount, v.path, if (v.cache_seconds > 0) try std.fmt.allocPrint(alloc, " [cache={d}s]", .{v.cache_seconds}) else "" });
+    }
+    try w.p("\n", .{});
     try w.p(
-        "const App = struct {{\n    fn handle(_: App, req: *orbkit.Req) void {{\n        for (routes.routes) |r| {{\n            if (std.mem.eql(u8, req.method, r.method) and std.mem.eql(u8, req.path, r.path)) {{\n",
+        "const App = struct {{\n    fn handle(_: App, req: *orbkit.Req) void {{\n        if (orbkit.serveStylesheet(req, &stylesheets)) return;\n        for (routes.routes) |r| {{\n            if (std.mem.eql(u8, req.method, r.method) and std.mem.eql(u8, req.path, r.path)) {{\n",
         .{},
     );
     for (seen.items, 0..) |h, i| {

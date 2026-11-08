@@ -412,3 +412,18 @@ test "scaffold: TA hook params materialize as prelude structs" {
     // in this schema) must NOT materialize
     try std.testing.expect(std.mem.indexOf(u8, engine, "pub const TAFPersistentTA") == null);
 }
+
+test "orb harvest: addStylesheet + addVirtualDirectory maxAge" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const schema = try parse.parse(alloc, "mini.scm", mini_src);
+    // addStylesheet harvest (linked via <@@ orb-headers @@> at
+    // /orb-styles/<name>)
+    try std.testing.expectEqual(@as(usize, 1), schema.stylesheets.len);
+    try std.testing.expectEqualStrings("main", schema.stylesheets[0].name);
+    try std.testing.expectEqualStrings("Root & \"/main.css\"", schema.stylesheets[0].path);
+    // the optional maxAge third arg -> cache_seconds
+    try std.testing.expectEqual(@as(usize, 1), schema.virtual_dirs.len);
+    try std.testing.expectEqual(@as(u32, 3600), schema.virtual_dirs[0].cache_seconds);
+}
