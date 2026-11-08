@@ -1,78 +1,76 @@
-# zom — Managed Object Runtime for Zig
+# zom
 
-A JADE-inspired object-management runtime: application objects, durable
-storage, relationships, collections, transactions, caches, and remote
-access as **one coherent system** — not a serialisation library with an
-object cache attached.
+A managed object runtime for Zig. Objects, relationships, collections,
+transactions, notifications, and remote access form **one coherent
+system** — not a serialisation library with a cache. Define a domain
+model, create managed objects, manipulate them through transactions, and
+the runtime enforces persistence, identity, relationship integrity, and
+concurrency rules. (Inspired by JADE's integrated object-management
+model; no JADE file or source compatibility.)
 
-Implemented in Zig 0.17 against [`spec.md`](spec.md) (the authoritative
-design document). Storage runs on a vendored, pinned SQLite 3.45.3
-(WAL mode, `synchronous=FULL`). No Zig compiler fork, no transparent
-persistence magic: every operation with an I/O or durability effect is an
-explicit runtime call.
+- **Version** 0.7.0 · **Zig** 0.17.0 (pinned) · **Storage** vendored
+  SQLite 3.45.3 amalgamation (WAL, `synchronous=FULL`) — no system
+  SQLite dependency, cross-checked at every `Database.open`.
+- Everything below lives in one dependency: `zom`.
 
-```text
-Application
-    |
-Generated model API (comptime-typed) / raw payload API (wire-level)
-    |
-Session / transaction / managed references
-    |
-Object Manager — identity, planner, collections, caches, notifications
-    |
-Transactional storage interface  ->  SQLite reference backend
-    |
-(TCP authority daemon + remote clients — same semantics, P2)
-```
+## What you get
 
-## Feature summary
+- **Stable identity** — database-qualified OIDs with never-reused
+  serials; typed references (`Ref(T)`, `?Ref(T)`) with commit-time class
+  checking.
+- **Snapshot transactions** — serializable optimistic validation,
+  read-your-writes overlay, per-transaction resource limits.
+- **Conflicts are values, never silent reruns** — `commit()` returns a
+  `CommitResult` union; deterministic rule violations are errors.
+- **Durable idempotent commits** — request keys make retries safe; every
+  commit outcome can be looked up after a crash.
+- **Persistent collections** — sets, dictionaries (unique or multi), and
+  ordered sequences, first-class and transactional.
+- **Relationships with automatic maintenance** — inverses, member-key
+  dictionaries, conditional inverses, and deletion policies
+  (`restrict` / `nullify` / `cascade`) with ownership-cycle rejection.
+- **Single inheritance** — subclasses join ancestor dictionaries and
+  relationships implicitly.
+- **Auto-increment properties** — global or per-owner scopes, assigned
+  atomically at create.
+- **Immutable objects** (`freeze`/`thaw`), **process-local and
+  node-shared transients**, **dynamic properties**, and blessed scalar
+  types (`Decimal`, `Date`, `Time`, `TimeStamp`).
+- **Change notifications**, a structured per-database **event log**, a
+  durable **event outbox**, and a logical **certifier**.
+- **Remote access** — an authenticated TCP authority serving the same
+  semantics: server + client with edition-certificate caching, an
+  ordered durable change stream, and server-executed methods.
+- **Schema migration** — offline plans, plus online-prepared shadow
+  migration. **Restart recovery** with authority incarnations.
 
-| Milestone | Capabilities |
-|---|---|
-| **P0 — persistent core** | Stable OIDs (never reused), typed refs, canonical property codec, snapshot transactions with serializable optimistic validation, editions, persistent sets/dicts, durable idempotent commit outcomes, request-key retention watermarks, restart recovery, per-transaction resource limits, fault injection, generative reference-model testing |
-| **P1 — local manager** | Automatic inverses, member-key dictionaries, deletion policies (restrict / nullify / cascade), ownership with cycle rejection, **single inheritance** (hierarchy-checked casting, base-typed reads, polymorphic field writes), reference-edge inventory, process-local & node-shared transients, offline + online-prepared schema migration, logical certifier, consistent backup, inspection API |
-| **P2 — distributed runtime** | Authenticated TCP authority daemon, remote sessions/transactions, batched reads with **edition certificates**, client cache with gap/resync handling, ordered durable change stream with long-poll subscription, registered server execution, runtime notifications, durable outbox |
-| **P3 — advanced** | Conditional relationships, descriptor-backed dynamic properties, immutable objects (`freeze` / authority-level `thaw`), fine-grained per-entry collection conflict tracking, online migration preparation (shadow + atomic activation) |
+## Quick start
 
-All acceptance, semantic, generative, fault-injection, and remote
-test suites pass in Debug **and** ReleaseSafe with zero leaks.
-
-## Quickstart
-
-```sh
-zig build test              # full test suite (Debug)
-zig build -Doptimize=ReleaseSafe test
-zig build run               # embedded demo: objects, dictionary, roots, restart
-zig build bench             # performance evaluation suite (all spec workloads)
-zig build -Doptimize=ReleaseFast bench   # representative numbers
-```
-
-The demo binary (`src/main.zig`) exercises the typed API end to end;
-every database also appends a structured event log to
-`<path>.events.log` (disable via `Database.open(..., .{ .event_log = .off })`).
-
-Full example applications live in [`examples/`](examples/) — including
-[`examples/auction-house/`](examples/auction-house/), a live auction house
-that combines all three deployment faces in one system: an authority
-(embedded database + wire protocol + HTTP live board), auctioneer and
-bidder consoles as remote clients with optimistic bidding, conflict
-retry, immutable audit records, a change-stream watch mode, and restart
-durability.
+Add the dependency (or use a `.path = "..."` entry for a local checkout):
 
 ```sh
-zig build run-auction-house -- serve --seed    # the authority
-zig build run-auction-house -- bid --as alice   # a bidder console
-zig build run-auction-house -- house            # the auctioneer console
+zig fetch --save git+https://github.com/lwoollett/zom#v0.7.0
 ```
-
-## The API in one look
 
 ```zig
+// build.zig
+const zom_dep = b.dependency("zom", .{ .target = target, .optimize = optimize });
+root_module.addImport("zom", zom_dep.module("zom"));
+```
+
+Declare classes as plain structs with a `zom` metadata declaration:
+
+```zig
+const std = @import("std");
+const zom = @import("zom");
+// A class's own `pub const zom = ...` shadows the module name inside
+// field types — alias Ref at file scope.
+const Ref = zom.Ref;
+
 const Customer = struct {
     pub const zom = .{
-        .class_id = 2001,                       // stable, explicit ids
+        .auto_ids = true, // derive class/property ids from names
         .layout_version = 1,
-        .property_ids = .{ .name = 1, .credit_limit = 2 },
     };
     name: []const u8,
     credit_limit: i64,
@@ -80,290 +78,330 @@ const Customer = struct {
 
 const Order = struct {
     pub const zom = .{
-        .class_id = 2002,
+        .auto_ids = true,
         .layout_version = 1,
-        .property_ids = .{ .order_number = 1, .amount = 2, .customer = 3 },
         .relationships = .{
             .customer = .{
-                .id = 20,
                 .cardinality = .one_to_many,
-                .on_delete = .nullify,
-                .member_key = .{ .field = .order_number, .unique = true },
-                // .condition = .{ .field = .status, .equals = 1 },  // P3
+                .on_delete = .restrict,
             },
         },
     };
     order_number: i64,
     amount: f64,
-    customer: ?zom.Ref(Customer) = null,
+    customer: ?Ref(Customer) = null,
 };
+```
 
-const db = try zom.Database.open(alloc, "app.db", .{});
-defer db.close();
-try db.registerClass(Customer);
-try db.registerClass(Order);
+Open the database, register the model, and transact:
 
-var session = db.session();
-var tx = try session.begin(.read_write);
-defer tx.deinit();
+```zig
+pub fn main(init: std.process.Init) !void {
+    const arena: std.mem.Allocator = init.arena.allocator();
+    const path = try std.fmt.allocPrintSentinel(arena, "/tmp/zom-demo.db", .{}, 0);
 
-const customer = try tx.create(Customer, .{ .name = "Acme", .credit_limit = 1000 });
-const order = try tx.create(Order, .{ .order_number = 1, .amount = 9.0, .customer = customer });
-try tx.setRoot("main-customer", customer);
+    const db = try zom.Database.open(arena, path, .{});
+    defer db.close();
+    try db.registerClass(Customer);
+    try db.registerClass(Order);
 
-// Derived state, computed from authoritative edges:
-var it = try tx.mkIter(customer, Order, .customer);   // keyed by order_number
-try tx.inverseCount(customer, Order, .customer);
+    var session = db.session();
+    defer session.deinit();
 
-switch (try tx.commit()) {
-    .committed => |c| std.debug.print("seq {d}\n", .{c.commit_sequence}),
-    .conflict => |c| std.debug.print("{any}\n", .{c}),  // conflicts are VALUES
+    var tx = try session.begin(.read_write);
+    defer tx.deinit();
+
+    const customer = try tx.create(Customer, .{ .name = "Acme", .credit_limit = 1000 });
+    try tx.setRoot("main-customer", customer);
+    const o1 = try tx.create(Order, .{
+        .order_number = 1001,
+        .amount = 12.5,
+        .customer = customer,
+    });
+    _ = o1;
+
+    switch (try tx.commit()) {
+        .committed => |info| std.debug.print("committed at sequence {d}\n", .{info.commit_sequence}),
+        .conflict => |c| std.debug.print("conflict: {}\n", .{c}),
+    }
 }
 ```
 
-Single inheritance is declared in the `zom` metadata (base property ids
-are retained; the subclass redeclares inherited Zig fields with the
-parent's types):
+Reopen later and read it back — `zig build run` in this repo runs a
+slightly larger embedded demo (objects, a dictionary, a named root,
+commit, restart):
 
-```zig
-const Dog = struct {
-    pub const zom = .{
-        .class_id = 2003,
-        .inherits = Animal,               // single inheritance
-        .layout_version = 1,
-        .property_ids = .{ .barks = 4 },  // additions only; base ids retained
-    };
-    name: []const u8,                     // inherited fields, redeclared
-    tag_no: i64,
-    kennel: ?zom.Ref(Owner) = null,
-    barks: bool,
-};
-
-// Base-typed views see subclass instances (reads, roots, dictionaries,
-// inverses); writes of inherited fields splice the payload safely.
-const as_animal = dog.upcast(Animal);            // compile-time checked
-const as_dog = try tx.cast(as_animal, Dog);      // runtime hierarchy check
-try std.testing.expect(as_dog != null);
+```text
+committed at sequence 1
+root 'main-customer': Acme (credit 1000)
+orders by number (2 entries):
+  #1001: amount 12.5 -> Acme
+  #1002: amount 7 -> Acme
 ```
 
-### Auto ids & auto-increment (opt-in)
+## Model declarations
 
-With `auto_ids = true`, class/property/relationship ids are derived
-comptime from names (own FNV-1a 64 + splitmix64 — never `std.hash` —
-pinned by golden tests). Every struct field becomes a property;
-`property_ids` becomes a partial-override/collision hatch; explicit
-values always win. The trade: **renaming a class or field changes its
-derived id** — that is a schema change (bump `layout_version`).
+The `pub const zom = .{ ... }` decl on each struct is the entire schema
+language:
 
-```zig
-const Lot = struct {
-    pub const zom = .{
-        .auto_ids = true,                        // derive omitted ids
-        .layout_version = 1,
-        .relationships = .{
-            .house = .{                           // rel id derived (global scope)
-                .on_delete = .restrict,
-                .member_key = .{ .field = .lot_no, .unique = true },
-            },
-        },
-        .auto_increment = .{
-            .lot_no = .{ .per = .house },        // per-owner counter
-            .qty = .{},                          // global per-(class, prop)
-        },
-    };
-    lot_no: u64 = 0,                             // 0 at create = "assign me"
-    qty: i64 = 0,
-    house: ?zom.Ref(House) = null,
-};
+| Field | Meaning |
+| --- | --- |
+| `.class_id = n` | Explicit stable class id. Optional when `auto_ids` is on. |
+| `.auto_ids = true` | Derive class, property, and relationship ids from names (stable per name) — no hand-numbering. |
+| `.layout_version = n` | Payload layout epoch; used by migration. |
+| `.property_ids = .{ .field = n, ... }` | Explicit stable property ids (or derived under `auto_ids`). |
+| `.inherits = Parent` | Single inheritance: subclass instances join the ancestor's dictionaries; redeclaring an inherited relationship is a compile error. |
+| `.relationships = .{ ... }` | Reference-field declarations (below). |
+| `.auto_increment = .{ ... }` | Auto-increment property declarations (below). |
 
-const lot = try tx.create(Lot, .{ .house = house });
-try std.testing.expectEqual(@as(u64, 1), try tx.get(lot, .lot_no));
-```
+Supported field types: `bool`, `i8`–`i64`, `u8`–`u64`, `f32` (widens to
+a canonical `f64`), `f64`, `[]const u8`, `Ref(T)` / `?Ref(T)`,
+collection refs (`SetRef(T)`, `DictRef(T, K)`, `SeqRef(T)` — owned
+collections whose lifetime follows the owner), and the blessed scalars
+`zom.Decimal` (fixed-point), `zom.Date`, `zom.Time`, `zom.TimeStamp`
+(civil/epoch milliseconds, formatting included).
 
-Auto-increment values assign at **create time** (embedded read-your-
-writes immediately; remote `create` responses carry the assigned
-`(property_id, value)` pairs). Counters are strictly monotone per
-scope, **never reused** across abort/rollback/crash (durable range
-reservations, gaps allowed — the same discipline as serials). A
-non-zero value at create is an explicit import that advances the
-counter's durable mark first (the migration path; see also
-`db.primeAutoIdCounter`). Values are immutable afterwards (`set` →
-`AutoIdImmutable`); a null `.per` scope at create is
-`AutoIdScopeRequired`.
+Properties are addressed at comptime by field name — `tx.get(o, .name)`
+— and encoded canonically by property id, so payload layouts are stable
+across process restarts and the wire.
 
-Remote mode is the same semantics over TCP:
+### Relationships
 
 ```zig
-const server = try zom.Server.start(alloc, db, auth_token);
-const client = try zom.Client.connect(alloc, "127.0.0.1", server.port(), auth_token);
-const tx = try client.begin(.read_write);
-const res = try tx.create(class_id, layout, payload_bytes);
-// res.serial: server-allocated; res.assigned: auto-increment values
-const result = try tx.commit(.{ .client_id = id, .request_id = rid, .request_seq = 1 });
+.relationships = .{
+    .project = .{                      // the reference FIELD name
+        .id = 300,                     // optional under auto_ids
+        .cardinality = .one_to_many,   // or .one_to_one
+        .on_delete = .cascade,         // .restrict | .nullify | .cascade
+        .member_key = .{ .field = .priority, .unique = false },
+        // .condition = .{ .field = .active, .equals = true },  // conditional inverse
+    },
+},
 ```
 
-## Relationships and cardinality
+- `on_delete` governs **incoming** references when a target is deleted:
+  `.restrict` rejects the delete while references exist, `.nullify`
+  clears optional references on referrers, `.cascade` makes the referrer
+  owned (at most one owner per object; cycles rejected; atomic cascade
+  within the commit budget).
+- `member_key` maintains a **dictionary per owner** keyed by the
+  declared source fields (compound keys via `.fields = .{ .a, .b }`),
+  iterated in ascending key order. `.unique = true` makes duplicate keys
+  a commit-time conflict.
+- The reference field is authoritative; inverses, member-key
+  dictionaries, and the edge inventory are derived and repaired at
+  commit.
 
-Relationship declarations carry deletion policies, optional conditions,
-and optional member keys (keyed dictionaries derived from edges).
-Two rules that are easy to miss:
+Read relationships from either side:
 
-- **`one_to_one` is unique on BOTH endpoints.** At most one referencing
-  object per target holds at commit — two sources pointing at the same
-  target conflict with `duplicate_key`. The shape "many children each
-  point at one shared parent" (e.g. each rate row points at its agent,
-  and an agent has one rate *per category*) is a **`one_to_many`**
-  relationship, optionally with a member-key dictionary for keyed
-  lookup — not `one_to_one`.
-- **Member-key dictionaries are read-your-writes.** `mkGet` / `mkIter`
-  (and the raw/wire `mkEntries`) reflect the reading transaction's
-  staged final state: a member created, rekeyed, or deleted earlier in
-  the same transaction is visible immediately, never served stale from
-  the committed index.
+```zig
+// inverses of Customer.customer:
+var it = try tx.inverseOf(customer, Order, .customer); // who references me
+const n = try tx.inverseCount(customer, Order, .customer);
+// the owner's member-key dictionary:
+var mk = try tx.mkIter(customer, Order, .customer);    // (key, member) pairs in key order
+```
 
-## Iterators: one entry shape
+### Auto-increment properties
 
-Every membership iterator yields an entry struct whose `.member` is a
-typed ref — no bare-ref iterators, no per-API conventions:
+```zig
+.auto_increment = .{
+    .lot_no = .{ .per = .house },  // counter scoped per owner (a Ref field)
+    .qty = .{},                    // global counter for this property
+},
+```
 
-| Call | `it.next()` yields |
-|---|---|
-| `tx.allInstances(T)` | `?struct { member: Ref(T) }` |
-| `tx.inverseOf(target, S, .f)` / `tx.setIter(set)` | `?struct { member: Ref(T) }` |
-| `tx.seqIter(seq)` | `?struct { position: u64, member: Ref(T) }` |
-| `tx.dictIter(dict)` / `tx.mkIter(owner, S, .f)` | `?struct { key: K, member: Ref(T) }` |
+A `0` in the create payload means "assign me" (allocation happens at
+create time); a non-zero value is an explicit import that advances the
+durable high-water mark first. Values are immutable after create.
+Inherited declarations keep the ancestor's counter identity across
+subclasses.
 
-`allInstances(T)` enumerates the class extent (base class + registered
-subclasses, deterministic serial order, read-your-writes) with no
-member-key or collection in sight; concurrent instance creation/deletion
-conflicts the scanning transaction with `.instance_conflict`.
+## Transactions and conflicts
 
-## Concurrency (embedded)
+```zig
+var tx = try session.begin(.read_write); // or .read_only
+defer tx.deinit();                       // abort() to discard early
+```
 
-- One `Database` may be shared across threads; commits and serial /
-  auto-increment allocation serialise on the database's internal writer
-  mutex.
-- `session.begin(...)` is safe to call concurrently from many threads on
-  ONE `Session` — each transaction owns a private snapshot connection
-  and arena. Session-local transients (`createTransient` and friends)
-  are unsynchronized: use one session per thread if you use transients.
-- A `Transaction`, its iterators, and its slices are
-  **single-thread-affine** — never cross threads with them.
-- Don't `deinit` a `Session`/`Database` while its transactions are live.
-- The runtime does NOT protect application-level read-modify-write
-  invariants spanning transactions (e.g. `next_pos = max + 1`):
-  serialise them with a `zom.Mutex`, or lean on optimistic conflicts and
-  retry. See `examples/kanban-web` for the pattern.
+Core surface (see `src/transaction/transaction.zig` for the full list,
+including `*Raw` payload-level variants of everything):
 
-## Practical notes & gotchas
+| Area | Methods |
+| --- | --- |
+| Objects | `create`, `get`, `set`, `delete`, `cast`, `instanceOf`, `readEdition`, `freeze` |
+| Roots | `getRoot`, `setRoot`, `removeRoot` |
+| Sets | `createSet`, `setAdd`, `setRemove`, `setContains`, `setIter`, `setCount` |
+| Dicts | `createDict`, `createDictMulti`, `dictPut`, `dictRemove`, `dictGet`, `dictIter`, `dictCount` |
+| Sequences | `createSeq`, `seqAppend`, `seqInsertAt`, `seqRemoveAt`, `seqSetAt`, `seqSwap`, `seqGet`, `seqIter`, `seqCount` |
+| Derived | `inverseOf`, `inverseCount`, `inverseContains`, `mkIter`, `mkGet`, `mkContains`, `mkCount`, `allInstances` |
+| Events | `emitEvent` (durable outbox, atomic with the commit) |
+| Commit | `setRequestKey`, `commit` |
 
-- **Clocks.** `zom.monotonicNanos()` for elapsed-time domains;
-  `zom.wallClockMillis()` for calendar facts (closure dates, sale
-  timestamps). Both are exported from the root module — applications
-  never hand-roll `clock_gettime` bindings.
-- **When `registerClass` matters.** Payload-only classes (plain
-  properties, collections keyed by element class) work without it, but
-  **register every persistent class**: relationships (inverses,
-  member-key dictionaries), deletion policies, inheritance casts, and
-  commit-time reference validation all resolve through the registry —
-  an unregistered relationship field fails the commit with
-  `InvalidReference`.
-- **Supported field types.** `bool`, `i8..i64`, `u8..u64`, `f32`, `f64`,
-  `[]const u8`, `Ref(T)`/`?Ref(T)`. Narrow ints encode in the canonical
-  8-byte form; `f32` widens to `f64` (exact) — one payload shape for
-  all widths. Collection dict KEYS stay `i64`/`u64`/`[]const u8`.
-- **String lifetimes.** `tx.get` returns slices owned by the
-  transaction arena — valid until the transaction ends. Copy
-  (`dupe`) anything that outlives it.
-- **Entropy.** `zom.fillRandomBytes(buf)` — platform-fallback crypto
-  bytes; Zig 0.17 has no `std.crypto.random` without an `Io`, so get
-  yours here instead of re-declaring the externs. For bounded draws use
-  `zom.randomBelow(n)` (unbiased `[0, n)`; shuffles, dice, sampling).
-- **Sleeping.** `zom.sleepMs(ms)` — the libc `usleep` wrapper the
-  runtime itself uses; `std.Thread.sleep` does not exist in 0.17, so
-  don't re-declare the extern per app.
-- **`@intCast` into `anytype` parameters.** `tx.set(ref, .field,
-  @intCast(x))` cannot compile (an `anytype` parameter gives the cast no
-  result type). Write `@as(FieldType, @intCast(x))` — usually
-  `@as(i64, @intCast(x))` or `@as(u64, @intCast(x))`.
-- **Collection handles persist by serial.** Store the oid's serial
-  (e.g. as an `i64` property) and reconstruct with
-  `tx.collectionFromSerial(zom.SeqRef(T), serial)` — no internals.
-- **Method bodies get scratch memory.** A registered method's
-  `run(tx, input, out_alloc)` should allocate intermediate structures
-  (key arrays, candidate lists) with `tx.arena()` — transaction-lifetime
-  scratch — reserving `out_alloc` for the bytes returned to the caller.
-- **Remote commit is bind-then-switch.** `tx.commit(null)` returns an
-  error union, so `switch (tx.commit(null) catch {})` does not compile
-  (the `catch {}` makes the operand void). Bind first, then switch:
+Transactions read from a committed snapshot with a read-your-writes
+overlay. At `commit()`, every recorded read dependency is validated
+against the current authoritative state; anything that moved yields a
+conflict **value** and the storage transaction rolls back:
 
-  ```zig
-  const result = tx.commit(null) catch |err| return err;
-  switch (result) { .committed => ..., .conflict => |c| ... }
-  ```
+```zig
+switch (try tx.commit()) {
+    .committed => |info| ...,
+    .conflict => |c| {
+        // c.kind, c.serial, c.expected_edition, c.found_edition
+        // (c.key/rel_id/owner_serial for duplicate_key)
+        return retryTheTransaction();
+    },
+}
+```
 
-  The embedded `tx.commit()` has the same shape (`Error!CommitResult`):
-  `switch (try tx.commit())` works when conflicts propagate as errors,
-  but handling a conflict VALUE requires binding first. Conflicts are
-  values by design — they are expected outcomes with structured
-  payloads (kind / serial / expected / found), not exceptional control
-  flow, so every `catch {}` that silently discards one is a bug.
-- **Deleting a created object runs the full planner at commit.** Create,
-  create children, delete the parent in one transaction: cascade
-  children are discarded with it, nullify children commit cleared,
-  restrict referrers reject the commit (T-34). The serial is burned;
-  read-your-writes may still show staged children until the commit —
-  the planner finalises inside `commit()`.
+| `ConflictKind` | Meaning |
+| --- | --- |
+| `edition_mismatch` | Object edition changed since it was read. |
+| `absence_violated` | Object was absent when read, exists at validation. |
+| `concurrent_delete` | Object was present when read, since deleted. |
+| `collection_conflict` | Collection revision changed. |
+| `root_conflict` | Root directory revision changed. |
+| `duplicate_key` | Final-state uniqueness failed (unique dict / member key). |
+| `reference_conflict` | Incoming-reference set changed since an inverse read. |
+| `entry_conflict` | One dictionary entry changed since it was read. |
+| `instance_conflict` | Class extent changed since `allInstances`. |
 
-- **`Server.stop()` waits for clients.** Every connected `zom.Client`
-  must be `close()`d before `stop()` returns — the server waits for all
-  connection threads to drain. The discipline: register
-  `defer server.stop()` FIRST and `defer client.close()` after it, so
-  LIFO closes clients first. A forgotten close manifests as `stop()`
-  waiting (1 ms poll loop), not an error.
-- **A crashed test binary hangs `zig build test`** (the listen-mode
-  runner never notices the dead process). Bisect with
-  `zig build test -Dtest-filter=<substring>`, or run the cached binary
-  directly: `.zig-cache/o/*/test`.
+**Idempotency:** attach a `RequestKey` (`client_id`, `request_id`,
+monotonic `request_seq`) before commit. If the connection dies after the
+durable `COMMIT`, replaying the same key returns the recorded outcome
+instead of applying the mutation twice (`lookupOutcome`,
+`collectOutcomes`).
 
-## Measured performance
+Every transaction is bounded (`Limits`): max duration 60 s, 100 k
+recorded reads, 10 k staged objects, 16 MiB staged payload, 1 k
+iterators — tune via `OpenOptions.limits`.
 
-ReleaseFast, desktop-class hardware (see `zig build bench` for the
-labelled report; no target is asserted without declared settings):
+## Storage and concurrency model
 
-| Workload | Result |
-|---|---|
-| Independent durable commits | ~3.8k/s (p50 ≈ 260 µs) |
-| Point reads | ~515k reads/s |
-| Inverse traversal (200 members) | p50 ≈ 117 µs |
-| Remote batched reads (200 objects) | p50 ≈ 819 µs, warm batches −53% bytes via certificates |
-| Offline / online migration | ~550k / ~356k objects/s |
+- One **authority** process opens a database file read-write. Inside the
+  process, sessions are serialized by a database mutex; SQLite runs in
+  WAL mode with `synchronous=FULL`.
+- Other processes/nodes never open the SQLite files — they connect over
+  TCP (below). Remote application nodes get the same semantics through
+  the authority.
+- Serials are allocated from a durable range allocator and never reused;
+  restart recovery bumps an authority incarnation so stale caches
+  invalidate.
+
+## Remote access
+
+```zig
+// authority side
+const server = try zom.Server.start(alloc, db, auth_token); // or startOn(alloc, db, token, port)
+defer server.stop();
+std.debug.print("listening on {d}\n", .{server.port()});
+
+// register server-executed methods (clients send an id + payload, never code):
+try server.registerMethod(.{
+    .method_id = settle_method_id,
+    .run = settleLot, // fn (tx: *zom.Transaction, input: []const u8, out_alloc) ![]const u8
+});
+```
+
+```zig
+// client side
+const client = try zom.Client.connect(alloc, "127.0.0.1", port, auth_token);
+defer client.close();
+
+var tx = client.begin(.read_write);
+_ = try tx.create(class_id, layout_version, payload); // payload-level mirror of Transaction
+const result = try tx.read(serial);                   // + readBatch with edition-certificate caching
+try tx.commit(.{ .client_id = id, .request_id = rid, .request_seq = seq });
+```
+
+- Token-authenticated TCP, protocol version 4 (wire handshake gates
+  compatibility, not the zom version string).
+- The client caches reads and validates them by edition certificate
+  inside the server's transaction snapshot — stale caches never serve
+  authoritative values.
+- **Ordered change stream:** `subscribeChanges()` → cursor,
+  `pollChanges(timeout_ms)` → durable change batches.
+- **Event outbox:** events staged with `tx.emitEvent` are persisted
+  atomically with the commit and consumed via `readOutbox` /
+  `ackOutbox` with per-consumer positions.
+- `client.allocateIds(count)` reserves serial ranges client-side;
+  `client.thaw`, `client.executeMethod`, roots, collections, inverses,
+  dynamic properties — all mirrored over the wire.
+
+## Events, notifications, diagnostics
+
+- **Event log** — every decision and apply site is logged to
+  `<db path>.events.log` by default (`OpenOptions{ .event_log = .off }`
+  or `.path = "..."` to change). A complete debugging trail.
+- **Notifications** — best-effort in-process delivery after durability:
+  subscribe a callback to `db.notifications`, call `dispatch` from your
+  event loop. Kinds: `object_changed`, `object_deleted`,
+  `collection_changed`.
+- **Certifier** — `db.certify(alloc)` returns a `Report` checking
+  derived state against authoritative payloads in **both** directions
+  (every stored derived row is reproducible, and every payload's implied
+  derived rows exist), including dynamic references.
+- **Inspection** — `db.inspect()` reports incarnation, commit sequence,
+  schema epoch, serial watermarks, and row counts; `db.backupTo(path)`
+  takes a backup.
+
+## Schema migration
+
+Registering classes on reopen is routine (new tables/indexes are created
+idempotently; column additions go through `pragma_table_info` + `ALTER`).
+For layout changes, build a `MigrationPlan` and either apply it offline
+(`db.migrateSchema(plan)`) or prepare it online:
+`db.migrationShadowStep(plan, max_rows)` converts rows in batches
+against live traffic, then `db.migrationActivate(plan)` switches over.
+
+## Examples
+
+| Example | Run | What it shows |
+| --- | --- | --- |
+| [todo-tui](examples/todo-tui/) | `zig build run-todo-tui` | Terminal task manager: cascade delete, member-key dictionaries, freeze, roots, event log |
+| [kanban-web](examples/kanban-web/) | `zig build run-kanban-web` → http://127.0.0.1:8787 | Single-binary web app: HTTP server on zom's TCP stack, per-column dictionaries, live polling, persistence across restarts |
+| [remote-monitor](examples/remote-monitor/) | `zig build run-remote-monitor` | Live ANSI dashboard as a remote client: auth, change stream, batched reads with edition caching |
+| [auction-house](examples/auction-house/) | `zig build run-auction-house` | The works in one system: embedded authority (wire + HTTP board), remote auctioneer/bidder consoles, optimistic bidding with conflict retry, immutable bids, atomic server-executed settle |
+
+Build all four with `zig build examples`.
+
+## Benchmarks
+
+`zig build bench` runs every workload (latencies in µs); use
+`zig build -Doptimize=ReleaseFast bench` for representative numbers:
+repeated reads, traversal, independent updates, shared-collection
+inserts, in-place sequence storms, member-key updates, cascade deletes,
+remote reads, notifications, long readers, migration.
+
+## Testing
+
+```sh
+zig build test                         # full suite (Debug) — must pass
+zig build -Doptimize=ReleaseSafe test  # must also pass
+```
+
+Twenty-three suites under `tests/` cover the acceptance milestones
+(P0–P3), collections and sequences, relationships, inheritance,
+auto-id/auto-increment, remote parity (embedded vs. wire),
+protocol fuzzing, event-log sweeps, and a **generative tester** that
+replays random operation sequences against an in-memory reference model
+and compares state after every commit.
 
 ## Repository layout
 
 ```text
-spec.md                  authoritative specification
-build.zig                build + test + bench steps; vendored sqlite compile
-vendor/sqlite/           pinned SQLite 3.45.3 amalgamation
 src/
-  model/                 ids (Oid/Ref), schema descriptors, codec, registry
-  runtime/               Database core, storage schema (DDL/meta), migration,
-                         sessions, transients, mutex
-  transaction/           transaction core, types, staging helpers, commit
-                         pipeline, snapshot iterators
-  collection/            set/dict deltas, canonical keys
-  storage/sqlite.zig     hand-written bindings (pinned version checked at open)
-  transport/             libc TCP, wire protocol, authority server + dispatch,
-                         client + change-stream cache coherence
-  events/                bounded notifications
-  diagnostics/           event log, logical certifier
-  bench.zig              performance evaluation harness
-tests/                   acceptance / behaviour / generative suites
-                         (registered in tests/all.zig)
-examples/                todo-tui, kanban-web, remote-monitor, auction-house
+  model/        class metadata, registry, canonical codec, scalars, auto-id
+  runtime/      Database, Session, schema DDL, migration, entropy, mutex
+  storage/      SQLite bindings (vendored amalgamation in vendor/sqlite)
+  transaction/  Transaction API + commit pipeline (validate/apply/digest)
+  collection/   persistent sets, dictionaries, sequences
+  transport/    TCP net, protocol, server, client, change stream
+  events/       notification queues
+  diagnostics/  event log, certifier
+tests/          twenty-three test suites (registered in tests/all.zig)
+examples/       todo-tui, kanban-web, remote-monitor, auction-house
 ```
 
-Design boundaries, invariants (INV-01…INV-16), and the acceptance-test
-matrix live in [`spec.md`](spec.md). Guidance for working in this repo
-(build/test commands, hard design rules, gotchas) is in
-[`AGENTS.md`](AGENTS.md).
+The semantic version lives in `src/root.zig` (`zom.version`); wire
+compatibility is gated separately by `zom.protocol.protocol_version`.
