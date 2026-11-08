@@ -6,3 +6,4 @@ zig-out/
 *.events.log
 .DS_Store
 .playwright-cli/
+docs/plans/
