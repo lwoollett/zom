@@ -356,7 +356,7 @@ against live traffic, then `db.migrationActivate(plan)` switches over.
 
 ## Examples
 
-Two applications exercise the surfaces end to end:
+Three applications exercise the surfaces end to end:
 
 **[auction-house](examples/auction-house/)** (`zig build run-auction-house`) —
 a live auction in one binary: an embedded authority serving both the wire
@@ -373,7 +373,15 @@ unique/multi dictionaries, ordered sequences with O(1) in-place
 dies with it), compound member keys, `allInstances` scans, and the
 `certifier`.
 
-Build both with `zig build examples`.
+**[museum](examples/museum/)** (`zig build run-museum`) — a catalogue
+REPL for schema-over-time: single inheritance (base-typed ledgers,
+`cast`/`instanceOf`, inherited auto-increment counters), runtime
+dynamic properties, the embedded raw payload face, and an
+online-prepared migration between two layouts of one class (shadow
+batches → atomic activate), plus `Date`/`Decimal` scalars and
+`backupTo`.
+
+Build all three with `zig build examples`.
 
 ## Benchmarks
 
@@ -410,7 +418,7 @@ src/
   events/       notification queues
   diagnostics/  event log, certifier
 tests/          twenty-three test suites (registered in tests/all.zig)
-examples/       auction-house (remote/durability) and jukebox (collections)
+examples/       auction-house (remote/durability), jukebox (collections), museum (schema over time)
 ```
 
 The semantic version lives in `src/root.zig` (`zom.version`); wire
