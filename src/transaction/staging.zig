@@ -66,7 +66,7 @@ pub fn resolveSerial(tx: *Transaction, serial: u64) Error!Resolved {
     }
     return .{
         .class_id = @intCast(@max(stmt.columnInt(0), 0)),
-        .layout_version = @intCast(std.math.clamp(stmt.columnInt(1), 0, std.math.maxInt(i32))),
+        .layout_version = @intCast(std.math.clamp(stmt.columnInt(1), 0, std.math.maxInt(u32))),
         .edition = edition,
         .flags = @intCast(std.math.clamp(stmt.columnInt(3), 0, std.math.maxInt(u32))),
         .payload = try tx.arena().dupe(u8, stmt.columnBlob(4)),
