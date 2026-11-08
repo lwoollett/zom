@@ -26,10 +26,10 @@ passes `zig build test`.
 
 | App | Statements | Translated | Coverage | Methods fully translated |
 | --- | --- | --- | --- | --- |
-| JVSummit | 152 | 135 | **88%** | 14/21 |
-| AnyList | 103 | 94 | **91%** | 21/25 |
-| Dealer | 597 | 558 | **93%** | 48/62 |
-| JadeStudio (merged) | 34 | 28 | **82%** | 5/9 |
+| JVSummit | 152 | 137 | **90%** | 15/21 |
+| AnyList | 103 | 96 | **93%** | 21/25 |
+| Dealer | 597 | 564 | **94%** | 51/62 |
+| JadeStudio (merged) | 34 | 31 | **91%** | 6/9 |
 
 (AnyList's statement total shrank 116→103: get/set MAPPING methods
 over virtual Decimal attrs are subsumed whole by the computed helpers
