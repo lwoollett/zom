@@ -228,6 +228,34 @@ const ExprCtx = struct {
     }
 };
 
+/// self.beginTimer(delay, kind, tag) — JADE timers arm the process-
+/// global wheel (orbkit.timers via the prelude helper); the app main
+/// loop pumps fireDue and dispatches timerEvent.
+fn translateBeginTimer(ctx: *ExprCtx, line: []const u8, owner_zig: []const u8, rest: []const Tok, out: *std.ArrayListUnmanaged(u8), alloc: std.mem.Allocator) !bool {
+    const close = matchParen(rest) orelse return failStmt(alloc, out, line, "unbalanced beginTimer");
+    // rest starts AT '(': close is its offset here — span is close+1
+    if (close + 1 != rest.len) return failStmt(alloc, out, line, "trailing tokens after beginTimer");
+    const args = argList(ctx, rest[1..close]);
+    if (args.len != 3) return failStmt(alloc, out, line, "beginTimer arity");
+    for (args) |a| {
+        if (a.kind == .unknown) return failStmt(alloc, out, line, ctx.err);
+    }
+    try out.print(alloc, "    try xlateBeginTimer(tx, {s}, {s}, {s}, {s});\n", .{ owner_zig, args[0].zig, args[1].zig, args[2].zig });
+    return true;
+}
+
+/// self.endTimer(tag) — cancels the (serial, tag) timer.
+fn translateEndTimer(ctx: *ExprCtx, line: []const u8, owner_zig: []const u8, rest: []const Tok, out: *std.ArrayListUnmanaged(u8), alloc: std.mem.Allocator) !bool {
+    const close = matchParen(rest) orelse return failStmt(alloc, out, line, "unbalanced endTimer");
+    // rest starts AT '(': close is its offset here — span is close+1
+    if (close + 1 != rest.len) return failStmt(alloc, out, line, "trailing tokens after endTimer");
+    const args = argList(ctx, rest[1..close]);
+    if (args.len != 1) return failStmt(alloc, out, line, "endTimer arity");
+    if (args[0].kind == .unknown) return failStmt(alloc, out, line, ctx.err);
+    try out.print(alloc, "    try xlateEndTimer(tx, {s}, {s});\n", .{ owner_zig, args[0].zig });
+    return true;
+}
+
 /// A parsed JADE expression reduced to (zig_text, kind). `.opt` is a
 /// NULLABLE local/loopvar read: raw for null-checks and optional
 /// assignments, unwrapped (orelse error.JadeNull) at arg/value sites.
@@ -622,9 +650,31 @@ fn translatePrimary(ctx: *ExprCtx, toks: []const Tok) XExpr {
     // app.<builtin>
     if (toks.len >= 3 and std.mem.eql(u8, w, "app") and toks[1].kind == .op and std.mem.eql(u8, toks[1].text, ".")) {
         const fn_name = toks[2].text;
-        if (std.mem.eql(u8, fn_name, "getUTCTime") and toks.len == 3) {
+        if (std.mem.eql(u8, fn_name, "getUTCTime") and (toks.len == 3 or
+            (toks.len == 5 and toks[3].kind == .op and std.mem.eql(u8, toks[3].text, "(") and
+                toks[4].kind == .op and std.mem.eql(u8, toks[4].text, ")"))))
+        {
             // JADE app.getUTCTime(): civil Time — epoch millis mod day
             return .{ .zig = "zom.Time{ .millis = @mod(zom.wallClockMillis(), 86_400_000) }", .kind = .time };
+        }
+        // JADE app.generateUuid(VariantMicrosoft)[.uuidAsString().StringUtf8]
+        // — a v4 UUID string; the conversion tail is the string form
+        if (std.mem.eql(u8, fn_name, "generateUuid") and toks.len >= 4 and toks[2].kind == .op and std.mem.eql(u8, toks[2].text, "(")) {
+            const close = matchParen(toks[2..]) orelse return failExpr(ctx, "unbalanced generateUuid");
+            var end_at = 2 + close + 1;
+            // optional .uuidAsString() [.StringUtf8] — dropped (string form)
+            if (end_at + 4 <= toks.len and toks[end_at].kind == .op and std.mem.eql(u8, toks[end_at].text, ".") and
+                toks[end_at + 1].kind == .ident and std.mem.eql(u8, toks[end_at + 1].text, "uuidAsString"))
+            {
+                end_at += 2; // . uuidAsString
+                if (end_at + 2 <= toks.len and toks[end_at].kind == .op and std.mem.eql(u8, toks[end_at].text, "(")) {
+                    const c2 = matchParen(toks[end_at..]) orelse return failExpr(ctx, "unbalanced uuidAsString");
+                    end_at += 1 + c2 + 1;
+                }
+                if (end_at + 2 <= toks.len and toks[end_at].kind == .op and std.mem.eql(u8, toks[end_at].text, ".") and toks[end_at + 1].kind == .ident) end_at += 2;
+            }
+            if (end_at != toks.len) return failExpr(ctx, "trailing tokens after generateUuid");
+            return .{ .zig = "try xlateUuid(alloc)", .kind = .str };
         }
         return failExpr(ctx, "app.<framework call> (engine glue)");
     }
@@ -653,6 +703,12 @@ fn translatePrimary(ctx: *ExprCtx, toks: []const Tok) XExpr {
             // port's GameUtils wrapper)
             const z = std.fmt.allocPrint(ctx.alloc, "(@as(i64, zom.randomBelow(@intCast(({s}) - ({s}) + 1))) + ({s}))", .{ cargs[1].zig, cargs[0].zig, cargs[0].zig }) catch return failExpr(ctx, "oom");
             return .{ .zig = z, .kind = .int };
+        }
+        if (std.mem.eql(u8, util, "Orb") and std.mem.eql(u8, fname, "sessionData")) {
+            return failExpr(ctx, "Orb session context lives at the route layer (orbkit.Sessions) — resolve there, pass the object in");
+        }
+        if (std.mem.eql(u8, util, "Orb") and std.mem.eql(u8, fname, "bind")) {
+            return failExpr(ctx, "Orb live-bind needs the SSE hub (orbkit.sse) — route-layer hand-fill");
         }
         return failExpr(ctx, "unknown @-call");
     }
@@ -684,6 +740,9 @@ fn translatePrimary(ctx: *ExprCtx, toks: []const Tok) XExpr {
         if (fieldExists(ctx, ctx.cls, w)) {
             return selfFieldRead(ctx, w);
         }
+        // JADE timer-kind framework enums (beginTimer's 2nd arg)
+        if (std.mem.eql(u8, w, "Timer_OneShot")) return .{ .zig = "0", .kind = .int };
+        if (std.mem.eql(u8, w, "Timer_Repeating")) return .{ .zig = "1", .kind = .int };
         // schema-level constant (emitted class-prefixed or bare)
         for (ctx.a.schema.consts) |k| {
             if (std.mem.eql(u8, k.name, w)) {
@@ -1202,6 +1261,17 @@ fn chainTail(ctx: *ExprCtx, owner_zig: []const u8, owner_cls: *const ir.Class, r
             after[0].kind == .op and std.mem.eql(u8, after[0].text, "."))) return failExpr(ctx, "trailing tokens after membership call");
         if (3 + close < 4) return failExpr(ctx, "empty membership call");
         const args = argList(ctx, rest[4 .. 3 + close]);
+        // coll.first() / coll.last() — parenthesised ends
+        if (std.mem.eql(u8, op_name, "first") or std.mem.eql(u8, op_name, "last")) {
+            if (args.len != 0) return failExpr(ctx, "first/last arity");
+            if (dictAccessor(ctx.alloc, ctx.a, owner_cls, seg_name)) |acc| {
+                const seq_zig = std.fmt.allocPrint(ctx.alloc, "try models.{s}(tx, {s})", .{ acc, owner_zig }) catch return failExpr(ctx, "oom");
+                const h = if (std.mem.eql(u8, op_name, "first")) "xlateSeqFirst" else "xlateSeqLast";
+                const z = std.fmt.allocPrint(ctx.alloc, "try {s}(tx, {s})", .{ h, seq_zig }) catch return failExpr(ctx, "oom");
+                return .{ .zig = z, .kind = .ref_opt };
+            }
+            return failExpr(ctx, "first/last on non-collection");
+        }
         // coll.size() / coll.size64() — parenthesised size
         if (std.mem.eql(u8, op_name, "size") or std.mem.eql(u8, op_name, "size64")) {
             if (args.len != 0) return failExpr(ctx, "size arity");
@@ -1278,6 +1348,23 @@ fn chainTail(ctx: *ExprCtx, owner_zig: []const u8, owner_cls: *const ir.Class, r
                 const z = std.fmt.allocPrint(ctx.alloc, "try {s}_{s}(tx, {s}, alloc{s}{s})", .{ oc_sn, om_sn, owner_zig, if (argz.items.len > 0) ", " else "", argz.items }) catch return failExpr(ctx, "oom");
                 return .{ .zig = z, .kind = .value };
             }
+        }
+        // x.setPropertyValue("name", v) — the JADE name is a LITERAL,
+        // resolved to the owner class's field at translate time
+        if (std.mem.eql(u8, op_name, "setPropertyValue") or std.mem.eql(u8, op_name, "getPropertyValue")) {
+            const raw = rest[4 .. 3 + close];
+            if (raw.len == 0 or raw[0].kind != .str) return failExpr(ctx, "setPropertyValue needs a literal name");
+            if (std.mem.eql(u8, op_name, "setPropertyValue")) {
+                if (args.len != 2 or args[1].kind == .unknown) return failExpr(ctx, "setPropertyValue arity");
+                if (!fieldExists(ctx, owner_cls, raw[0].text)) return failExpr(ctx, "setPropertyValue unknown field");
+                const fname = zigFieldName(ctx, owner_cls, raw[0].text) orelse return failExpr(ctx, "setPropertyValue skipped field");
+                const z = std.fmt.allocPrint(ctx.alloc, "try tx.set({s}, .{s}, {s})", .{ owner_zig, fname, args[1].zig }) catch return failExpr(ctx, "oom");
+                return .{ .zig = z, .kind = .value };
+            }
+            if (!fieldExists(ctx, owner_cls, raw[0].text)) return failExpr(ctx, "getPropertyValue unknown field");
+            const fname = zigFieldName(ctx, owner_cls, raw[0].text) orelse return failExpr(ctx, "getPropertyValue skipped field");
+            const z = std.fmt.allocPrint(ctx.alloc, "try tx.get({s}, .{s})", .{ owner_zig, fname }) catch return failExpr(ctx, "oom");
+            return .{ .zig = z, .kind = fieldKind(ctx, owner_cls, raw[0].text) };
         }
         // seq.copy(arr) — JADE Array.copy(dst): append every member
         // of this collection into the transient array local
@@ -1481,6 +1568,22 @@ fn computedMapping(ctx: *ExprCtx, cls: *const ir.Class, name: []const u8) ?[]con
 
 /// true when the field is a ref targeting the schema's controller
 /// class (dropped in emission — root membership replaces it).
+/// True when the field's JADE type is TimeStamp (epoch) — assignments
+/// of a civil now-expression coerce to epoch (hand-port convention).
+fn fieldIsTimeStamp(ctx: *ExprCtx, cls: *const ir.Class, name: []const u8) bool {
+    var cur: ?*const ir.Class = cls;
+    var hops: usize = 0;
+    while (cur) |cc| : (hops += 1) {
+        if (hops > 128) break;
+        for (cc.attrs) |*at| {
+            if (std.mem.eql(u8, at.name, name)) return std.mem.eql(u8, at.type_name, "TimeStamp");
+        }
+        if (cc.parent.len == 0 or std.mem.eql(u8, cc.parent, "?")) break;
+        cur = ctx.a.classByName(cc.parent);
+    }
+    return false;
+}
+
 fn isControllerRef(ctx: *ExprCtx, cls: *const ir.Class, name: []const u8) bool {
     if (ctx.a.controller.len == 0) return false;
     var cur: ?*const ir.Class = cls;
@@ -1783,7 +1886,15 @@ fn translateStmt(ctx: *ExprCtx, loopvars: *std.ArrayListUnmanaged(Local), line_i
                 try todoLine(alloc, out, line, "ref skipped in emission (reach via inverse)");
                 return false;
             };
-            try out.print(alloc, "    try tx.set(self, .{s}, {s});\n", .{ fname, val.zig });
+            // civil now → epoch for TimeStamp fields (hand-port convention:
+            // timestamp := app.getUTCTime() stores wallClockMillis)
+            var val_zig = val.zig;
+            if (val.kind == .time and fieldIsTimeStamp(ctx, ctx.cls, field) and
+                std.mem.indexOf(u8, val.zig, "wallClockMillis") != null)
+            {
+                val_zig = "zom.TimeStamp{ .millis = zom.wallClockMillis() }";
+            }
+            try out.print(alloc, "    try tx.set(self, .{s}, {s});\n", .{ fname, val_zig });
             return true;
         }
         try todoLine(alloc, out, line, ctx.err);
@@ -2229,6 +2340,35 @@ fn translateStmt(ctx: *ExprCtx, loopvars: *std.ArrayListUnmanaged(Local), line_i
         return true;
     }
 
+    // app.<rootAlias>.<memberKeyDict>.add(x) / .tryRemove(x) — the
+    // dict is DERIVED from keyed members: create keys (the member's
+    // key field), delete unkeys via propagation — no local op
+    if (toks.len >= 8 and toks[0].kind == .ident and std.mem.eql(u8, toks[0].text, "app") and
+        toks[1].kind == .op and std.mem.eql(u8, toks[1].text, ".") and toks[2].kind == .ident and
+        toks[3].kind == .op and std.mem.eql(u8, toks[3].text, ".") and toks[4].kind == .ident and
+        toks[5].kind == .op and std.mem.eql(u8, toks[5].text, ".") and toks[6].kind == .ident and
+        (std.mem.eql(u8, toks[6].text, "add") or std.mem.eql(u8, toks[6].text, "tryRemove")) and
+        toks[7].kind == .op and std.mem.eql(u8, toks[7].text, "("))
+    {
+        const dict_name = toks[4].text;
+        // the dict ref may sit on the synthetic Root OR on the
+        // controller class it came from (F2)
+        var is_mk_dict = false;
+        for ([_]?*const ir.Class{ ctx.a.classByName("Root"), ctx.a.classByName(ctx.a.controller) }) |maybe| {
+            const root_cls = maybe orelse continue;
+            for (root_cls.refs) |r| {
+                if (!std.mem.eql(u8, r.name, dict_name)) continue;
+                const t = ctx.a.classByName(r.target) orelse continue;
+                const role = ctx.a.roleOf(t);
+                if (role == .dict or role == .dyna_dict) is_mk_dict = true;
+            }
+        }
+        if (is_mk_dict) {
+            try out.print(alloc, "    // JADE app.{s}.{s} — member-key dict derived from keyed members (no-op)\n", .{ dict_name, toks[6].text });
+            return true;
+        }
+        return failStmt(alloc, out, line, "app dict op on non-keyed ref");
+    }
     // `delete obj` — domain refs delete; iterators/arrays are no-ops
     // (zom has no transient objects)
     if (toks.len == 2 and toks[0].kind == .ident and std.mem.eql(u8, toks[0].text, "delete")) {
@@ -2301,6 +2441,48 @@ fn translateStmt(ctx: *ExprCtx, loopvars: *std.ArrayListUnmanaged(Local), line_i
                 try out.print(alloc, "    // JADE edition bookkeeping — automatic in zom\n", .{});
                 return true;
             }
+            // through a ref chain: self.<ref>.updateObjectEdition(...)
+            if (toks.len >= 5 and toks[3].kind == .op and std.mem.eql(u8, toks[3].text, ".") and
+                (std.mem.eql(u8, toks[4].text, "updateObjectEdition") or std.mem.eql(u8, toks[4].text, "touch")))
+            {
+                try out.print(alloc, "    // JADE edition bookkeeping — automatic in zom\n", .{});
+                return true;
+            }
+            // JADE timers: self.beginTimer(ms, kind, tag) / self.endTimer(tag)
+            if (std.mem.eql(u8, toks[2].text, "beginTimer") and toks.len >= 5 and toks[3].kind == .op and std.mem.eql(u8, toks[3].text, "(")) {
+                return try translateBeginTimer(ctx, line, "self", toks[3..], out, alloc);
+            }
+            if (std.mem.eql(u8, toks[2].text, "endTimer") and toks.len >= 4 and toks[3].kind == .op and std.mem.eql(u8, toks[3].text, "(")) {
+                return try translateEndTimer(ctx, line, "self", toks[3..], out, alloc);
+            }
+            // self.<ref>.beginTimer(...) / endTimer(...)
+            if (toks.len >= 6 and toks[3].kind == .op and std.mem.eql(u8, toks[3].text, ".") and toks[4].kind == .ident and
+                toks[5].kind == .op and std.mem.eql(u8, toks[5].text, "("))
+            {
+                if (std.mem.eql(u8, toks[4].text, "beginTimer") or std.mem.eql(u8, toks[4].text, "endTimer")) {
+                    if (!fieldExists(ctx, ctx.cls, toks[2].text)) return failStmt(alloc, out, line, "timer owner not a field");
+                    const target = refTargetClass(ctx, ctx.cls, toks[2].text) orelse return failStmt(alloc, out, line, "timer owner not a ref");
+                    _ = target;
+                    const fname = zigFieldName(ctx, ctx.cls, toks[2].text) orelse return failStmt(alloc, out, line, "timer owner skipped in emission");
+                    const owner_zig = std.fmt.allocPrint(ctx.alloc, "(try tx.get(self, .{s}) orelse return error.JadeNull)", .{fname}) catch return failStmt(alloc, out, line, "oom");
+                    if (std.mem.eql(u8, toks[4].text, "beginTimer")) {
+                        return try translateBeginTimer(ctx, line, owner_zig, toks[5..], out, alloc);
+                    }
+                    return try translateEndTimer(ctx, line, owner_zig, toks[5..], out, alloc);
+                }
+            }
+        }
+        // timers on a local/param owner: <local>.beginTimer(...) etc
+        if (ctx.localType(w0) != null and toks.len >= 5 and toks[1].kind == .op and std.mem.eql(u8, toks[1].text, ".") and
+            toks[2].kind == .ident and (std.mem.eql(u8, toks[2].text, "beginTimer") or std.mem.eql(u8, toks[2].text, "endTimer")) and
+            toks[3].kind == .op and std.mem.eql(u8, toks[3].text, "("))
+        {
+            var owner_zig: []const u8 = w0;
+            if (!ctx.isParam(w0)) owner_zig = std.fmt.allocPrint(ctx.alloc, "({s} orelse return error.JadeNull)", .{w0}) catch return failStmt(alloc, out, line, "oom");
+            if (std.mem.eql(u8, toks[2].text, "beginTimer")) {
+                return try translateBeginTimer(ctx, line, owner_zig, toks[3..], out, alloc);
+            }
+            return try translateEndTimer(ctx, line, owner_zig, toks[3..], out, alloc);
         }
         if (std.mem.eql(u8, w0, "inheritMethod")) {
             // JADE super-call. TAF hook chains bottom out at
