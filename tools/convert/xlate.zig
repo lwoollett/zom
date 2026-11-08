@@ -926,8 +926,10 @@ fn chainScalar(ctx: *ExprCtx, base: []const u8, ty: []const u8, rest: []const To
         // s[a:b] — JADE 1-based INCLUSIVE slicing (b<=0 → to end)
         if (rest.len >= 2 and rest[0].kind == .op and std.mem.eql(u8, rest[0].text, "[")) {
             const close = matchBracket(rest[0..]) orelse return failExpr(ctx, "unbalanced slice");
-            if (1 + close + 1 == rest.len) {
-                const inner = rest[1 .. 1 + close];
+            // matchBracket returns the ABSOLUTE index of ']' — the ']'
+            // must END the expression (span check: close+1 == len)
+            if (close + 1 == rest.len) {
+                const inner = rest[1..close];
                 var colon_at: ?usize = null;
                 for (inner, 0..) |t, i| {
                     if (t.kind == .op and std.mem.eql(u8, t.text, ":")) colon_at = i;
@@ -942,8 +944,9 @@ fn chainScalar(ctx: *ExprCtx, base: []const u8, ty: []const u8, rest: []const To
                 }
             }
         }
-        // s.pos(needle[, from]) / s.reversePos(needle) — 1-based, 0=miss
-        if (rest.len >= 4 and rest[0].kind == .ident and rest[1].kind == .op and
+        // s.pos(needle[, from]) / s.reversePos(needle) — 1-based, 0=miss;
+        // also base64Encode()/base64Decode() with EMPTY parens
+        if (rest.len >= 3 and rest[0].kind == .ident and rest[1].kind == .op and
             std.mem.eql(u8, rest[1].text, "("))
         {
             const op = rest[0].text;
@@ -970,6 +973,18 @@ fn chainScalar(ctx: *ExprCtx, base: []const u8, ty: []const u8, rest: []const To
                 if (args.len != 0) return failExpr(ctx, "base64Decode arity");
                 const z = std.fmt.allocPrint(ctx.alloc, "try xlateB64Decode(alloc, {s})", .{base}) catch return failExpr(ctx, "oom");
                 return .{ .zig = z, .kind = .str };
+            }
+            // TimeStamp civil→epoch chain: x.localToUTCTime()
+            // .getSecondsFromUnixEpoch() → epoch millis / 1000
+            if (std.mem.eql(u8, op, "localToUTCTime") and close == 1) {
+                const tail = rest[2 + close ..];
+                if (tail.len == 4 and tail[0].kind == .op and std.mem.eql(u8, tail[0].text, ".") and
+                    tail[1].kind == .ident and std.mem.eql(u8, tail[1].text, "getSecondsFromUnixEpoch") and
+                    tail[2].kind == .op and std.mem.eql(u8, tail[2].text, "(") and tail[3].kind == .op and std.mem.eql(u8, tail[3].text, ")"))
+                {
+                    const z = std.fmt.allocPrint(ctx.alloc, "@divTrunc(({s}).millis, 1000)", .{base}) catch return failExpr(ctx, "oom");
+                    return .{ .zig = z, .kind = .int };
+                }
             }
         }
     }
