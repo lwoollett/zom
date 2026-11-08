@@ -254,6 +254,7 @@ fn scalarKind(ty: []const u8) @TypeOf(@as(XExpr, undefined).kind) {
     if (std.mem.eql(u8, ty, "String") or std.mem.eql(u8, ty, "StringUtf8")) return .str;
     if (std.mem.eql(u8, ty, "Integer") or std.mem.eql(u8, ty, "Integer64")) return .int;
     if (std.mem.eql(u8, ty, "Time") or std.mem.eql(u8, ty, "TimeStamp") or std.mem.eql(u8, ty, "Date")) return .time;
+    if (std.mem.eql(u8, ty, "Character")) return .value;
     return .ref;
 }
 
@@ -661,6 +662,11 @@ fn translatePrimary(ctx: *ExprCtx, toks: []const Tok) XExpr {
         if (std.mem.eql(u8, w, "self")) return .{ .zig = "self", .kind = .ref };
         // locals/params/loopvars are valid Zig names (kept verbatim)
         if (ctx.localType(w)) |ty| {
+            if (ctx.a.classByName(ty)) |c| {
+                // Array-class PARAMS are zom SeqRefs — bare reads are the value
+                if (ctx.a.roleOf(c) == .array and ctx.isParam(w)) return .{ .zig = w, .kind = .value };
+                if (ctx.a.roleOf(c) == .array) return failExpr(ctx, "array local read (hand-fill @-glue site)");
+            }
             if (!localIsReadable(ctx, w, ty)) return failExpr(ctx, "read of unsupported-type local");
             if (ctx.a.classByName(ty)) |c| {
                 if (ctx.a.roleOf(c) == .domain and !ctx.isParam(w)) return .{ .zig = w, .kind = .opt };
@@ -1261,7 +1267,8 @@ fn chainTail(ctx: *ExprCtx, owner_zig: []const u8, owner_cls: *const ir.Class, r
         // seq.copy(arr) — JADE Array.copy(dst): append every member
         // of this collection into the transient array local
         if (std.mem.eql(u8, op_name, "copy")) {
-            const raw = rest[2 .. 1 + close];
+            // close is ')' offset within rest[3..]; args span rest[4..3+close]
+            const raw = rest[4 .. 3 + close];
             if (raw.len != 1 or raw[0].kind != .ident) return failExpr(ctx, "copy arity");
             if (!isArrayLocal(ctx, raw[0].text)) return failExpr(ctx, "copy target not an array local");
             if (dictAccessor(ctx.alloc, ctx.a, owner_cls, seg_name)) |acc| {
@@ -2746,6 +2753,7 @@ fn localSupported(ty: []const u8) bool {
     if (std.mem.eql(u8, ty, "Real")) return true;
     if (std.mem.eql(u8, ty, "Iterator")) return true; // decl via createIterator
     if (std.mem.eql(u8, ty, "Time") or std.mem.eql(u8, ty, "TimeStamp") or std.mem.eql(u8, ty, "Date")) return true;
+    if (std.mem.eql(u8, ty, "Character")) return true;
     return false;
 }
 
@@ -2773,6 +2781,9 @@ fn zigLocalDecl(alloc: std.mem.Allocator, a: *map.Analysis, l: Local) ![]const u
     }
     if (std.mem.eql(u8, l.type_name, "Time") or std.mem.eql(u8, l.type_name, "TimeStamp") or std.mem.eql(u8, l.type_name, "Date")) {
         return std.fmt.allocPrint(alloc, "    var {s}: {s} = .{{}};\n", .{ l.name, timeZigType(l.type_name) });
+    }
+    if (std.mem.eql(u8, l.type_name, "Character")) {
+        return std.fmt.allocPrint(alloc, "    var {s}: u8 = 0;\n", .{l.name});
     }
     if (!localSupported(l.type_name)) {
         return std.fmt.allocPrint(alloc, "    // TODO(xlate): local {s} : {s}\n", .{ l.name, l.type_name });
