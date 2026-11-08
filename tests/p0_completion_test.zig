@@ -117,7 +117,11 @@ test "limits: iterator count and duration are enforced" {
     var tdb = try TestDb.init();
     defer tdb.deinit();
 
-    const db = try tdb.openLimited(.{ .max_iterators = 1, .max_duration_ms = 1 });
+    // 100ms is generous for begin→createSet→commit even on a loaded
+    // machine (the old 1ms budget made this test racy under full-suite
+    // parallelism), while the expiry block below backdates by a full
+    // second — still deterministically expired.
+    const db = try tdb.openLimited(.{ .max_iterators = 1, .max_duration_ms = 100 });
     defer db.close();
     var session = db.session();
     defer session.deinit();
