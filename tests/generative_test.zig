@@ -37,7 +37,7 @@ const Ticket = struct {
     number: i64 = 0,
 };
 
-const OpKind = enum { create, create_ticket, set_credit, delete, set_add, set_remove, dict_put, dict_remove, set_root, remove_root, attach_log, detach_log, log_grow, log_shrink };
+const OpKind = enum { create, create_ticket, set_credit, delete, set_add, set_remove, dict_put, dict_remove, set_root, remove_root, attach_log, detach_log, log_grow, log_shrink, log_swap };
 
 const Op = struct {
     kind: OpKind,
@@ -145,6 +145,22 @@ const Model = struct {
                 if (self.owned_log.get(op.serial)) |seq| {
                     if (self.seq_members.getPtr(seq)) |members| {
                         if (members.items.len > 0) _ = members.orderedRemove(0);
+                    }
+                }
+            },
+            .log_swap => {
+                // member_a/member_b are MEMBER SERIALS (identity swap)
+                if (self.owned_log.get(op.serial)) |seq| {
+                    if (self.seq_members.getPtr(seq)) |members| {
+                        var pa: ?usize = null;
+                        var pb: ?usize = null;
+                        for (members.items, 0..) |m, i| {
+                            if (m == op.member_a) pa = i;
+                            if (m == op.member_b) pb = i;
+                        }
+                        if (pa != null and pb != null) {
+                            std.mem.swap(u64, &members.items[pa.?], &members.items[pb.?]);
+                        }
                     }
                 }
             },
@@ -262,7 +278,7 @@ fn runRound(seed: u64) !void {
         var failures: usize = 0;
 
         for (0..op_count) |_| {
-            const pick: u32 = rnd.uintLessThan(u32, 117);
+            const pick: u32 = rnd.uintLessThan(u32, 120);
             if (pick < 18 or tx_live.items.len == 0) {
                 // create
                 name_counter += 1;
@@ -366,6 +382,40 @@ fn runRound(seed: u64) !void {
                     const seq = (tx.get(Ref(Customer).fromOid(.{ .database_id = db.db_id, .serial = serial }), .log) catch continue).?;
                     try tx.seqAppend(seq, Ref(Customer).fromOid(.{ .database_id = db.db_id, .serial = member }));
                     try ops.append(alloc, .{ .kind = .log_grow, .serial = serial, .member_a = member });
+                }
+            } else if (pick < 116 and model.owned_log.count() > 0) {
+                // log_swap: seqSwap two live positions (the converter's
+                // Fisher–Yates emission — overlay-staged, O(1) each)
+                var candidates: std.ArrayListUnmanaged(u64) = .empty;
+                var owner_it2 = model.owned_log.iterator();
+                while (owner_it2.next()) |e| {
+                    for (tx_live.items) |s| {
+                        if (s == e.key_ptr.*) try candidates.append(alloc, e.key_ptr.*);
+                    }
+                }
+                if (candidates.items.len > 0) {
+                    const serial = candidates.items[rnd.uintLessThan(usize, candidates.items.len)];
+                    const seq = (tx.get(Ref(Customer).fromOid(.{ .database_id = db.db_id, .serial = serial }), .log) catch continue) orelse continue;
+                    // positions are KEYS (gap-preserving after member
+                    // deletion) — pick two EXISTING entries via the
+                    // iterator, not dense indices
+                    var it = try tx.seqIter(seq);
+                    var positions: std.ArrayListUnmanaged(u64) = .empty;
+                    while (it.next()) |e| try positions.append(alloc, e.position);
+                    if (positions.items.len >= 2) {
+                        const ai = rnd.uintLessThan(usize, positions.items.len);
+                        var bi = rnd.uintLessThan(usize, positions.items.len);
+                        if (bi == ai) bi = (ai + 1) % positions.items.len;
+                        const a = positions.items[ai];
+                        const b = positions.items[bi];
+                        const ma = (try tx.seqGet(seq, a)).?.oid.serial;
+                        const mb = (try tx.seqGet(seq, b)).?.oid.serial;
+                        try tx.seqSwap(seq, a, b);
+                        // model swaps BY MEMBER IDENTITY (its list is
+                        // compacted by member-deletion pruning; keys
+                        // with gaps have no model counterpart)
+                        try ops.append(alloc, .{ .kind = .log_swap, .serial = serial, .member_a = ma, .member_b = mb });
+                    }
                 }
             } else if (pick < 113) {
                 // log_shrink: removeAt(0) on an owned seq (FIFO trim)
