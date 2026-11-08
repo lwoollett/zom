@@ -26,10 +26,10 @@ passes `zig build test`.
 
 | App | Statements | Translated | Coverage | Methods fully translated |
 | --- | --- | --- | --- | --- |
-| JVSummit | 152 | 137 | **90%** | 15/21 |
-| AnyList | 103 | 98 | **95%** | 22/25 |
-| Dealer | 597 | 564 | **94%** | 51/62 |
-| JadeStudio (merged) | 34 | 31 | **91%** | 6/9 |
+| JVSummit | 152 | 138 | **90%** | 15/21 |
+| AnyList | 103 | 100 | **97%** | 23/25 |
+| Dealer | 597 | 570 | **95%** | 54/62 |
+| JadeStudio (merged) | 34 | 33 | **97%** | 8/9 |
 
 (AnyList's statement total shrank 116→103: get/set MAPPING methods
 over virtual Decimal attrs are subsumed whole by the computed helpers
@@ -160,11 +160,13 @@ emitted bodies had never compiled. The fixes, all in `7fe68f1`:
 
 ## Remaining known gaps (all honest TODOs, hand-fill sites)
 
-- Where-filtered foreach SHIPPED (inverse-scan + inline predicate).
-  Remaining honest TODOs, hand-fill sites: `Orb@`/route glue, JADE
-  timer framework calls (`beginTimer`/`endTimer` + `Timer_OneShot`),
-  `HandEvaluator`-style schema utilities taking arrays (the glue's
-  array shape is hand-chosen), scalar time-zone chains
-  (`localToUTCTime` variants), member-key dict locals (`.purge`),
-  `app.generateUuid`, and jadestudio's TAF orchestration engine
-  (permanent non-goal, above).
+- Where-filtered foreach SHIPPED (inverse-scan + inline predicate);
+  JADE timers SHIPPED (orbkit.timers wheel + xlateBeginTimer/
+  EndTimer prelude); app.generateUuid → xlateUuid (orbkit.uuidV4);
+  setPropertyValue("literal") resolves at translate time.
+  Remaining honest TODOs, hand-fill sites: `Orb@sessionData` (session
+  context is route-layer, orbkit.Sessions), `Orb@bind` (SSE hub is
+  route-layer, orbkit.sse), `HandEvaluator`-style schema utilities
+  taking arrays (the glue's array shape is hand-chosen), method-local
+  `constants` sections, member-key dict locals (`.purge`), and
+  jadestudio's TAF orchestration engine (permanent non-goal, above).
