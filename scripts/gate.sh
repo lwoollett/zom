@@ -20,6 +20,11 @@ step "zom: test (ReleaseSafe)"
 step "zom: demo"
 (cd "$ZOM" && zig build run >/dev/null 2>&1) || die "zom demo"
 
+step "converter: build zom-convert"
+# explicit build: the corpus/xlate steps below must never run a stale
+# cached binary from a previous session
+(cd "$ZOM" && zig build convert --summary all >/dev/null 2>&1) || die "zom-convert build"
+
 step "corpus: apps byte-identical"
 OUT="$(mktemp -d)"
 trap 'rm -rf "$OUT"' EXIT
@@ -39,4 +44,14 @@ fi
 step "parity: app smoke bar"
 "$CORPUS/scripts/parity.sh" >&2 || die "parity bar"
 
-printf '\nGATE GREEN: zom suites (Debug+ReleaseSafe), demo, corpus 5/5, parity 5/5\n'
+step "xlate gates: translated bodies compile"
+# the four scaffolded gate apps comptime-reference every engine fn —
+# this is the method-body-translation compile bar (plan:
+# docs/plans/method-body-translation.md)
+for app in xlate-demo xlate-dealer xlate-anylist xlate-jadestudio; do
+    if ! (cd "$CORPUS/apps/$app" && zig build >/dev/null 2>&1 && zig build test >/dev/null 2>&1); then
+        die "xlate gate: $app build/test"
+    fi
+done
+
+printf '\nGATE GREEN: zom suites (Debug+ReleaseSafe), demo, converter, corpus 5/5, parity 5/5, xlate gates 4/4\n'
