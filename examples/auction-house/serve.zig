@@ -4,8 +4,7 @@
 //!   1. embedded zom database (WAL, durable, event-logged),
 //!   2. wire-protocol authority (authenticated remote consoles) with the
 //!      `settle` server method registered,
-//!   3. an HTTP live board reading the same embedded database (the
-//!      kanban-web pattern inside the authority process).
+//!   3. an HTTP live board reading the same embedded database.
 //!
 //! Run:  zom-auction-house serve [--db PATH] [--wire 7900] [--http 7910]
 //!                              [--seed] [--token HEX32]
@@ -139,28 +138,11 @@ fn seedDemoLots() !void {
 }
 
 // ---------------------------------------------------------------------------
-// HTTP live board (embedded reads, the kanban-web pattern)
+// HTTP live board (embedded reads straight off the authority database)
 // ---------------------------------------------------------------------------
 
 fn nowMs() i64 {
     return @intCast(@divTrunc(zom.monotonicNanos(), std.time.ns_per_ms));
-}
-
-fn randomBytes(buf: []u8) void {
-    const builtin = @import("builtin");
-    if (builtin.os.tag == .macos) {
-        const arc4random_buf = @extern(*const fn (?*anyopaque, usize) callconv(.c) void, .{ .name = "arc4random_buf" });
-        arc4random_buf(buf.ptr, buf.len);
-    } else {
-        // glibc: getrandom(buf, len, 0) — present since 2.25.
-        const getrandom = @extern(*const fn (?*anyopaque, usize, c_uint) callconv(.c) isize, .{ .name = "getrandom" });
-        var filled: usize = 0;
-        while (filled < buf.len) {
-            const n = getrandom(buf.ptr + filled, buf.len - filled, 0);
-            if (n <= 0) unreachable;
-            filled += @intCast(n);
-        }
-    }
 }
 
 /// Mint a session; returns the cookie token. Names are intentionally
@@ -168,7 +150,7 @@ fn randomBytes(buf: []u8) void {
 /// race with in-flight handlers holding a session copy).
 fn setSession(serial: u64, name: []const u8, paddle_no: i64) ![64]u8 {
     var raw: [32]u8 = undefined;
-    randomBytes(&raw);
+    zom.fillRandomBytes(&raw);
     var hex: [64]u8 = undefined;
     const hc = "0123456789abcdef";
     for (raw, 0..) |b, i| {
@@ -189,7 +171,7 @@ fn setSession(serial: u64, name: []const u8, paddle_no: i64) ![64]u8 {
 
 fn setHouseSession() ![64]u8 {
     var raw: [32]u8 = undefined;
-    randomBytes(&raw);
+    zom.fillRandomBytes(&raw);
     var hex: [64]u8 = undefined;
     const hc = "0123456789abcdef";
     for (raw, 0..) |b, i| {
@@ -297,7 +279,7 @@ fn validPaddleName(name: []const u8) bool {
 
 fn hashPassphrase(arena: std.mem.Allocator, pass: []const u8) ![]const u8 {
     var salt: [bcrypt.salt_length]u8 = undefined;
-    randomBytes(&salt);
+    zom.fillRandomBytes(&salt);
     var hash: [bcrypt.hash_length]u8 = undefined;
     const str = try bcrypt.strHashWithSalt(pass, .{
         .params = .{ .rounds_log = 10, .silently_truncate_password = true },
@@ -1227,7 +1209,6 @@ const board_html =
     \\    sec.insertBefore(num, sec.firstChild);
     \\  }
     \\  num.querySelector(".n").textContent = roman(lot.no);
-
     \\  countdown(sec, lot);
     \\  houseControls(sec, lot);
     \\}
@@ -1570,7 +1551,6 @@ const board_html =
     \\setInterval(() => {
     \\  document.querySelectorAll(".count").forEach(tickCount);
     \\}, 1000);
-
     \\let es = null, pollTimer = null;
     \\function connect() {
     \\  es = new EventSource("/api/stream");

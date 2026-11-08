@@ -356,14 +356,17 @@ against live traffic, then `db.migrationActivate(plan)` switches over.
 
 ## Examples
 
-| Example | Run | What it shows |
-| --- | --- | --- |
-| [todo-tui](examples/todo-tui/) | `zig build run-todo-tui` | Terminal task manager: cascade delete, member-key dictionaries, freeze, roots, event log |
-| [kanban-web](examples/kanban-web/) | `zig build run-kanban-web` → http://127.0.0.1:8787 | Single-binary web app: HTTP server on zom's TCP stack, per-column dictionaries, live polling, persistence across restarts |
-| [remote-monitor](examples/remote-monitor/) | `zig build run-remote-monitor` | Live ANSI dashboard as a remote client: auth, change stream, batched reads with edition caching |
-| [auction-house](examples/auction-house/) | `zig build run-auction-house` | The works in one system: embedded authority (wire + HTTP board), remote auctioneer/bidder consoles, optimistic bidding with conflict retry, immutable bids, atomic server-executed settle |
+One application exercises everything end to end:
 
-Build all four with `zig build examples`.
+**[auction-house](examples/auction-house/)** (`zig build run-auction-house`) —
+a live auction in one binary: an embedded authority serving both the wire
+protocol and an HTTP live board (`http://127.0.0.1:7910`), with
+auctioneer/bidder consoles as remote clients. Optimistic bidding with
+conflict retry, auto-increment lot and paddle numbering, member-key
+dictionaries, immutable bids, an atomic server-executed settle method,
+the live change stream, and restart durability.
+
+Build the binary with `zig build examples`.
 
 ## Benchmarks
 
@@ -400,7 +403,7 @@ src/
   events/       notification queues
   diagnostics/  event log, certifier
 tests/          twenty-three test suites (registered in tests/all.zig)
-examples/       todo-tui, kanban-web, remote-monitor, auction-house
+examples/       the auction-house demo application
 ```
 
 The semantic version lives in `src/root.zig` (`zom.version`); wire

@@ -57,9 +57,9 @@ pub fn build(b: *std.Build) void {
     const bench_run = b.addRunArtifact(bench_exe);
     bench_step.dependOn(&bench_run.step);
 
-    // Examples (zig build examples / zig build run-todo / run-kanban / run-monitor / run-auction-house)
+    // Examples (zig build examples / zig build run-auction-house)
     const examples_step = b.step("examples", "Build all example applications");
-    inline for (.{ "todo-tui", "kanban-web", "remote-monitor", "auction-house" }) |name| {
+    inline for (.{"auction-house"}) |name| {
         const ex_mod = b.createModule(.{
             .root_source_file = b.path("examples/" ++ name ++ "/main.zig"),
             .target = target,

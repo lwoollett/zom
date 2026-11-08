@@ -64,8 +64,8 @@ SOLD stamp, winner row and audit trail are identical.
 
 One process owns the database. Auctioneer and bidder consoles are
 **remote clients** — separate processes, wire protocol, session auth.
-The HTTP board is the kanban-web pattern inside the authority: a
-read-only view served straight from the embedded database.
+The HTTP board is a read-only view served straight from the embedded
+database inside the authority.
 
 ## The domain model
 

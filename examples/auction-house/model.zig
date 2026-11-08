@@ -155,6 +155,9 @@ pub const User = struct {
             .created_ms = 4,
             .house = 5,
         },
+        .auto_increment = .{
+            .paddle_no = .{ .per = .house },
+        },
         .relationships = .{
             .house = .{
                 .id = rel_house_users,
@@ -590,10 +593,11 @@ pub fn listUsers(tx: anytype, arena: std.mem.Allocator) ![]UserView {
 }
 
 /// Register a paddle holder through the embedded session (the HTTP
-/// registrar). Typed face. Paddle numbers are allocated max+1; the name
-/// uniqueness check runs against the live dictionary, the HTTP layer
-/// serialises registrations behind one mutex, and the unique member key
-/// on paddle_no backstops races at commit.
+/// registrar). Typed face. Paddle numbers come from the per-house
+/// auto-increment counter (0 = assign-me at create); name uniqueness is
+/// checked against the live dictionary, the HTTP layer serialises
+/// registrations behind one mutex, and the unique member key on
+/// paddle_no backstops races at commit.
 pub fn registerUser(
     db: *zom.Database,
     arena: std.mem.Allocator,
@@ -610,23 +614,23 @@ pub fn registerUser(
         defer tx.deinit();
         const house = (try houseRef(&tx)) orelse return error.NoHouse;
 
-        var max_paddle: i64 = 0;
+        // Business rule: one paddle per name (names are not the member
+        // key, so this stays an explicit scan).
         var it = try tx.mkIter(house, User, .house);
         while (it.next()) |entry| {
             const existing = try tx.get(entry.member, .name);
             if (std.mem.eql(u8, existing, name)) return .{ .name_taken = {} };
-            const p = try tx.get(entry.member, .paddle_no);
-            if (p > max_paddle) max_paddle = p;
         }
 
-        const value = User{
+        var value = User{
             .name = name,
             .passphrase_hash = passphrase_hash,
-            .paddle_no = max_paddle + 1,
+            .paddle_no = 0, // assign-me: the authority numbers the paddle per house
             .created_ms = @intCast(@divTrunc(zom.monotonicNanos(), std.time.ns_per_ms)),
             .house = house,
         };
         const ref = try tx.create(User, value);
+        value.paddle_no = try tx.get(ref, .paddle_no); // assigned at create (overlay read)
         switch (try tx.commit()) {
             .committed => return .{ .created = .{ .serial = ref.oid.serial, .user = value } },
             .conflict => continue,
@@ -702,21 +706,17 @@ pub fn listWindows(db: *zom.Database, alloc: std.mem.Allocator) ![]Window {
 }
 
 /// The window governing `lot_no`, or null (embedded, typed face).
+/// Keyed seek on the unique lot_no member key — no dictionary scan.
 pub fn windowForLot(tx: anytype, lot_no: i64) !?Window {
     const house = (try houseRef(tx)) orelse return null;
-    var it = try tx.mkIter(house, Window, .house);
-    while (it.next()) |entry| {
-        if (try tx.get(entry.member, .lot_no) == lot_no) {
-            return .{
-                .lot_no = lot_no,
-                .closes_ms = try tx.get(entry.member, .closes_ms),
-                .extends_count = try tx.get(entry.member, .extends_count),
-                .created_ms = try tx.get(entry.member, .created_ms),
-                .house = house,
-            };
-        }
-    }
-    return null;
+    const ref = (try tx.mkGet(house, Window, .house, lot_no)) orelse return null;
+    return .{
+        .lot_no = try tx.get(ref, .lot_no),
+        .closes_ms = try tx.get(ref, .closes_ms),
+        .extends_count = try tx.get(ref, .extends_count),
+        .created_ms = try tx.get(ref, .created_ms),
+        .house = house,
+    };
 }
 
 /// Create or adjust a lot's window (embedded, typed face). Retried on
@@ -730,12 +730,7 @@ pub fn setWindow(db: *zom.Database, lot_no: i64, closes_ms: i64) !void {
         var tx = try session.begin(.read_write);
         defer tx.deinit();
         const house = (try houseRef(&tx)) orelse return error.NoHouse;
-        var ref_out: ?Ref(Window) = null;
-        var it = try tx.mkIter(house, Window, .house);
-        while (it.next()) |entry| {
-            if (try tx.get(entry.member, .lot_no) == lot_no) ref_out = entry.member;
-        }
-        if (ref_out) |ref| {
+        if (try tx.mkGet(house, Window, .house, lot_no)) |ref| {
             try tx.set(ref, .closes_ms, closes_ms);
         } else {
             _ = try tx.create(Window, .{
@@ -764,13 +759,9 @@ pub fn noteExtend(db: *zom.Database, lot_no: i64, closes_ms: i64) !void {
         var tx = try session.begin(.read_write);
         defer tx.deinit();
         const house = (try houseRef(&tx)) orelse return error.NoHouse;
-        var it = try tx.mkIter(house, Window, .house);
-        while (it.next()) |entry| {
-            if (try tx.get(entry.member, .lot_no) == lot_no) {
-                try tx.set(entry.member, .closes_ms, closes_ms);
-                try tx.set(entry.member, .extends_count, try tx.get(entry.member, .extends_count) + 1);
-                break;
-            }
+        if (try tx.mkGet(house, Window, .house, lot_no)) |ref| {
+            try tx.set(ref, .closes_ms, closes_ms);
+            try tx.set(ref, .extends_count, try tx.get(ref, .extends_count) + 1);
         }
         switch (try tx.commit()) {
             .committed => return,
@@ -804,13 +795,8 @@ pub fn removeLot(client: *zom.Client, lot_serial: u64) !void {
 }
 
 // ---------------------------------------------------------------------------
-// libc helpers
+// Platform helpers (zom re-exports the libc shims so apps don't hand-roll
+// externs per OS)
 // ---------------------------------------------------------------------------
 
-const c = struct {
-    pub const usleep = @extern(*const fn (c_uint) callconv(.c) void, .{ .name = "usleep" });
-};
-
-pub fn sleepMs(ms: u32) void {
-    c.usleep(ms * 1000);
-}
+pub const sleepMs = zom.sleepMs;
