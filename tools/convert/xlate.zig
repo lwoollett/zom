@@ -110,6 +110,27 @@ fn tokenizeLine(alloc: std.mem.Allocator, line: []const u8) ![]Tok {
 // Expression translation (Phase A subset)
 // ---------------------------------------------------------------------------
 
+/// A `local := coll[idx]` indexed read (swap-fusion tracking).
+const IdxRead = struct { local: []const u8, seq: []const u8, idx: []const u8 };
+
+const PrevIdxWrite = struct { seq: []const u8, a: []const u8, val_local: []const u8, line_len: usize };
+
+fn recordIdxRead(ctx: *ExprCtx, local: []const u8, seq: []const u8, idx: []const u8) void {
+    ctx.idx_reads[3] = ctx.idx_reads[2];
+    ctx.idx_reads[2] = ctx.idx_reads[1];
+    ctx.idx_reads[1] = ctx.idx_reads[0];
+    ctx.idx_reads[0] = .{ .local = local, .seq = seq, .idx = idx };
+}
+
+fn findIdxRead(ctx: *ExprCtx, local: []const u8, seq: []const u8, idx: []const u8) bool {
+    for (ctx.idx_reads) |r| {
+        if (r) |rr| {
+            if (std.mem.eql(u8, rr.local, local) and std.mem.eql(u8, rr.seq, seq) and std.mem.eql(u8, rr.idx, idx)) return true;
+        }
+    }
+    return false;
+}
+
 const ExprCtx = struct {
     alloc: std.mem.Allocator,
     a: *map.Analysis,
@@ -125,6 +146,12 @@ const ExprCtx = struct {
     /// Iterator locals whose `x := coll.createIterator()` line
     /// translated (their `var x = ...` decl exists)
     iters: *std.ArrayListUnmanaged([]const u8),
+    /// recent `local := coll[idx]` reads (Fisher–Yates swap fusion —
+    /// zom_issues #1): ring of the last 4
+    idx_reads: [4]?IdxRead = .{ null, null, null, null },
+    /// the previous indexed write, when the immediately-preceding
+    /// statement was one (adjacency required for fusion)
+    prev_idx_write: ?PrevIdxWrite = null,
 
     fn localType(self: *ExprCtx, name: []const u8) ?[]const u8 {
         for (self.locals) |l| {
@@ -807,7 +834,7 @@ fn arraySeqOp(ctx: *ExprCtx, base: []const u8, arr_cls: *const ir.Class, rest: [
         }
         if (std.mem.eql(u8, op, "at")) {
             if (args.len != 1 or args[0].kind == .unknown) return failExpr(ctx, "array at arity");
-            return .{ .zig = std.fmt.allocPrint(ctx.alloc, "try tx.seqGet({s}, @intCast({s}))", .{ base, args[0].zig }) catch return failExpr(ctx, "oom"), .kind = .ref_opt };
+            return .{ .zig = std.fmt.allocPrint(ctx.alloc, "try tx.seqGet({s}, @intCast({s} - 1))", .{ base, args[0].zig }) catch return failExpr(ctx, "oom"), .kind = .ref_opt };
         }
         if (std.mem.eql(u8, op, "copy")) {
             // arr.copy(collection) — append a seq's members into the
@@ -1073,7 +1100,7 @@ fn chainTail(ctx: *ExprCtx, owner_zig: []const u8, owner_cls: *const ir.Class, r
         if (idx.kind == .unknown) return idx;
         if (dictAccessor(ctx.alloc, ctx.a, owner_cls, seg_name)) |acc| {
             const seq_zig = std.fmt.allocPrint(ctx.alloc, "try models.{s}(tx, {s})", .{ acc, owner_zig }) catch return failExpr(ctx, "oom");
-            const z = std.fmt.allocPrint(ctx.alloc, "(try tx.seqGet({s}, @intCast({s}))).?", .{ seq_zig, idx.zig }) catch return failExpr(ctx, "oom");
+            const z = std.fmt.allocPrint(ctx.alloc, "(try tx.seqGet({s}, @intCast({s} - 1))).?", .{ seq_zig, idx.zig }) catch return failExpr(ctx, "oom");
             return .{ .zig = z, .kind = .ref };
         }
         return failExpr(ctx, "index on non-collection");
@@ -1167,7 +1194,7 @@ fn chainTail(ctx: *ExprCtx, owner_zig: []const u8, owner_cls: *const ir.Class, r
             if (dictAccessor(ctx.alloc, ctx.a, owner_cls, seg_name)) |acc| {
                 if (args.len != 1 or args[0].kind == .unknown) return failExpr(ctx, "removeAt arity");
                 const seq_zig = std.fmt.allocPrint(ctx.alloc, "try models.{s}(tx, {s})", .{ acc, owner_zig }) catch return failExpr(ctx, "oom");
-                const z = std.fmt.allocPrint(ctx.alloc, "try xlateSeqRemoveAt(tx, {s}, @intCast({s}))", .{ seq_zig, args[0].zig }) catch return failExpr(ctx, "oom");
+                const z = std.fmt.allocPrint(ctx.alloc, "try xlateSeqRemoveAt(tx, {s}, @intCast({s} - 1))", .{ seq_zig, args[0].zig }) catch return failExpr(ctx, "oom");
                 return .{ .zig = z, .kind = .value };
             }
             return failExpr(ctx, "removeAt on non-collection");
@@ -1640,6 +1667,14 @@ fn translateStmt(ctx: *ExprCtx, loopvars: *std.ArrayListUnmanaged(Local), line_i
 
     ctx.err = null; // per-statement: report THIS line's failure
     const toks = try tokenizeLine(alloc, line);
+    // swap-fusion needs the two writes ADJACENT — a non-write
+    // statement (that isn't the read feeding it) invalidates pairing;
+    // simplest safe rule: only indexed WRITES may follow a write
+    const is_idx_write_stmt = toks.len > 3 and toks[0].kind == .ident and
+        (std.mem.eql(u8, toks[0].text, "self") or ctx.localType(toks[0].text) != null or ctx.isLoopVar(toks[0].text) != null) and
+        toks[1].kind == .op and std.mem.eql(u8, toks[1].text, ".") and toks[2].kind == .ident and
+        toks[3].kind == .op and std.mem.eql(u8, toks[3].text, "[");
+    if (!is_idx_write_stmt) ctx.prev_idx_write = null;
 
     // inside an untranslated block: keep everything as comments so a
     // mid-block `return` can't strand following statements; openers
@@ -1736,7 +1771,28 @@ fn translateStmt(ctx: *ExprCtx, loopvars: *std.ArrayListUnmanaged(Local), line_i
                     if (dictAccessor(alloc, ctx.a, owner_cls2.?, coll)) |acc| {
                         const seq_zig = std.fmt.allocPrint(alloc, "try models.{s}(tx, {s})", .{ acc, owner_zig2 }) catch return failStmt(alloc, out, line, "oom");
                         const val_zig = argZig(alloc, val) catch return failStmt(alloc, out, line, "oom");
-                        try out.print(alloc, "    try tx.seqSetAt({s}, @intCast({s}), {s});\n", .{ seq_zig, idx.zig, val_zig });
+                        // Fisher–Yates swap fusion (zom_issues #1): two
+                        // ADJACENT writes `seq[a] := x_b; seq[b] := x_a`
+                        // where x_a/x_b were read from seq at a/b lower
+                        // to ONE tx.seqSwap (O(n²) staged deltas → O(1))
+                        if (ctx.prev_idx_write) |pw| {
+                            // cross pattern: cur val was READ at the PREV
+                            // position, prev val was READ at the CUR one
+                            const cross = pw.val_local.len > 0 and val.kind == .opt and
+                                findIdxRead(ctx, val.zig, pw.seq, pw.a) and
+                                findIdxRead(ctx, pw.val_local, pw.seq, idx.zig) and
+                                std.mem.eql(u8, pw.seq, seq_zig) and !std.mem.eql(u8, pw.a, idx.zig);
+                            if (cross) {
+                                // drop the previous seqSetAt line, emit the swap
+                                out.items.len -= pw.line_len;
+                                try out.print(alloc, "    try tx.seqSwap({s}, @intCast({s} - 1), @intCast({s} - 1));\n", .{ seq_zig, pw.a, idx.zig });
+                                ctx.prev_idx_write = null;
+                                return true;
+                            }
+                        }
+                        const before = out.items.len;
+                        try out.print(alloc, "    try tx.seqSetAt({s}, @intCast({s} - 1), {s});\n", .{ seq_zig, idx.zig, val_zig });
+                        ctx.prev_idx_write = .{ .seq = seq_zig, .a = idx.zig, .val_local = if (val.kind == .opt) val.zig else "", .line_len = out.items.len - before };
                         return true;
                     }
                 }
@@ -1853,6 +1909,29 @@ fn translateStmt(ctx: *ExprCtx, loopvars: *std.ArrayListUnmanaged(Local), line_i
                 if (val.kind != .unknown and localIsWritable(ctx, name)) {
                     // io scalar params are pointers — assign through
                     const deref: []const u8 = if (ctx.paramIsIoScalar(name)) ".*" else "";
+                    // swap-fusion: record `local := base.coll[idx]` reads
+                    if (!ctx.paramIsIoScalar(name)) {
+                        const rt = toks[i + 1 ..];
+                        if (rt.len == 6 and rt[0].kind == .ident and rt[1].kind == .op and std.mem.eql(u8, rt[1].text, ".") and
+                            rt[2].kind == .ident and rt[3].kind == .op and std.mem.eql(u8, rt[3].text, "[") and
+                            rt[5].kind == .op and std.mem.eql(u8, rt[5].text, "]"))
+                        {
+                            var read_cls: ?*const ir.Class = null;
+                            var read_owner: []const u8 = rt[0].text;
+                            if (std.mem.eql(u8, rt[0].text, "self")) {
+                                read_cls = ctx.cls;
+                            } else if (ctx.localType(rt[0].text)) |ty| {
+                                read_cls = ctx.a.classByName(ty);
+                                if (!ctx.isParam(rt[0].text)) read_owner = std.fmt.allocPrint(alloc, "({s} orelse return error.JadeNull)", .{rt[0].text}) catch read_owner;
+                            }
+                            if (read_cls != null) {
+                                if (dictAccessor(alloc, ctx.a, read_cls.?, rt[2].text)) |acc| {
+                                    const seq_zig = std.fmt.allocPrint(alloc, "try models.{s}(tx, {s})", .{ acc, read_owner }) catch "";
+                                    if (seq_zig.len > 0) recordIdxRead(ctx, name, seq_zig, rt[4].text);
+                                }
+                            }
+                        }
+                    }
                     try out.print(alloc, "    {s}{s} = {s};\n", .{ name, deref, val.zig });
                     return true;
                 }
