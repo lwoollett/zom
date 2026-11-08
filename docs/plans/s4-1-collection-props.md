@@ -24,13 +24,13 @@ DELIVERY NOTES (what the design got wrong, fixed en route):
   entries that depend on migrated columns must be `fresh_only` and be
   created by the migration itself.
 
-FOLLOW-UP: the generative tester's op palette does not yet create
-collection-valued properties (its fixture classes have none, so it
-stays green but unexercised) — extend the oracle when the Array-class
-converter emission makes owned collections common. The converter now
-emits `?SeqRef(T)` owned fields for ByTimeAdded dictionaries;
-Array-class emission (`seats: ?SeqRef(Player)`) is the immediate
-next step now that the runtime capability exists.
+FOLLOW-UP: **CLOSED (2026-11)** — the generative tester's palette
+exercises owned collections end-to-end (attach with members, detach,
+replace, owner-death cascade, post-attach log_grow/log_shrink, and
+log_swap identity swaps; the commit-time member-deletion propagation
+semantics are modeled via deferred endTxn pruning). Array-class
+converter emission (`seats: ?SeqRef(Player)`) is live across all four
+ported apps.
 
 Originally: first P1 item of the converter plan
 (docs/plans/jade-zom-converter.md), replacing the `*_seq: i64` +
