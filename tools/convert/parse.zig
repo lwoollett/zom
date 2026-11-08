@@ -276,6 +276,7 @@ pub fn parse(alloc: std.mem.Allocator, src_name: []const u8, src: []const u8) Er
     var interfaces: std.ArrayListUnmanaged(ir.Interface) = .empty;
     var routes: std.ArrayListUnmanaged(ir.Route) = .empty;
     var templates: std.ArrayListUnmanaged(ir.Template) = .empty;
+    var stylesheets: std.ArrayListUnmanaged(ir.Stylesheet) = .empty;
     var vdirs: std.ArrayListUnmanaged(ir.VirtualDir) = .empty;
     var sources: std.ArrayListUnmanaged(ir.Source) = .empty;
 
@@ -286,7 +287,7 @@ pub fn parse(alloc: std.mem.Allocator, src_name: []const u8, src: []const u8) Er
         try p.advance();
 
         if (std.mem.eql(u8, sec, "typeSources")) {
-            try parseTypeSources(&p, alloc, &classes, &by_name, &routes, &templates, &vdirs, &sources);
+            try parseTypeSources(&p, alloc, &classes, &by_name, &routes, &templates, &stylesheets, &vdirs, &sources);
             break; // typeSources is the last section in every corpus file
         }
 
@@ -344,6 +345,7 @@ pub fn parse(alloc: std.mem.Allocator, src_name: []const u8, src: []const u8) Er
     s.inverses = try inverses.toOwnedSlice(alloc);
     s.routes = try routes.toOwnedSlice(alloc);
     s.templates = try templates.toOwnedSlice(alloc);
+    s.stylesheets = try stylesheets.toOwnedSlice(alloc);
     s.virtual_dirs = try vdirs.toOwnedSlice(alloc);
     s.sources = try sources.toOwnedSlice(alloc);
     return s;
@@ -966,6 +968,7 @@ fn parseTypeSources(
     by_name: *std.StringHashMapUnmanaged(usize),
     routes: *std.ArrayListUnmanaged(ir.Route),
     templates: *std.ArrayListUnmanaged(ir.Template),
+    stylesheets: *std.ArrayListUnmanaged(ir.Stylesheet),
     vdirs: *std.ArrayListUnmanaged(ir.VirtualDir),
     sources: *std.ArrayListUnmanaged(ir.Source),
 ) Error!void {
@@ -1004,7 +1007,7 @@ fn parseTypeSources(
             }
             const body = try p.readBody();
             try sources.append(alloc, .{ .class = class, .method = method, .body = body });
-            try harvestOrbCalls(p, alloc, body, routes, templates, vdirs);
+            try harvestOrbCalls(p, alloc, body, routes, templates, stylesheets, vdirs);
             // Dict create() bodies carry the AUTHORITATIVE membership:
             // `self.setMembership(X)` beats membershipDefinitions `of
             // Object` (which is what the corpus actually declares).
@@ -1074,6 +1077,7 @@ fn harvestOrbCalls(
     body: []const u8,
     routes: *std.ArrayListUnmanaged(ir.Route),
     templates: *std.ArrayListUnmanaged(ir.Template),
+    stylesheets: *std.ArrayListUnmanaged(ir.Stylesheet),
     vdirs: *std.ArrayListUnmanaged(ir.VirtualDir),
 ) Error!void {
     var i: usize = 0;
@@ -1137,7 +1141,12 @@ fn harvestOrbCalls(
             try templates.append(alloc, .{ .name = unquote(args[0]), .path = args[1] });
         } else if (std.mem.eql(u8, fname, "addVirtualDirectory")) {
             if (nargs < 2) return p.fail("Orb@addVirtualDirectory with {d} args", .{nargs});
-            try vdirs.append(alloc, .{ .mount = unquote(args[0]), .path = args[1] });
+            var cache: u32 = 0;
+            if (nargs >= 3) cache = std.fmt.parseInt(u32, std.mem.trim(u8, args[2], " \t"), 10) catch 0;
+            try vdirs.append(alloc, .{ .mount = unquote(args[0]), .path = args[1], .cache_seconds = cache });
+        } else if (std.mem.eql(u8, fname, "addStylesheet")) {
+            if (nargs < 2) return p.fail("Orb@addStylesheet with {d} args", .{nargs});
+            try stylesheets.append(alloc, .{ .name = unquote(args[0]), .path = args[1] });
         }
         // Other Orb@ calls (init, setDebug, …) are app runtime, not
         // schema surface — ignored by design.

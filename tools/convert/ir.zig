@@ -127,6 +127,14 @@ pub const Template = struct {
 pub const VirtualDir = struct {
     mount: []const u8,
     path: []const u8,
+    /// addVirtualDirectory's optional maxAge (Cache-Control seconds).
+    cache_seconds: u32 = 0,
+};
+
+/// JADE Orb's addStylesheet — CSS auto-linked via <@@ orb-headers @@>.
+pub const Stylesheet = struct {
+    name: []const u8,
+    path: []const u8,
 };
 
 pub const Interface = struct {
@@ -152,6 +160,7 @@ pub const Schema = struct {
     inverses: []const Inverse = &.{},
     routes: []const Route = &.{},
     templates: []const Template = &.{},
+    stylesheets: []const Stylesheet = &.{},
     virtual_dirs: []const VirtualDir = &.{},
     sources: []const Source = &.{},
 };
@@ -194,6 +203,9 @@ pub fn merge(alloc: std.mem.Allocator, a: Schema, b: Schema) !Schema {
     var vdirs: std.ArrayListUnmanaged(VirtualDir) = .empty;
     try vdirs.appendSlice(alloc, a.virtual_dirs);
     try vdirs.appendSlice(alloc, b.virtual_dirs);
+    var stylesheets: std.ArrayListUnmanaged(Stylesheet) = .empty;
+    try stylesheets.appendSlice(alloc, a.stylesheets);
+    try stylesheets.appendSlice(alloc, b.stylesheets);
     var sources: std.ArrayListUnmanaged(Source) = .empty;
     try sources.appendSlice(alloc, a.sources);
     try sources.appendSlice(alloc, b.sources);
@@ -214,6 +226,7 @@ pub fn merge(alloc: std.mem.Allocator, a: Schema, b: Schema) !Schema {
         .routes = try routes.toOwnedSlice(alloc),
         .templates = try templates.toOwnedSlice(alloc),
         .virtual_dirs = try vdirs.toOwnedSlice(alloc),
+        .stylesheets = try stylesheets.toOwnedSlice(alloc),
         .sources = try sources.toOwnedSlice(alloc),
     };
 }

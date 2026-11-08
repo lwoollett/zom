@@ -309,8 +309,9 @@ begin
 	Orb@init(appContext);
 	Orb@addView("/", LoginViewRoute);
 	Orb@addRoute("POST", "/content-submit", ContentSubmitRoute);
-	Orb@addVirtualDirectory("/assets", Root & "/assets");
+	Orb@addVirtualDirectory("/assets", Root & "/assets", 3600);
 	Orb@addHtmlTemplate("base", Root & "/base.html");
+	Orb@addStylesheet("main", Root & "/main.css");
 	Orb@addView("/", RouteHome);
 	Orb@addViewWithParameters("/user", RouteUser, "username");
 	Orb@addRoute("GET", "/watching", RouteHome);
