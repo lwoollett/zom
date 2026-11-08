@@ -486,3 +486,86 @@ test "T-36 regression: unrelated update between attach and delete still cascades
     }
     try std.testing.expectEqual(@as(i64, 0), try countCollections(db, seq_serial));
 }
+
+test "T-36 shrink after attach persists (generative log_shrink repro)" {
+    var tdb = try TestDb.init();
+    defer tdb.deinit();
+    const db = try tdb.open();
+    defer db.close();
+
+    var session = db.session();
+    defer session.deinit();
+
+    var a1: Ref(Root) = undefined;
+    {
+        var tx = try session.begin(.read_write);
+        defer tx.deinit();
+        a1 = try tx.create(Root, .{ .label = "main" });
+        const seq = try tx.createSeq(Activity);
+        try tx.seqAppend(seq, try tx.create(Activity, .{ .message = "one" }));
+        try tx.set(a1, .activity, seq);
+        _ = try tx.commit();
+    }
+    {
+        var tx = try session.begin(.read_write);
+        defer tx.deinit();
+        const seq = (try tx.get(a1, .activity)).?;
+        try std.testing.expectEqual(@as(u64, 1), try tx.seqCount(seq));
+        try tx.seqRemoveAt(seq, 0);
+        try std.testing.expectEqual(@as(u64, 0), try tx.seqCount(seq)); // read-your-writes
+        _ = try tx.commit();
+    }
+    {
+        var tx = try session.begin(.read_only);
+        defer tx.deinit();
+        const seq = (try tx.get(a1, .activity)).?;
+        const n = try tx.seqCount(seq);
+        if (n != 0) {
+            std.debug.print("SHRINK REPRO: expected 0 after commit, got {d}\n", .{n});
+            return error.ShrinkNotPersisted;
+        }
+    }
+}
+
+test "T-36 seqRemoveAt + member delete in one tx (generative repro)" {
+    var tdb = try TestDb.init();
+    defer tdb.deinit();
+    const db = try tdb.open();
+    defer db.close();
+
+    var session = db.session();
+    defer session.deinit();
+
+    var root: Ref(Root) = undefined;
+    var member: Ref(Activity) = undefined;
+    {
+        var tx = try session.begin(.read_write);
+        defer tx.deinit();
+        root = try tx.create(Root, .{ .label = "main" });
+        member = try tx.create(Activity, .{ .message = "one" });
+        const seq = try tx.createSeq(Activity);
+        try tx.seqAppend(seq, member);
+        try tx.set(root, .activity, seq);
+        _ = try tx.commit();
+    }
+    {
+        var tx = try session.begin(.read_write);
+        defer tx.deinit();
+        const seq = (try tx.get(root, .activity)).?;
+        // staged in-place removal AND member deletion in ONE tx
+        // (delete FIRST — the generative interleaving)
+        try tx.delete(member);
+        try tx.seqRemoveAt(seq, 0);
+        _ = try tx.commit();
+    }
+    {
+        var tx = try session.begin(.read_only);
+        defer tx.deinit();
+        const seq = (try tx.get(root, .activity)).?;
+        const n = try tx.seqCount(seq);
+        if (n != 0) {
+            std.debug.print("REMOVEAT+DELETE REPRO: expected 0 after commit, got {d}\n", .{n});
+            return error.RemoveAtAndDeleteMismatch;
+        }
+    }
+}

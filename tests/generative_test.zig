@@ -37,7 +37,7 @@ const Ticket = struct {
     number: i64 = 0,
 };
 
-const OpKind = enum { create, create_ticket, set_credit, delete, set_add, set_remove, dict_put, dict_remove, set_root, remove_root, attach_log, detach_log };
+const OpKind = enum { create, create_ticket, set_credit, delete, set_add, set_remove, dict_put, dict_remove, set_root, remove_root, attach_log, detach_log, log_grow, log_shrink };
 
 const Op = struct {
     kind: OpKind,
@@ -70,6 +70,18 @@ const Model = struct {
     owned_log: std.AutoHashMapUnmanaged(u64, u64) = .empty,
     seq_members: std.AutoHashMapUnmanaged(u64, std.ArrayListUnmanaged(u64)) = .empty,
     dead_seqs: std.ArrayList(u64) = .empty,
+    /// member deletions this committed txn — propagation is
+    /// COMMIT-TIME in the runtime (not read-your-writes), so seq
+    /// index ops in the same txn see pre-propagation positions;
+    /// flush at endTxn()
+    pending_member_deletes: std.ArrayList(u64) = .empty,
+
+    /// Flush commit-time member-deletion propagation AFTER the txn's
+    /// ops replay (index ops saw pre-propagation positions).
+    fn endTxn(self: *Model) !void {
+        for (self.pending_member_deletes.items) |m| self.memberDeleted(m);
+        self.pending_member_deletes.clearRetainingCapacity();
+    }
 
     /// Replay one committed operation (sequential replay is equivalent to
     /// the runtime's coalesced final-state semantics).
@@ -88,7 +100,7 @@ const Model = struct {
             .delete => {
                 _ = self.live.remove(op.serial);
                 _ = self.tickets.remove(op.serial);
-                self.memberDeleted(op.serial);
+                try self.pending_member_deletes.append(self.alloc, op.serial);
                 try self.killOwned(op.serial);
                 _ = self.set_members.remove(op.serial);
                 var it = self.dict_entries.iterator();
@@ -121,6 +133,20 @@ const Model = struct {
                 if (op.counter >= 2) try members.append(self.alloc, op.member_b);
                 try self.owned_log.put(self.alloc, op.serial, seq_serial);
                 try self.seq_members.put(self.alloc, seq_serial, members);
+            },
+            .log_grow => {
+                if (self.owned_log.get(op.serial)) |seq| {
+                    if (self.seq_members.getPtr(seq)) |members| {
+                        try members.append(self.alloc, op.member_a);
+                    }
+                }
+            },
+            .log_shrink => {
+                if (self.owned_log.get(op.serial)) |seq| {
+                    if (self.seq_members.getPtr(seq)) |members| {
+                        if (members.items.len > 0) _ = members.orderedRemove(0);
+                    }
+                }
             },
             .detach_log => {
                 if (self.owned_log.get(op.serial)) |old| {
@@ -236,7 +262,7 @@ fn runRound(seed: u64) !void {
         var failures: usize = 0;
 
         for (0..op_count) |_| {
-            const pick: u32 = rnd.uintLessThan(u32, 110);
+            const pick: u32 = rnd.uintLessThan(u32, 117);
             if (pick < 18 or tx_live.items.len == 0) {
                 // create
                 name_counter += 1;
@@ -322,6 +348,44 @@ fn runRound(seed: u64) !void {
                 }
                 try tx.set(Ref(Customer).fromOid(.{ .database_id = db.db_id, .serial = serial }), .log, seq);
                 try ops.append(alloc, .{ .kind = .attach_log, .serial = serial, .key = @intCast(seq.oid.serial), .counter = k, .member_a = member_a, .member_b = member_b });
+            } else if (pick < 110) {
+                // log_grow (S4.1): append to an ALREADY-OWNED seq —
+                // exercises post-attach mutation + the certifier's
+                // entries walk on mutated owned collections
+                var candidates: std.ArrayListUnmanaged(u64) = .empty;
+                var owner_it = model.owned_log.iterator();
+                while (owner_it.next()) |e| {
+                    for (tx_live.items) |s| {
+                        if (s == e.key_ptr.*) try candidates.append(alloc, e.key_ptr.*);
+                    }
+                }
+                var target: ?u64 = null;
+                if (candidates.items.len > 0) target = candidates.items[rnd.uintLessThan(usize, candidates.items.len)];
+                if (target) |serial| {
+                    const member = tx_live.items[rnd.uintLessThan(usize, tx_live.items.len)];
+                    const seq = (tx.get(Ref(Customer).fromOid(.{ .database_id = db.db_id, .serial = serial }), .log) catch continue).?;
+                    try tx.seqAppend(seq, Ref(Customer).fromOid(.{ .database_id = db.db_id, .serial = member }));
+                    try ops.append(alloc, .{ .kind = .log_grow, .serial = serial, .member_a = member });
+                }
+            } else if (pick < 113) {
+                // log_shrink: removeAt(0) on an owned seq (FIFO trim)
+                var candidates: std.ArrayListUnmanaged(u64) = .empty;
+                var owner_it = model.owned_log.iterator();
+                while (owner_it.next()) |e| {
+                    for (tx_live.items) |s| {
+                        if (s == e.key_ptr.*) try candidates.append(alloc, e.key_ptr.*);
+                    }
+                }
+                var target: ?u64 = null;
+                if (candidates.items.len > 0) target = candidates.items[rnd.uintLessThan(usize, candidates.items.len)];
+                if (target) |serial| {
+                    const seq = (tx.get(Ref(Customer).fromOid(.{ .database_id = db.db_id, .serial = serial }), .log) catch continue).?;
+                    const n = try tx.seqCount(seq);
+                    if (n > 0) {
+                        try tx.seqRemoveAt(seq, 0);
+                        try ops.append(alloc, .{ .kind = .log_shrink, .serial = serial });
+                    }
+                }
             } else {
                 // detach_log (S4.1): null the slot; the seq dies at commit.
                 const serial = tx_live.items[rnd.uintLessThan(usize, tx_live.items.len)];
@@ -338,6 +402,7 @@ fn runRound(seed: u64) !void {
                     last_ops = ops.items;
                     last_round = round;
                     for (ops.items) |op| try model.apply(op);
+                    try model.endTxn();
                 },
                 .conflict => |c| {
                     std.debug.print("unexpected conflict in single-thread model run: {any}\n", .{c});
@@ -406,6 +471,18 @@ fn verifyModel(
             const got_len = try tx.seqCount(got);
             if (want_len != got_len) {
                 std.debug.print("SEQLEN mismatch owner={d} seq={d} model={d} runtime={d}\n", .{ e.key_ptr.*, e.value_ptr.*, want_len, got_len });
+                std.debug.print("  model members: ", .{});
+                if (model.seq_members.get(e.value_ptr.*)) |ms| {
+                    for (ms.items) |m| std.debug.print("{d} ", .{m});
+                } else std.debug.print("(none) ", .{});
+                std.debug.print("\n  runtime rows: ", .{});
+                {
+                    var es = try db.writer.prepare("SELECT member_serial FROM collection_entries WHERE collection_serial = ? ORDER BY key;");
+                    defer es.finalize();
+                    try es.bindInt(1, @intCast(e.value_ptr.*));
+                    while (try es.step() == .row) std.debug.print("{d} ", .{es.columnInt(0)});
+                }
+                std.debug.print("\n", .{});
                 dumpOps();
                 return error.SeqLenMismatch;
             }
