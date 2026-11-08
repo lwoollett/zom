@@ -356,7 +356,7 @@ against live traffic, then `db.migrationActivate(plan)` switches over.
 
 ## Examples
 
-One application exercises everything end to end:
+Two applications exercise the surfaces end to end:
 
 **[auction-house](examples/auction-house/)** (`zig build run-auction-house`) —
 a live auction in one binary: an embedded authority serving both the wire
@@ -366,7 +366,14 @@ conflict retry, auto-increment lot and paddle numbering, member-key
 dictionaries, immutable bids, an atomic server-executed settle method,
 the live change stream, and restart durability.
 
-Build the binary with `zig build examples`.
+**[jukebox](examples/jukebox/)** (`zig build run-jukebox`) — a music
+library REPL covering the collection surfaces: persistent sets,
+unique/multi dictionaries, ordered sequences with O(1) in-place
+`seqSwap`, owned collection-valued properties (a playlist's sequence
+dies with it), compound member keys, `allInstances` scans, and the
+`certifier`.
+
+Build both with `zig build examples`.
 
 ## Benchmarks
 
@@ -403,7 +410,7 @@ src/
   events/       notification queues
   diagnostics/  event log, certifier
 tests/          twenty-three test suites (registered in tests/all.zig)
-examples/       the auction-house demo application
+examples/       auction-house (remote/durability) and jukebox (collections)
 ```
 
 The semantic version lives in `src/root.zig` (`zom.version`); wire
