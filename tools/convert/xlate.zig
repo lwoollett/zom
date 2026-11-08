@@ -784,12 +784,15 @@ fn translatePrimary(ctx: *ExprCtx, toks: []const Tok) XExpr {
             return chainScalar(ctx, base, ty, toks[2..]);
         }
     } else if (fieldExists(ctx, ctx.cls, base)) {
-        // JADE implicit self: `field.x...` where field is ours
-        const fname0 = zigFieldName(ctx, ctx.cls, base) orelse return failExpr(ctx, "ref skipped in emission");
-        const inner = std.fmt.allocPrint(ctx.alloc, "try tx.get(self, .{s})", .{fname0}) catch return failExpr(ctx, "oom");
-        const target = refTargetClass(ctx, ctx.cls, base) orelse return failExpr(ctx, "implicit-self base through non-ref");
-        const unwrapped = std.fmt.allocPrint(ctx.alloc, "({s} orelse return error.JadeNull)", .{inner}) catch return failExpr(ctx, "oom");
-        return chainTail(ctx, unwrapped, target, toks[2..]);
+        // JADE implicit self: `field.x...` where field is ours — REBASE
+        // onto `self.field.x...` so refs AND dict-typed fields (owned
+        // seqs: photos.size, photos.at(1)) resolve through chainTail
+        var rebased: std.ArrayListUnmanaged(Tok) = .empty;
+        const self_ident = Tok{ .kind = .ident, .text = "self" };
+        const dot = Tok{ .kind = .op, .text = "." };
+        rebased.appendSlice(ctx.alloc, &.{ self_ident, dot }) catch return failExpr(ctx, "oom");
+        rebased.appendSlice(ctx.alloc, toks) catch return failExpr(ctx, "oom");
+        return translateExpr(ctx, rebased.items, 0);
     } else {
         return failExpr(ctx, "chain on unknown base");
     }
@@ -1147,6 +1150,14 @@ fn chainTail(ctx: *ExprCtx, owner_zig: []const u8, owner_cls: *const ir.Class, r
                 }
             }
             if ((std.mem.eql(u8, op, "String") or std.mem.eql(u8, op, "StringUtf8")) and fieldExists(ctx, owner_cls, seg_name) and
+                fieldKind(ctx, owner_cls, seg_name) == .str)
+            {
+                // string→string conversion: identity
+                const fname = zigFieldName(ctx, owner_cls, seg_name) orelse return failExpr(ctx, "ref skipped in emission");
+                const z = std.fmt.allocPrint(ctx.alloc, "try tx.get({s}, .{s})", .{ owner_zig, fname }) catch return failExpr(ctx, "oom");
+                return .{ .zig = z, .kind = .str };
+            }
+            if ((std.mem.eql(u8, op, "String") or std.mem.eql(u8, op, "StringUtf8")) and fieldExists(ctx, owner_cls, seg_name) and
                 fieldKind(ctx, owner_cls, seg_name) == .int)
             {
                 const fname = zigFieldName(ctx, owner_cls, seg_name) orelse return failExpr(ctx, "ref skipped in emission");
@@ -1165,7 +1176,9 @@ fn chainTail(ctx: *ExprCtx, owner_zig: []const u8, owner_cls: *const ir.Class, r
         const op_name = rest[2].text;
         const close = matchParen(rest[3..]) orelse return failExpr(ctx, "unbalanced membership call");
         const after = rest[3 + close + 1 ..];
-        if (after.len != 0) return failExpr(ctx, "trailing tokens after membership call");
+        // chain tails are only legal where a branch handles them (at)
+        if (after.len != 0 and !(std.mem.eql(u8, op_name, "at") and after.len >= 2 and
+            after[0].kind == .op and std.mem.eql(u8, after[0].text, "."))) return failExpr(ctx, "trailing tokens after membership call");
         if (3 + close < 4) return failExpr(ctx, "empty membership call");
         const args = argList(ctx, rest[4 .. 3 + close]);
         // coll.size() / coll.size64() — parenthesised size
@@ -1188,6 +1201,22 @@ fn chainTail(ctx: *ExprCtx, owner_zig: []const u8, owner_cls: *const ir.Class, r
                 return .{ .zig = z, .kind = .iter };
             }
             return failExpr(ctx, "createIterator on non-collection");
+        }
+        // coll.at(i) — JADE 1-based positional read; supports a chain
+        // tail (photos.at(1).guid.StringUtf8) via the elem class
+        if (std.mem.eql(u8, op_name, "at")) {
+            if (dictAccessor(ctx.alloc, ctx.a, owner_cls, seg_name)) |acc| {
+                if (args.len != 1 or args[0].kind == .unknown) return failExpr(ctx, "at arity");
+                const seq_zig = std.fmt.allocPrint(ctx.alloc, "try models.{s}(tx, {s})", .{ acc, owner_zig }) catch return failExpr(ctx, "oom");
+                const z = std.fmt.allocPrint(ctx.alloc, "(try tx.seqGet({s}, @intCast({s} - 1)))", .{ seq_zig, args[0].zig }) catch return failExpr(ctx, "oom");
+                if (after.len >= 2 and after[0].kind == .op and std.mem.eql(u8, after[0].text, ".")) {
+                    const elem = dictElemClass(ctx, owner_cls, seg_name) orelse return failExpr(ctx, "at over unknown elem");
+                    const unwrapped = std.fmt.allocPrint(ctx.alloc, "({s} orelse return error.JadeNull)", .{z}) catch return failExpr(ctx, "oom");
+                    return chainTail(ctx, unwrapped, elem, after[1..]);
+                }
+                return .{ .zig = z, .kind = .ref_opt };
+            }
+            return failExpr(ctx, "at on non-collection");
         }
         // coll.removeAt(i) — JADE returns the removed member
         if (std.mem.eql(u8, op_name, "removeAt")) {
