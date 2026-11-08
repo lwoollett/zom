@@ -707,8 +707,8 @@ fn translatePrimary(ctx: *ExprCtx, toks: []const Tok) XExpr {
         if (std.mem.eql(u8, util, "Orb") and std.mem.eql(u8, fname, "sessionData")) {
             return failExpr(ctx, "Orb session context lives at the route layer (orbkit.Sessions) — resolve there, pass the object in");
         }
-        if (std.mem.eql(u8, util, "Orb") and std.mem.eql(u8, fname, "bind")) {
-            return failExpr(ctx, "Orb live-bind needs the SSE hub (orbkit.sse) — route-layer hand-fill");
+        if (std.mem.eql(u8, util, "Orb") and (std.mem.eql(u8, fname, "bind") or std.mem.eql(u8, fname, "bindRaw"))) {
+            return failExpr(ctx, "Orb bind needs the template engine + request context (orbkit.binder, route layer) — hand-fill");
         }
         return failExpr(ctx, "unknown @-call");
     }
