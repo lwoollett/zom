@@ -59,7 +59,7 @@ pub fn build(b: *std.Build) void {
 
     // Examples (zig build examples / zig build run-auction-house)
     const examples_step = b.step("examples", "Build all example applications");
-    inline for (.{"auction-house"}) |name| {
+    inline for (.{ "auction-house", "jukebox" }) |name| {
         const ex_mod = b.createModule(.{
             .root_source_file = b.path("examples/" ++ name ++ "/main.zig"),
             .target = target,
@@ -86,6 +86,16 @@ pub fn build(b: *std.Build) void {
     });
     const auction_tests = b.addTest(.{ .root_module = auction_test_mod });
     const run_auction_tests = b.addRunArtifact(auction_tests);
+
+    // Jukebox example tests (examples/jukebox/jukebox_test.zig)
+    const jukebox_test_mod = b.createModule(.{
+        .root_source_file = b.path("examples/jukebox/jukebox_test.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{.{ .name = "zom", .module = mod }},
+    });
+    const jukebox_tests = b.addTest(.{ .root_module = jukebox_test_mod });
+    const run_jukebox_tests = b.addRunArtifact(jukebox_tests);
 
     // JADE → zom converter (tools/convert — plan docs/plans/jade-zom-converter.md).
     // The tool is zom-independent (pure text emission); its tests verify
@@ -157,5 +167,6 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_mod_tests.step);
     test_step.dependOn(&run_exe_tests.step);
     test_step.dependOn(&run_auction_tests.step);
+    test_step.dependOn(&run_jukebox_tests.step);
     test_step.dependOn(&run_convert_tests.step);
 }
