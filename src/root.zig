@@ -26,7 +26,7 @@ const std = @import("std");
 
 /// zom semantic version. Protocol-level compatibility is gated by
 /// `protocol.protocol_version` (wire handshake), not this string.
-pub const version = "0.6.0";
+pub const version = "0.7.0";
 
 pub const ids = @import("model/ids.zig");
 pub const Oid = ids.Oid;
