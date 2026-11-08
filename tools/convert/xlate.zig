@@ -981,6 +981,18 @@ fn isDictLocal(ctx: *ExprCtx, name: []const u8) bool {
 
 /// Conversion suffixes on scalar locals: `x.String` (int → string).
 fn chainScalar(ctx: *ExprCtx, base: []const u8, ty: []const u8, rest: []const Tok) XExpr {
+    // TimeStamp civil→epoch chain (works for ANY scalar type — the
+    // JADE locals here are TimeStamp): x.localToUTCTime()
+    // .getSecondsFromUnixEpoch() → epoch millis / 1000
+    if (rest.len == 7 and rest[0].kind == .ident and std.mem.eql(u8, rest[0].text, "localToUTCTime") and
+        rest[1].kind == .op and std.mem.eql(u8, rest[1].text, "(") and rest[2].kind == .op and std.mem.eql(u8, rest[2].text, ")") and
+        rest[3].kind == .op and std.mem.eql(u8, rest[3].text, ".") and
+        rest[4].kind == .ident and std.mem.eql(u8, rest[4].text, "getSecondsFromUnixEpoch") and
+        rest[5].kind == .op and std.mem.eql(u8, rest[5].text, "(") and rest[6].kind == .op and std.mem.eql(u8, rest[6].text, ")"))
+    {
+        const z = std.fmt.allocPrint(ctx.alloc, "@divTrunc(({s}).millis, 1000)", .{base}) catch return failExpr(ctx, "oom");
+        return .{ .zig = z, .kind = .int };
+    }
     if (std.mem.eql(u8, ty, "String") or std.mem.eql(u8, ty, "StringUtf8")) {
         // s[a:b] — JADE 1-based INCLUSIVE slicing (b<=0 → to end)
         if (rest.len >= 2 and rest[0].kind == .op and std.mem.eql(u8, rest[0].text, "[")) {
