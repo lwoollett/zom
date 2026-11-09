@@ -519,6 +519,45 @@ pub const Client = struct {
             return out;
         }
 
+        /// Stage a durable outbox event, atomic with this transaction's
+        /// commit (rollback emits nothing) — the remote mirror of
+        /// `Transaction.emitEvent` (protocol v5).
+        pub fn emitEvent(self: RemoteTxn, topic: []const u8, payload: []const u8) !void {
+            const a = self.client.arena_state.allocator();
+            var enc = protocol.Encoder.init();
+            try enc.u64v(a, self.txn_id);
+            try enc.bytes(a, topic);
+            try enc.bytes(a, payload);
+            _ = try self.client.request(.emit_event, enc.buf.items);
+        }
+
+        /// Keyed member-dictionary seek (protocol v5): the first member
+        /// under canonical `key` bytes, or null.
+        pub fn mkGet(self: RemoteTxn, rel_id: u32, owner: u64, key: []const u8) !?u64 {
+            const a = self.client.arena_state.allocator();
+            var enc = protocol.Encoder.init();
+            try enc.u64v(a, self.txn_id);
+            try enc.u32v(a, rel_id);
+            try enc.u64v(a, owner);
+            try enc.bytes(a, key);
+            const body = try self.client.request(.mk_get, enc.buf.items);
+            var dec = protocol.Decoder.init(body);
+            const member = try dec.u64v();
+            return if (member == 0) null else member;
+        }
+
+        /// Member-key dictionary size (protocol v5).
+        pub fn mkCount(self: RemoteTxn, rel_id: u32, owner: u64) !u64 {
+            const a = self.client.arena_state.allocator();
+            var enc = protocol.Encoder.init();
+            try enc.u64v(a, self.txn_id);
+            try enc.u32v(a, rel_id);
+            try enc.u64v(a, owner);
+            const body = try self.client.request(.mk_count, enc.buf.items);
+            var dec = protocol.Decoder.init(body);
+            return try dec.u64v();
+        }
+
         pub fn mkEntries(self: RemoteTxn, rel_id: u32, owner: u64) ![]RawEntry {
             const a = self.client.arena_state.allocator();
             var enc = protocol.Encoder.init();
@@ -788,6 +827,45 @@ pub const Client = struct {
 
     /// Durable outcome lookup (INV-13: a lost response is not proof of
     /// rollback).
+    pub const ClassInfo = struct { class_id: u64, layout_version: u32, parent_class_id: u64 };
+    pub const DynPropInfo = struct { class_id: u64, property_id: u32, name: []const u8, kind: u8, optional: bool };
+    pub const SchemaInfo = struct { classes: []ClassInfo, dynamic: []DynPropInfo };
+
+    /// Full schema metadata over the wire (protocol v5): registered
+    /// classes (layout version + parent) and every dynamic-property
+    /// descriptor — remote clients discover property ids and kinds
+    /// instead of hardcoding `auto_id.hash32` values on both sides.
+    /// Values are arena-owned (live until the next cache refresh).
+    pub fn getSchema(self: *Client) !SchemaInfo {
+        const body = try self.request(.get_metadata, &.{});
+        var dec = protocol.Decoder.init(body);
+        _ = try dec.id16(); // database_id
+        _ = try dec.u64v(); // incarnation
+        _ = try dec.u64v(); // commit_seq
+        _ = try dec.u64v(); // schema_epoch
+        _ = try dec.u64v(); // objects
+        const a = self.arena_state.allocator();
+        const ncls = try dec.u32v();
+        if (ncls > 65536) return error.CorruptionDetected;
+        const classes = try a.alloc(ClassInfo, ncls);
+        for (classes) |*c| {
+            c.class_id = try dec.u64v();
+            c.layout_version = try dec.u32v();
+            c.parent_class_id = try dec.u64v();
+        }
+        const ndyn = try dec.u32v();
+        if (ndyn > 65536) return error.CorruptionDetected;
+        const dyn = try a.alloc(DynPropInfo, ndyn);
+        for (dyn) |*d| {
+            d.class_id = try dec.u64v();
+            d.property_id = try dec.u32v();
+            d.name = try a.dupe(u8, try dec.bytes());
+            d.kind = try dec.u8v();
+            d.optional = (try dec.u8v()) != 0;
+        }
+        return .{ .classes = classes, .dynamic = dyn };
+    }
+
     pub fn lookupOutcome(self: *Client, client_id: [16]u8, request_id: [16]u8) !?u64 {
         const a = self.arena_state.allocator();
         var enc = protocol.Encoder.init();

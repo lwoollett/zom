@@ -320,7 +320,7 @@ const result = try tx.read(serial);                   // + readBatch with editio
 try tx.commit(.{ .client_id = id, .request_id = rid, .request_seq = seq });
 ```
 
-- Token-authenticated TCP, protocol version 4 (wire handshake gates
+- Token-authenticated TCP, protocol version 5 (wire handshake gates
   compatibility, not the zom version string).
 - The client caches reads and validates them by edition certificate
   inside the server's transaction snapshot — stale caches never serve
@@ -333,6 +333,11 @@ try tx.commit(.{ .client_id = id, .request_id = rid, .request_seq = seq });
 - `client.allocateIds(count)` reserves serial ranges client-side;
   `client.thaw`, `client.executeMethod`, roots, collections, inverses,
   dynamic properties — all mirrored over the wire.
+- Remote transactions stage **durable outbox events** (`tx.emitEvent` —
+  atomic with the commit), seek member-key dictionaries by key
+  (`tx.mkGet`/`tx.mkCount`), and `client.getSchema()` discovers the
+  registered classes and dynamic-property descriptors — no hardcoded
+  property ids on either side (protocol v5).
 
 ## Events, notifications, diagnostics
 

@@ -8,6 +8,9 @@
 
 const std = @import("std");
 const zom = @import("zom");
+// A class's own `pub const zom` decl shadows the module import inside
+// field types — alias the handle types used in fields at file scope.
+const Ref = zom.Ref;
 
 const Customer = struct {
     pub const zom = .{
@@ -792,4 +795,182 @@ test "fault injection: one-shot arming fires once and self-clears" {
         const res = try tx.commit();
         try std.testing.expect(res == .committed);
     }
+}
+
+// ---------------------------------------------------------------------------
+// Protocol v5: remote emitEvent, keyed member-dictionary seeks, schema
+// metadata over the wire.
+// ---------------------------------------------------------------------------
+
+const Roster = struct {
+    pub const zom = .{
+        .class_id = 9201,
+        .layout_version = 1,
+        .property_ids = .{ .name = 1 },
+    };
+    name: []const u8,
+};
+
+const Cap = struct {
+    pub const zom = .{
+        .class_id = 9203,
+        .inherits = Roster,
+        .layout_version = 1,
+        .property_ids = .{ .colour = 2 },
+    };
+    name: []const u8,
+    colour: []const u8 = "red",
+};
+
+const Player = struct {
+    pub const zom = .{
+        .class_id = 9202,
+        .layout_version = 1,
+        .property_ids = .{ .name = 1, .slot = 2, .roster = 3 },
+        .relationships = .{
+            .roster = .{
+                .id = 930,
+                .cardinality = .one_to_many,
+                .on_delete = .restrict,
+                .member_key = .{ .field = .slot, .unique = true },
+            },
+        },
+    };
+    name: []const u8,
+    slot: i64,
+    roster: ?Ref(Roster) = null,
+};
+
+fn registerV5Fixtures(db: *zom.Database) !void {
+    try db.registerClass(Roster);
+    try db.registerClass(Cap);
+    try db.registerClass(Player);
+}
+
+test "v5: emitEvent over the wire is atomic with the commit" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    var env = try Env.init();
+    defer env.deinit();
+    const c = try env.client();
+    defer c.close();
+
+    // Committed: create + event land together.
+    {
+        const tx = try c.begin(.read_write);
+        _ = try tx.create(class_id, layout, try encodeCustomer(a, "Ev", 1));
+        try tx.emitEvent("wire-event", "payload-1");
+        _ = try tx.commit(null);
+    }
+    // Rolled back: nothing emits.
+    {
+        const tx = try c.begin(.read_write);
+        _ = try tx.create(class_id, layout, try encodeCustomer(a, "Dropped", 2));
+        try tx.emitEvent("wire-event", "payload-2");
+        try tx.abort();
+    }
+
+    const events = try env.db.readOutbox(std.testing.allocator, null, null, 16);
+    defer env.db.freeOutboxEvents(std.testing.allocator, events);
+    try std.testing.expectEqual(@as(usize, 1), events.len);
+    try std.testing.expectEqualStrings("wire-event", events[0].topic);
+    try std.testing.expectEqualStrings("payload-1", events[0].payload);
+}
+
+test "v5: remote mkGet/mkCount match the embedded dictionary" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    var env = try Env.init();
+    defer env.deinit();
+    try registerV5Fixtures(env.db);
+    const c = try env.client();
+    defer c.close();
+
+    var roster_serial: u64 = 0;
+    {
+        const tx = try c.begin(.read_write);
+        var buf: std.ArrayList(u8) = .empty;
+        var value = Roster{ .name = "first" };
+        try zom.codec.encode(Roster, a, &value, &buf);
+        roster_serial = (try tx.create(9201, 1, buf.items)).serial;
+        for ([_]struct { n: []const u8, s: i64 }{
+            .{ .n = "keeper", .s = 1 },
+            .{ .n = "sweeper", .s = 5 },
+        }) |p| {
+            var pbuf: std.ArrayList(u8) = .empty;
+            var pv = Player{
+                .name = p.n,
+                .slot = p.s,
+                .roster = zom.Ref(Roster).fromOid(.{ .database_id = c.database_id, .serial = roster_serial }),
+            };
+            try zom.codec.encode(Player, a, &pv, &pbuf);
+            _ = try tx.create(9202, 1, pbuf.items);
+        }
+        _ = try tx.commit(null);
+    }
+
+    const tx = try c.begin(.read_only);
+    var kbuf: [8]u8 = undefined;
+    const key5 = zom.encodeKey(i64, @as(i64, 5), &kbuf);
+    const hit = try tx.mkGet(930, roster_serial, key5);
+    try std.testing.expect(hit != null);
+    const miss = try tx.mkGet(930, roster_serial, zom.encodeKey(i64, @as(i64, 2), &kbuf));
+    try std.testing.expect(miss == null);
+    try std.testing.expectEqual(@as(u64, 2), try tx.mkCount(930, roster_serial));
+    _ = try tx.commit(null);
+
+    // Embedded parity: same seek, same count.
+    var session = env.db.session();
+    defer session.deinit();
+    var etx = try session.begin(.read_only);
+    defer etx.deinit();
+    const roster_ref = zom.Ref(Roster).fromOid(.{ .database_id = env.db.db_id, .serial = roster_serial });
+    const embedded = try etx.mkGet(roster_ref, Player, .roster, @as(i64, 5));
+    try std.testing.expect(embedded != null);
+    try std.testing.expectEqual(hit.?, embedded.?.oid.serial);
+    try std.testing.expectEqual(@as(u64, 2), try etx.mkCount(roster_ref, Player, .roster));
+}
+
+test "v5: getSchema exposes classes and dynamic properties" {
+    var env = try Env.init();
+    defer env.deinit();
+    try registerV5Fixtures(env.db);
+    try env.db.defineDynamicProperty(.{
+        .class_id = 9001,
+        .property_id = 4242,
+        .name = "tier",
+        .kind = .int_signed,
+    });
+    const c = try env.client();
+    defer c.close();
+
+    try env.db.registerClass(Customer); // the raw face never needed it; getSchema should now see it
+    const schema = try c.getSchema();
+    var saw_customer = false;
+    var saw_player_parent = false;
+    for (schema.classes) |cls| {
+        if (cls.class_id == 9001) {
+            saw_customer = true;
+            try std.testing.expectEqual(@as(u32, 1), cls.layout_version);
+        }
+        if (cls.class_id == 9202) {
+            // Player RELATES to Roster (no inheritance): no parent.
+            saw_player_parent = true;
+            try std.testing.expectEqual(@as(u64, 0), cls.parent_class_id);
+        }
+        if (cls.class_id == 9203) {
+            // Cap INHERITS Roster: the hierarchy travels the wire.
+            try std.testing.expectEqual(@as(u64, 9201), cls.parent_class_id);
+        }
+    }
+    try std.testing.expect(saw_customer and saw_player_parent);
+
+    try std.testing.expectEqual(@as(usize, 1), schema.dynamic.len);
+    try std.testing.expectEqualStrings("tier", schema.dynamic[0].name);
+    try std.testing.expectEqual(@as(u32, 4242), schema.dynamic[0].property_id);
+    try std.testing.expectEqual(@as(u64, 9001), schema.dynamic[0].class_id);
 }

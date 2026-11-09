@@ -45,6 +45,25 @@ pub fn dispatch(state: *Server.ConnState, hdr: protocol.RequestHeader, dec: *pro
             try enc.u64v(a, state.server.db.commit_seq);
             try enc.u64v(a, state.server.db.schema_epoch);
             try enc.u64v(a, info.objects);
+            // Protocol v5: the registered schema — classes (layout,
+            // parent) and every dynamic-property descriptor, so remote
+            // clients discover ids/kinds instead of hardcoding hashes.
+            const reg = &state.server.db.registry;
+            try enc.u32v(a, @intCast(reg.by_class.count()));
+            var cit = reg.by_class.iterator();
+            while (cit.next()) |e| {
+                try enc.u64v(a, e.key_ptr.*);
+                try enc.u32v(a, e.value_ptr.*.layout_version);
+                try enc.u64v(a, reg.parent_of.get(e.key_ptr.*) orelse 0);
+            }
+            try enc.u32v(a, @intCast(reg.dynamic.items.len));
+            for (reg.dynamic.items) |d| {
+                try enc.u64v(a, d.class_id);
+                try enc.u32v(a, d.property_id);
+                try enc.bytes(a, d.name);
+                try enc.u8v(a, @backingInt(d.kind));
+                try enc.u8v(a, @intFromBool(d.optional));
+            }
         },
         .begin_transaction => {
             const mode_raw = try dec.u8v();
@@ -292,6 +311,27 @@ pub fn dispatch(state: *Server.ConnState, hdr: protocol.RequestHeader, dec: *pro
                 try enc.u64v(a, e.member);
             }
         },
+        .emit_event => {
+            const tx = try txnFor(state, try dec.u64v());
+            const topic = try dec.bytes();
+            const payload = try dec.bytes();
+            try tx.emitEvent(topic, payload);
+        },
+        .mk_get => {
+            const tx = try txnFor(state, try dec.u64v());
+            const rel_id = try dec.u32v();
+            const owner = try dec.u64v();
+            const key = try dec.bytes();
+            const member = try tx.mkGetRaw(owner, rel_id, key);
+            try enc.u64v(a, member orelse 0); // serial 0 = absent (never valid)
+        },
+        .mk_count => {
+            const tx = try txnFor(state, try dec.u64v());
+            const rel_id = try dec.u32v();
+            const owner = try dec.u64v();
+            try enc.u64v(a, try tx.mkCountRaw(owner, rel_id));
+        },
+
         .subscribe_changes => {
             // Establish (or re-establish) the session's change subscription;
             // the cursor starts at the current committed sequence.

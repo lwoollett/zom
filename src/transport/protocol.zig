@@ -14,7 +14,7 @@ const std = @import("std");
 /// v4: `create_collection` gains kind=2 (sequence) — owned-collection
 /// properties (S4.1). Old servers silently route unknown kinds to the
 /// dict branch, so the bump gates v4 clients away from v3 servers.
-pub const protocol_version: u32 = 4;
+pub const protocol_version: u32 = 5;
 pub const max_frame_len: u32 = 1 << 20;
 
 pub const Op = enum(u16) {
@@ -58,6 +58,11 @@ pub const Op = enum(u16) {
     /// S4.4 in-place sequence ops (protocol v4).
     seq_set_at = 38,
     seq_swap = 39,
+    /// Durable outbox events + keyed member-dictionary seeks + schema
+    /// metadata (protocol v5).
+    emit_event = 40,
+    mk_get = 41,
+    mk_count = 42,
 };
 
 /// Stable error categories (spec.md "Error model"). Values never change.
