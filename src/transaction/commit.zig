@@ -147,7 +147,7 @@ pub fn commitWrite(tx: *Transaction) Error!CommitResult {
     );
 
     // Fault injection: fail after validation, before any mutation.
-    if (db.fault_point == .before_apply) {
+    if (db.takeFault(.before_apply)) {
         return injectedFault(
             tx,
         );
@@ -258,7 +258,7 @@ pub fn commitWrite(tx: *Transaction) Error!CommitResult {
 
     // Fault injection: everything is staged in the storage transaction;
     // failing here must leave durable application state unchanged.
-    if (db.fault_point == .before_backend_commit) {
+    if (db.takeFault(.before_backend_commit)) {
         return injectedFault(
             tx,
         );
@@ -281,7 +281,7 @@ pub fn commitWrite(tx: *Transaction) Error!CommitResult {
     // Fault injection: the commit IS durable, but the result is lost.
     // The application must resolve the outcome via lookupOutcome
     // (INV-13: a lost response is not proof of rollback).
-    if (db.fault_point == .after_backend_commit) {
+    if (db.takeFault(.after_backend_commit)) {
         tx.db.event_log.log("fault_injected", "point=after_backend_commit seq={d}", .{new_seq});
         return error.OutcomeUnknown;
     }

@@ -761,3 +761,35 @@ test "T-25 invalidation with an active reader: returned values remain unchanged"
     try std.testing.expectEqualStrings("v2", (try decodeCustomer(a, p1)).name);
     try std.testing.expectEqualStrings("v3", (try decodeCustomer(a, r2.payload)).name);
 }
+
+test "fault injection: one-shot arming fires once and self-clears" {
+    var env = try Env.init();
+    defer env.deinit();
+
+    // Arm the crash window for exactly ONE commit.
+    env.db.fault_point = .after_backend_commit;
+    env.db.fault_once = true;
+
+    {
+        var session = env.db.session();
+        defer session.deinit();
+        var tx = try session.begin(.read_write);
+        defer tx.deinit();
+        _ = try tx.create(Customer, .{ .name = "Once", .credit_limit = 1 });
+        try std.testing.expectError(error.OutcomeUnknown, tx.commit());
+    }
+
+    // The arm is consumed: no manual reset, no watchdog.
+    try std.testing.expect(env.db.fault_point == .none);
+    try std.testing.expect(!env.db.fault_once);
+
+    {
+        var session = env.db.session();
+        defer session.deinit();
+        var tx = try session.begin(.read_write);
+        defer tx.deinit();
+        _ = try tx.create(Customer, .{ .name = "Twice", .credit_limit = 2 });
+        const res = try tx.commit();
+        try std.testing.expect(res == .committed);
+    }
+}

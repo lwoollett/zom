@@ -52,7 +52,7 @@ pub fn applyCreated(tx: *Transaction, conn: sqlite.Conn, new_seq: u64) Error!voi
         _ = try stmt.step();
         // Fault injection: fail mid-apply; the enclosing errdefer rolls
         // the storage transaction back cleanly (T-26).
-        if (tx.db.fault_point == .during_apply) {
+        if (tx.db.takeFault(.during_apply)) {
             return injectedFault(
                 tx,
             );
@@ -79,7 +79,7 @@ pub fn applyUpdated(tx: *Transaction, conn: sqlite.Conn, new_seq: u64) Error!voi
         const step_res = try stmt.step();
         if (step_res != .done) return error.StorageError;
         // Fault injection: fail mid-apply on the update path too.
-        if (tx.db.fault_point == .during_apply) {
+        if (tx.db.takeFault(.during_apply)) {
             return injectedFault(
                 tx,
             );
@@ -782,15 +782,15 @@ pub fn enqueueNotifications(tx: *Transaction, commit_seq: u64) void {
     const q = &tx.db.notifications;
     var it = tx.created.iterator();
     while (it.next()) |e| {
-        q.enqueue(.{ .kind = .object_changed, .serial = e.key_ptr.*, .commit_sequence = commit_seq });
+        q.enqueue(.{ .kind = .object_changed, .serial = e.key_ptr.*, .commit_sequence = commit_seq, .class_id = e.value_ptr.class_id });
     }
     var it2 = tx.updated.iterator();
     while (it2.next()) |e| {
-        q.enqueue(.{ .kind = .object_changed, .serial = e.key_ptr.*, .commit_sequence = commit_seq });
+        q.enqueue(.{ .kind = .object_changed, .serial = e.key_ptr.*, .commit_sequence = commit_seq, .class_id = e.value_ptr.class_id });
     }
     var it3 = tx.deleted.iterator();
     while (it3.next()) |e| {
-        q.enqueue(.{ .kind = .object_deleted, .serial = e.key_ptr.*, .commit_sequence = commit_seq });
+        q.enqueue(.{ .kind = .object_deleted, .serial = e.key_ptr.*, .commit_sequence = commit_seq, .class_id = tx.deleted_classes.get(e.key_ptr.*) orelse 0 });
     }
     var it4 = tx.collection_deltas.iterator();
     while (it4.next()) |e| {

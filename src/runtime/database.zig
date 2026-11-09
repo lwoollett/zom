@@ -144,7 +144,11 @@ pub const Database = struct {
     /// Per-transaction limits handed to each transaction at begin.
     limits: Limits = .{},
     /// Test-only fault injection (never set in production code paths).
+    /// `fault_once = true` arms for exactly ONE firing: the armed point
+    /// clears itself as it fires (edge-triggered), so a harness can arm
+    /// the next commit without a manual reset (or a watchdog).
     fault_point: FaultPoint = .none,
+    fault_once: bool = false,
     /// Runtime relationship registry; register classes after open and
     /// before transactions to enable inverse maintenance, deletion
     /// policies, and reference validation for those classes.
@@ -170,6 +174,18 @@ pub const Database = struct {
     /// `mutex`). Lazy: a counter loads its durable high-water mark on
     /// first allocation after open.
     auto_id_ranges: std.AutoHashMapUnmanaged(AutoIdKey, AutoIdRange) = .empty,
+
+    /// True when `point` is armed; a one-shot arm clears itself here
+    /// (edge-triggered faults — see `fault_once`).
+    pub fn takeFault(self: *Database, point: FaultPoint) bool {
+        if (self.fault_point != point) return false;
+        if (self.fault_once) {
+            self.fault_point = .none;
+            self.fault_once = false;
+            self.event_log.log("fault_once_fired", "point={s}", .{@tagName(point)});
+        }
+        return true;
+    }
 
     pub fn open(allocator: std.mem.Allocator, path: [:0]const u8, options: OpenOptions) Error!*Database {
         // INV: pin a supported backend version; a vendor bump cannot pass
@@ -583,6 +599,28 @@ pub const Database = struct {
         });
         self.event_log.log("shared_transient_create", "serial={d}", .{serial});
         return ids.TransientRef(T){ .serial = serial };
+    }
+
+    /// The shared transient of type T on this database, if one exists
+    /// (shared transients are node-lifetime: a restart loses them).
+    /// Discovery by type removes hand-rolled global handle tables in
+    /// consumers (the till pattern).
+    pub fn sharedTransient(self: *Database, comptime T: type) ?ids.TransientRef(T) {
+        const def = comptime schema.classDefOf(T);
+        var it = self.shared_transients.iterator();
+        while (it.next()) |e| {
+            if (e.value_ptr.class_id == def.class_id) {
+                return ids.TransientRef(T){ .serial = e.key_ptr.* };
+            }
+        }
+        return null;
+    }
+
+    /// The shared transient of type T, creating it with `init` when this
+    /// database has none yet.
+    pub fn sharedTransientOrCreate(self: *Database, comptime T: type, init: T) Error!ids.TransientRef(T) {
+        if (self.sharedTransient(T)) |ref| return ref;
+        return try self.createSharedTransient(T, init);
     }
 
     pub fn getSharedTransient(self: *Database, ref: anytype, comptime field_sel: anytype) Error!@FieldType(

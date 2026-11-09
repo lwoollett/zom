@@ -76,7 +76,7 @@ pub fn migrateSchema(db: *Database, plan: MigrationPlan) Error!void {
 
     // Fault injection (T-27): failing at the durability boundary must
     // leave the OLD coherent schema.
-    if (db.fault_point == .before_backend_commit) {
+    if (db.takeFault(.before_backend_commit)) {
         db.event_log.log("fault_injected", "point=migration_before_backend_commit", .{});
         try db.writer.exec("ROLLBACK;");
         rolled_back = true;
