@@ -289,7 +289,7 @@ pub var armed_at_seq: u64 = 0;
 pub fn armFaultRun(tx: *zom.Transaction, input: []const u8, out_alloc: std.mem.Allocator) anyerror![]const u8 {
     if (input.len < 1) return error.BadInput;
     if (input[0] > 4) return error.BadInput; // range-check, then @enumFromInt (0.17)
-    const code: FaultCode = @enumFromInt(input[0]);
+    const code: FaultCode = @fromBackingInt(@intCast(input[0]));
     armed_fault = code;
     armed_at_seq = (try tx.db.inspect()).commit_seq;
     tx.db.fault_point = switch (code) {
@@ -300,7 +300,7 @@ pub fn armFaultRun(tx: *zom.Transaction, input: []const u8, out_alloc: std.mem.A
         .after_backend_commit => .after_backend_commit,
     };
     const out = try out_alloc.alloc(u8, 1);
-    out[0] = @intFromEnum(code);
+    out[0] = @backingInt(code);
     return out;
 }
 

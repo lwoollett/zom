@@ -24,6 +24,54 @@ const Customer = struct {
     log: ?SeqRef(Customer) = null,
 };
 
+/// Inheritance fixture (spec "Inheritance"): a subclass redeclares the
+/// parent's fields with the parent's types; subclass instances join the
+/// ANCESTOR's class extent. The palette drives BASE-TYPED writes on vip
+/// instances (set credit_limit through Ref(Customer)) — the payload-
+/// splice path that must not drop the subclass's own `tier` property.
+const VipCustomer = struct {
+    pub const zom = .{
+        .class_id = 6002,
+        .inherits = Customer,
+        .layout_version = 1,
+        .property_ids = .{ .tier = 4 },
+    };
+    name: []const u8,
+    credit_limit: i64,
+    log: ?SeqRef(Customer) = null,
+    tier: i64 = 0,
+};
+
+/// Conditional-inverse fixture: inverse membership exists only while
+/// `active` is true (the `.condition` predicate). Flipping `active`
+/// (set_active) must maintain the derived edge inventory at commit.
+const Holder = struct {
+    pub const zom = .{
+        .class_id = 6003,
+        .layout_version = 1,
+        .property_ids = .{ .label = 1 },
+    };
+    label: i64 = 0,
+};
+
+const Tagged = struct {
+    pub const zom = .{
+        .class_id = 6004,
+        .layout_version = 1,
+        .property_ids = .{ .active = 1, .holder = 2 },
+        .relationships = .{
+            .holder = .{
+                .id = 700,
+                .cardinality = .one_to_many,
+                .on_delete = .nullify,
+                .condition = .{ .field = .active, .equals = true },
+            },
+        },
+    };
+    active: bool = true,
+    holder: ?Ref(Holder) = null,
+};
+
 /// Auto-increment coverage (spec "Auto-increment properties"): `number`
 /// assigns at create; the model must PREDICT the value from its own
 /// monotone counter, including values burned by aborted transactions
@@ -37,7 +85,7 @@ const Ticket = struct {
     number: i64 = 0,
 };
 
-const OpKind = enum { create, create_ticket, set_credit, delete, set_add, set_remove, dict_put, dict_remove, set_root, remove_root, attach_log, detach_log, log_grow, log_shrink, log_swap };
+const OpKind = enum { create, create_ticket, set_credit, delete, set_add, set_remove, dict_put, dict_remove, set_root, remove_root, attach_log, detach_log, log_grow, log_shrink, log_swap, create_vip, create_holder, create_tagged, set_active, freeze, dyn_set };
 
 const Op = struct {
     kind: OpKind,
@@ -49,11 +97,17 @@ const Op = struct {
     /// attach_log members (k ≤ 2): members appended to the new seq.
     member_a: u64 = 0,
     member_b: u64 = 0,
+    /// Class tag for delete: 0=Customer, 1=Vip, 2=Tagged, 3=Holder.
+    cls: u2 = 0,
+    /// set_credit target class: base-typed write when the serial is a vip.
+    is_vip: bool = false,
 };
 
 const Model = struct {
+    const TaggedState = struct { holder: ?u64, active: bool };
+
     alloc: std.mem.Allocator,
-    live: std.AutoHashMapUnmanaged(u64, i64) = .empty, // serial -> credit
+    live: std.AutoHashMapUnmanaged(u64, i64) = .empty, // serial -> credit (customers AND vips)
     counters: std.AutoHashMapUnmanaged(u64, u64) = .empty, // serial -> name counter
     ever_deleted: std.ArrayList(u64) = .empty,
     set_members: std.AutoHashMapUnmanaged(u64, void) = .empty,
@@ -75,6 +129,16 @@ const Model = struct {
     /// index ops in the same txn see pre-propagation positions;
     /// flush at endTxn()
     pending_member_deletes: std.ArrayList(u64) = .empty,
+    /// Inheritance: vip serial -> tier (subclass-own property that a
+    /// BASE-TYPED write must preserve).
+    vips: std.AutoHashMapUnmanaged(u64, i64) = .empty,
+    /// Conditional inverses: tagged serial -> {holder, active}.
+    tagged: std.AutoHashMapUnmanaged(u64, TaggedState) = .empty,
+    holders: std.AutoHashMapUnmanaged(u64, void) = .empty,
+    /// Frozen serials (immutable; the generator never mutates them).
+    frozen: std.AutoHashMapUnmanaged(u64, void) = .empty,
+    /// Dynamic property (descriptor-backed) values on customers.
+    dyn: std.AutoHashMapUnmanaged(u64, i64) = .empty,
 
     /// Flush commit-time member-deletion propagation AFTER the txn's
     /// ops replay (index ops saw pre-propagation positions).
@@ -96,23 +160,46 @@ const Model = struct {
             },
             .set_credit => {
                 try self.live.put(self.alloc, op.serial, op.credit);
+                if (op.is_vip) total_base_sets += 1;
             },
             .delete => {
-                _ = self.live.remove(op.serial);
-                _ = self.tickets.remove(op.serial);
-                try self.pending_member_deletes.append(self.alloc, op.serial);
-                try self.killOwned(op.serial);
-                _ = self.set_members.remove(op.serial);
-                var it = self.dict_entries.iterator();
-                var stale: [16]i64 = undefined;
-                var n: usize = 0;
-                while (it.next()) |e| {
-                    if (e.value_ptr.* == op.serial and n < stale.len) {
-                        stale[n] = e.key_ptr.*;
-                        n += 1;
-                    }
+                switch (op.cls) {
+                    0, 1 => {
+                        // Customer or Vip: full customer-graph cleanup.
+                        _ = self.live.remove(op.serial);
+                        _ = self.tickets.remove(op.serial);
+                        try self.pending_member_deletes.append(self.alloc, op.serial);
+                        try self.killOwned(op.serial);
+                        _ = self.set_members.remove(op.serial);
+                        var it = self.dict_entries.iterator();
+                        var stale: [16]i64 = undefined;
+                        var n: usize = 0;
+                        while (it.next()) |e| {
+                            if (e.value_ptr.* == op.serial and n < stale.len) {
+                                stale[n] = e.key_ptr.*;
+                                n += 1;
+                            }
+                        }
+                        for (stale[0..n]) |k| _ = self.dict_entries.remove(k);
+                        _ = self.vips.remove(op.serial);
+                        _ = self.dyn.remove(op.serial);
+                        _ = self.frozen.remove(op.serial);
+                    },
+                    2 => _ = self.tagged.remove(op.serial),
+                    // Holder: nullify policy — referencing tagged survive
+                    // with a null holder (their inverse membership ends).
+                    3 => {
+                        _ = self.holders.remove(op.serial);
+                        var tit = self.tagged.iterator();
+                        while (tit.next()) |e| {
+                            if (e.value_ptr.holder == op.serial) {
+                                e.value_ptr.holder = null;
+                                total_nullified += 1;
+                            }
+                        }
+                        total_holder_dels += 1;
+                    },
                 }
-                for (stale[0..n]) |k| _ = self.dict_entries.remove(k);
                 try self.ever_deleted.append(self.alloc, op.serial);
             },
             .set_add => try self.set_members.put(self.alloc, op.serial, {}),
@@ -171,6 +258,31 @@ const Model = struct {
                 }
                 _ = self.owned_log.remove(op.serial);
             },
+            .create_vip => {
+                try self.live.put(self.alloc, op.serial, op.credit);
+                try self.counters.put(self.alloc, op.serial, op.counter);
+                try self.vips.put(self.alloc, op.serial, op.key);
+                total_vips += 1;
+            },
+            .create_holder => {
+                try self.holders.put(self.alloc, op.serial, {});
+            },
+            .create_tagged => {
+                try self.tagged.put(self.alloc, op.serial, .{ .holder = op.member_a, .active = op.credit != 0 });
+                total_tagged += 1;
+            },
+            .set_active => {
+                if (self.tagged.getPtr(op.serial)) |t| t.active = op.credit != 0;
+                total_actives += 1;
+            },
+            .freeze => {
+                try self.frozen.put(self.alloc, op.serial, {});
+                total_freezes += 1;
+            },
+            .dyn_set => {
+                try self.dyn.put(self.alloc, op.serial, op.credit);
+                total_dyn_sets += 1;
+            },
         }
     }
 
@@ -197,6 +309,9 @@ const Model = struct {
     }
 };
 
+/// Descriptor-backed dynamic property id used by the palette.
+const dyn_prop_id: u32 = 777;
+
 /// Ops of the most recent committed transaction, for failure diagnosis.
 var last_ops: []const Op = &.{};
 var last_round: usize = 0;
@@ -217,10 +332,29 @@ test "generative reference model: random op sequences match committed state" {
     // steady-state can sit low: deletes and detaches reclaim owners).
     try std.testing.expect(total_attached > 8);
     try std.testing.expect(total_dead > 4);
+    // The new palette surfaces must actually fire.
+    try std.testing.expect(total_vips > 6);
+    try std.testing.expect(total_base_sets > 4); // base-typed writes on vips
+    try std.testing.expect(total_tagged > 6);
+    try std.testing.expect(total_actives > 4); // condition flips
+    try std.testing.expect(total_freezes > 2);
+    try std.testing.expect(total_dyn_sets > 4);
+    try std.testing.expect(total_holder_dels > 2); // nullify policy
+    try std.testing.expect(total_nullified > 2);
 }
 
 var total_attached: usize = 0;
 var total_dead: usize = 0;
+// Palette-coverage counters (asserted across seeds — a bucket that
+// never fires is coverage that does not exist).
+var total_vips: usize = 0;
+var total_base_sets: usize = 0;
+var total_tagged: usize = 0;
+var total_actives: usize = 0;
+var total_freezes: usize = 0;
+var total_dyn_sets: usize = 0;
+var total_holder_dels: usize = 0;
+var total_nullified: usize = 0;
 
 fn runRound(seed: u64) !void {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
@@ -240,7 +374,17 @@ fn runRound(seed: u64) !void {
     const db = try zom.Database.open(std.testing.allocator, path, .{ .event_log = .off });
     defer db.close();
     try db.registerClass(Customer);
-    try db.registerClass(Ticket);
+    try db.registerClass(VipCustomer);
+    try db.registerClass(Holder);
+    try db.registerClass(Tagged);
+    // Descriptor-backed dynamic property on Customer: the palette sets
+    // values and verifies they survive TYPED updates (preserve semantics).
+    try db.defineDynamicProperty(.{
+        .class_id = 6001,
+        .property_id = dyn_prop_id,
+        .name = "tier_dyn",
+        .kind = .int_signed,
+    });
     var session = db.session();
     defer session.deinit();
 
@@ -270,15 +414,63 @@ fn runRound(seed: u64) !void {
         var tx_live: std.ArrayList(u64) = .empty;
         {
             var it = model.live.iterator();
-            while (it.next()) |e| try tx_live.append(alloc, e.key_ptr.*);
+            while (it.next()) |e| {
+                if (model.vips.contains(e.key_ptr.*)) continue; // customers only
+                try tx_live.append(alloc, e.key_ptr.*);
+            }
         }
+        var tx_vips: std.ArrayList(u64) = .empty;
+        {
+            var vit = model.vips.iterator();
+            while (vit.next()) |e| {
+                if (model.live.contains(e.key_ptr.*)) try tx_vips.append(alloc, e.key_ptr.*);
+            }
+        }
+        var tx_tagged: std.ArrayList(u64) = .empty;
+        {
+            var tit = model.tagged.iterator();
+            while (tit.next()) |e| try tx_tagged.append(alloc, e.key_ptr.*);
+        }
+        var tx_holders: std.ArrayList(u64) = .empty;
+        {
+            var hit = model.holders.iterator();
+            while (hit.next()) |e| try tx_holders.append(alloc, e.key_ptr.*);
+        }
+        // Frozen serials never receive writes (immutability is a
+        // deterministic error, not a modelled conflict).
+        // Serials frozen EARLIER IN THIS TX (the model only learns them
+        // at commit) — staged freezes block staged writes.
+        var tx_frozen: std.ArrayList(u64) = .empty;
+        const isFrozenNow = struct {
+            fn ok(m: *Model, staged: []const u64, sr: u64) bool {
+                if (m.frozen.contains(sr)) return true;
+                for (staged) |f| if (f == sr) return true;
+                return false;
+            }
+        }.ok;
+        const pickLive = struct {
+            fn pick(r: std.Random, m: *Model, list: []const u64, staged_frozen: []const u64) ?u64 {
+                var tries: usize = 0;
+                while (tries < 8) : (tries += 1) {
+                    if (list.len == 0) return null;
+                    const s = list[r.uintLessThan(usize, list.len)];
+                    if (m.frozen.contains(s)) continue;
+                    var blocked = false;
+                    for (staged_frozen) |f| {
+                        if (f == s) blocked = true;
+                    }
+                    if (!blocked) return s;
+                }
+                return null;
+            }
+        }.pick;
 
         var ops: std.ArrayList(Op) = .empty;
         const op_count = 1 + rnd.uintLessThan(u32, 7);
         var failures: usize = 0;
 
         for (0..op_count) |_| {
-            const pick: u32 = rnd.uintLessThan(u32, 120);
+            const pick: u32 = rnd.uintLessThan(u32, 200);
             if (pick < 18 or tx_live.items.len == 0) {
                 // create
                 name_counter += 1;
@@ -303,17 +495,29 @@ fn runRound(seed: u64) !void {
                 try std.testing.expectEqual(predicted, try tx.get(t, .number));
                 try ops.append(alloc, .{ .kind = .create_ticket, .serial = t.oid.serial, .counter = @intCast(predicted) });
             } else if (pick < 40) {
-                // set_credit
-                const serial = tx_live.items[rnd.uintLessThan(usize, tx_live.items.len)];
+                // set_credit - sometimes on a VIP through the BASE-TYPED
+                // ref (payload-splice path: the subclass's own `tier`
+                // property must survive the write).
+                var is_vip = false;
+                var serial: u64 = 0;
+                if (tx_vips.items.len > 0 and rnd.boolean()) {
+                    if (pickLive(rnd, &model, tx_vips.items, tx_frozen.items)) |s| {
+                        serial = s;
+                        is_vip = true;
+                    }
+                }
+                if (!is_vip) {
+                    serial = pickLive(rnd, &model, tx_live.items, tx_frozen.items) orelse continue;
+                }
                 const credit: i64 = @as(i64, rnd.uintLessThan(u32, 1000)) - 500;
                 try tx.set(Ref(Customer).fromOid(.{ .database_id = db.db_id, .serial = serial }), .credit_limit, credit);
-                try ops.append(alloc, .{ .kind = .set_credit, .serial = serial, .credit = credit });
+                try ops.append(alloc, .{ .kind = .set_credit, .serial = serial, .credit = credit, .is_vip = is_vip });
             } else if (pick < 50) {
-                // delete
-                const idx = rnd.uintLessThan(usize, tx_live.items.len);
-                const serial = tx_live.items[idx];
+                // delete (customer)
+                const serial = pickLive(rnd, &model, tx_live.items, tx_frozen.items) orelse continue;
+                const idx = std.mem.indexOfScalar(u64, tx_live.items, serial).?;
                 try tx.delete(Ref(Customer).fromOid(.{ .database_id = db.db_id, .serial = serial }));
-                try ops.append(alloc, .{ .kind = .delete, .serial = serial });
+                try ops.append(alloc, .{ .kind = .delete, .serial = serial, .cls = 0 });
                 _ = tx_live.swapRemove(idx);
             } else if (pick < 62) {
                 // set_add
@@ -349,7 +553,7 @@ fn runRound(seed: u64) !void {
                 try ops.append(alloc, .{ .kind = .remove_root, .root_idx = idx });
             } else if (pick < 106) {
                 // attach_log (S4.1): fresh seq, optional members, own it.
-                const serial = tx_live.items[rnd.uintLessThan(usize, tx_live.items.len)];
+                const serial = pickLive(rnd, &model, tx_live.items, tx_frozen.items) orelse continue;
                 const seq = try tx.createSeq(Customer);
                 var k: u64 = 0;
                 var member_a: u64 = 0;
@@ -371,6 +575,7 @@ fn runRound(seed: u64) !void {
                 var candidates: std.ArrayListUnmanaged(u64) = .empty;
                 var owner_it = model.owned_log.iterator();
                 while (owner_it.next()) |e| {
+                    if (isFrozenNow(&model, tx_frozen.items, e.key_ptr.*)) continue;
                     for (tx_live.items) |s| {
                         if (s == e.key_ptr.*) try candidates.append(alloc, e.key_ptr.*);
                     }
@@ -389,6 +594,7 @@ fn runRound(seed: u64) !void {
                 var candidates: std.ArrayListUnmanaged(u64) = .empty;
                 var owner_it2 = model.owned_log.iterator();
                 while (owner_it2.next()) |e| {
+                    if (isFrozenNow(&model, tx_frozen.items, e.key_ptr.*)) continue;
                     for (tx_live.items) |s| {
                         if (s == e.key_ptr.*) try candidates.append(alloc, e.key_ptr.*);
                     }
@@ -436,11 +642,85 @@ fn runRound(seed: u64) !void {
                         try ops.append(alloc, .{ .kind = .log_shrink, .serial = serial });
                     }
                 }
-            } else {
+            } else if (pick < 124) {
                 // detach_log (S4.1): null the slot; the seq dies at commit.
-                const serial = tx_live.items[rnd.uintLessThan(usize, tx_live.items.len)];
+                const serial = pickLive(rnd, &model, tx_live.items, tx_frozen.items) orelse continue;
                 try tx.set(Ref(Customer).fromOid(.{ .database_id = db.db_id, .serial = serial }), .log, null);
                 try ops.append(alloc, .{ .kind = .detach_log, .serial = serial });
+            } else if (pick < 132) {
+                // create_vip: subclass instance joins the ANCESTOR extent.
+                name_counter += 1;
+                const credit: i64 = @as(i64, rnd.uintLessThan(u32, 1000)) - 500;
+                const tier: i64 = @as(i64, rnd.uintLessThan(u32, 100));
+                const name = try std.fmt.allocPrint(alloc, "o{d}", .{name_counter});
+                const v = try tx.create(VipCustomer, .{ .name = name, .credit_limit = credit, .tier = tier });
+                try ops.append(alloc, .{ .kind = .create_vip, .serial = v.oid.serial, .counter = name_counter, .credit = credit, .key = tier });
+                try tx_vips.append(alloc, v.oid.serial);
+            } else if (pick < 136) {
+                // delete_vip: BASE-TYPED delete through Ref(Customer).
+                const serial = pickLive(rnd, &model, tx_vips.items, tx_frozen.items) orelse continue;
+                const idx = std.mem.indexOfScalar(u64, tx_vips.items, serial).?;
+                try tx.delete(Ref(Customer).fromOid(.{ .database_id = db.db_id, .serial = serial }));
+                try ops.append(alloc, .{ .kind = .delete, .serial = serial, .cls = 1 });
+                _ = tx_vips.swapRemove(idx);
+            } else if (pick < 144) {
+                // create_holder
+                const h = try tx.create(Holder, .{ .label = @intCast(name_counter) });
+                try ops.append(alloc, .{ .kind = .create_holder, .serial = h.oid.serial });
+                try tx_holders.append(alloc, h.oid.serial);
+            } else if (pick < 156) {
+                // create_tagged: conditional-inverse member (inverse exists
+                // only while `active` is true).
+                if (tx_holders.items.len == 0) continue;
+                const holder = tx_holders.items[rnd.uintLessThan(usize, tx_holders.items.len)];
+                const active = rnd.boolean();
+                const g = try tx.create(Tagged, .{ .active = active, .holder = Ref(Holder).fromOid(.{ .database_id = db.db_id, .serial = holder }) });
+                try ops.append(alloc, .{ .kind = .create_tagged, .serial = g.oid.serial, .member_a = holder, .credit = if (active) 1 else 0 });
+                try tx_tagged.append(alloc, g.oid.serial);
+            } else if (pick < 164) {
+                // set_active: flips the condition predicate — the derived
+                // edge inventory must follow at commit.
+                if (tx_tagged.items.len == 0) continue;
+                const serial = tx_tagged.items[rnd.uintLessThan(usize, tx_tagged.items.len)];
+                const active = rnd.boolean();
+                try tx.set(Ref(Tagged).fromOid(.{ .database_id = db.db_id, .serial = serial }), .active, active);
+                try ops.append(alloc, .{ .kind = .set_active, .serial = serial, .credit = if (active) 1 else 0 });
+            } else if (pick < 172) {
+                // freeze (immutable from here on; base-typed ref covers vips)
+                var combined: std.ArrayListUnmanaged(u64) = .empty;
+                for (tx_live.items) |sr| {
+                    if (!isFrozenNow(&model, tx_frozen.items, sr)) try combined.append(alloc, sr);
+                }
+                for (tx_vips.items) |sr| {
+                    if (!isFrozenNow(&model, tx_frozen.items, sr)) try combined.append(alloc, sr);
+                }
+                if (combined.items.len == 0) continue;
+                const serial = combined.items[rnd.uintLessThan(usize, combined.items.len)];
+                try tx.freeze(Ref(Customer).fromOid(.{ .database_id = db.db_id, .serial = serial }));
+                try tx_frozen.append(alloc, serial);
+                try ops.append(alloc, .{ .kind = .freeze, .serial = serial });
+            } else if (pick < 182) {
+                // dyn_set: descriptor-backed dynamic property on Customer.
+                const serial = pickLive(rnd, &model, tx_live.items, tx_frozen.items) orelse continue;
+                const value: i64 = @as(i64, rnd.uintLessThan(u32, 1000)) - 500;
+                try tx.setDynamic(serial, dyn_prop_id, .{ .int = value });
+                try ops.append(alloc, .{ .kind = .dyn_set, .serial = serial, .credit = value });
+            } else if (pick < 192) {
+                // delete_tagged
+                if (tx_tagged.items.len == 0) continue;
+                const idx = rnd.uintLessThan(usize, tx_tagged.items.len);
+                const serial = tx_tagged.items[idx];
+                try tx.delete(Ref(Tagged).fromOid(.{ .database_id = db.db_id, .serial = serial }));
+                try ops.append(alloc, .{ .kind = .delete, .serial = serial, .cls = 2 });
+                _ = tx_tagged.swapRemove(idx);
+            } else {
+                // delete_holder: nullify policy — tagged survive, holderless.
+                if (tx_holders.items.len == 0) continue;
+                const idx = rnd.uintLessThan(usize, tx_holders.items.len);
+                const serial = tx_holders.items[idx];
+                try tx.delete(Ref(Holder).fromOid(.{ .database_id = db.db_id, .serial = serial }));
+                try ops.append(alloc, .{ .kind = .delete, .serial = serial, .cls = 3 });
+                _ = tx_holders.swapRemove(idx);
             }
         }
 
@@ -507,6 +787,93 @@ fn verifyModel(
             const tref = Ref(Ticket).fromOid(.{ .database_id = db.db_id, .serial = e.key_ptr.* });
             try std.testing.expectEqual(e.value_ptr.*, try tx.get(tref, .number));
         }
+    }
+
+    // Inheritance: the ANCESTOR extent covers customers AND vips; every
+    // vip reads back through the base type, and its own `tier` property
+    // survives BASE-TYPED writes (the payload-splice rule).
+    {
+        try std.testing.expectEqual(model.live.count(), try tx.allInstancesCount(Customer));
+        try std.testing.expectEqual(model.tagged.count(), try tx.allInstancesCount(Tagged));
+        try std.testing.expectEqual(model.holders.count(), try tx.allInstancesCount(Holder));
+        var vit = model.vips.iterator();
+        while (vit.next()) |e| {
+            const serial = e.key_ptr.*;
+            const base = Ref(Customer).fromOid(.{ .database_id = db.db_id, .serial = serial });
+            try std.testing.expectEqual(model.live.get(serial).?, try tx.get(base, .credit_limit));
+            const narrowed = (try tx.cast(base, VipCustomer)) orelse return error.VipCastFailed;
+            try std.testing.expectEqual(e.value_ptr.*, try tx.get(narrowed, .tier));
+        }
+    }
+
+    // Conditional inverses: inverse membership exists only while the
+    // member's predicate (`active`) holds — for EVERY holder, in count
+    // and in content.
+    {
+        var hit = model.holders.iterator();
+        while (hit.next()) |he| {
+            const href = Ref(Holder).fromOid(.{ .database_id = db.db_id, .serial = he.key_ptr.* });
+            var want: std.AutoHashMapUnmanaged(u64, void) = .empty;
+            {
+                var tit = model.tagged.iterator();
+                while (tit.next()) |te| {
+                    const st = te.value_ptr.*;
+                    if (st.holder == he.key_ptr.* and st.active) try want.put(std.testing.allocator, te.key_ptr.*, {});
+                }
+            }
+            defer want.deinit(std.testing.allocator);
+            var got: std.AutoHashMapUnmanaged(u64, void) = .empty;
+            defer got.deinit(std.testing.allocator);
+            var iit = try tx.inverseOf(href, Tagged, .holder);
+            while (iit.next()) |entry| try got.put(std.testing.allocator, entry.member.oid.serial, {});
+            if (got.count() != want.count()) {
+                std.debug.print("INVERSE count mismatch holder={d} model={d} runtime={d}\n", .{ he.key_ptr.*, want.count(), got.count() });
+                dumpOps();
+            }
+            try std.testing.expectEqual(want.count(), got.count());
+            var wit = want.iterator();
+            while (wit.next()) |we| {
+                if (!got.contains(we.key_ptr.*)) {
+                    std.debug.print("INVERSE missing member={d} holder={d}\n", .{ we.key_ptr.*, he.key_ptr.* });
+                    dumpOps();
+                }
+                try std.testing.expect(got.contains(we.key_ptr.*));
+            }
+            try std.testing.expectEqual(want.count(), try tx.inverseCount(href, Tagged, .holder));
+        }
+    }
+
+    // Dynamic property: every modelled value reads back through the
+    // descriptor; customers never dyn-set read null.
+    {
+        var dit = model.dyn.iterator();
+        while (dit.next()) |e| {
+            const v = (try tx.getDynamic(e.key_ptr.*, dyn_prop_id)) orelse return error.DynMissing;
+            try std.testing.expectEqual(e.value_ptr.*, v.int);
+        }
+        var cit = model.live.iterator();
+        var checked: usize = 0;
+        while (cit.next()) |e| {
+            if (model.vips.contains(e.key_ptr.*)) continue;
+            if (model.dyn.contains(e.key_ptr.*)) continue;
+            try std.testing.expect((try tx.getDynamic(e.key_ptr.*, dyn_prop_id)) == null);
+            checked += 1;
+            if (checked >= 2) break;
+        }
+    }
+
+    // Frozen: a sample frozen object refuses mutation (deterministic).
+    if (model.frozen.count() > 0) {
+        var fit = model.frozen.iterator();
+        const serial = fit.next().?.key_ptr.*;
+        var fsession = db.session();
+        defer fsession.deinit();
+        var ftx = try fsession.begin(.read_write);
+        defer ftx.deinit();
+        try std.testing.expectError(
+            error.ImmutableViolation,
+            ftx.set(Ref(Customer).fromOid(.{ .database_id = db.db_id, .serial = serial }), .credit_limit, 1),
+        );
     }
 
     // Owned collections (S4.1): every modeled attach reads back its seq

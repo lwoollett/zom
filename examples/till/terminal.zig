@@ -213,9 +213,9 @@ fn listStock(t: *Term) !void {
         const v = zom.codec.decode(model.Item, item.payload, t.arena) catch continue;
         var mbuf: [24]u8 = undefined;
         try t.out.print("  {s}{s}{s}  {s}  {s}{s}{s}\n", .{
-            ansi.bold,                 v.sku,
-            ansi.reset,                v.name,
-            ansi.dim,                  model.fmtMoney(&mbuf, v.price.units),
+            ansi.bold,  v.sku,
+            ansi.reset, v.name,
+            ansi.dim,   model.fmtMoney(&mbuf, v.price.units),
             ansi.reset,
         });
     }
@@ -419,9 +419,9 @@ fn listChargesCmd(t: *Term) !void {
         var mbuf: [24]u8 = undefined;
         var tbuf: [24]u8 = undefined;
         try t.out.print("  ticket {d}  {s}  {s}{s}{s}  {s}\n", .{
-            ch.ticket,                            ch.lines,
-            ansi.dim,                             model.fmtMoney(&mbuf, ch.total_cents),
-            ansi.reset,                           ch.paid_at.formatISO(tbuf[0..24]),
+            ch.ticket,  ch.lines,
+            ansi.dim,   model.fmtMoney(&mbuf, ch.total_cents),
+            ansi.reset, ch.paid_at.formatISO(tbuf[0..24]),
         });
     }
     _ = try tx.commit(null);
