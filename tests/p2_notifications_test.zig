@@ -384,3 +384,47 @@ test "remote commits deliver runtime notifications on the server" {
     // counter is observable immediately.
     try std.testing.expectEqual(@as(u64, 1), collector.changed.load(.monotonic));
 }
+
+test "notifications: class_id on changed and deleted objects" {
+    var tmp = std.testing.tmpDir(.{});
+    const path = try std.fmt.allocPrintSentinel(std.testing.allocator, ".zig-cache/tmp/{s}/t.db", .{tmp.sub_path}, 0);
+    defer std.testing.allocator.free(path);
+    defer tmp.cleanup();
+
+    const db = try zom.Database.open(std.testing.allocator, path, .{ .event_log = .off });
+    defer db.close();
+
+    const Last = struct {
+        var last_class_id: u64 = 0;
+        var kind: zom.NotificationKind = .object_changed;
+        fn cb(_: *anyopaque, n: zom.Notification) void {
+            last_class_id = n.class_id;
+            kind = n.kind;
+        }
+    };
+    try db.notifications.subscribe(.{ .ctx = undefined, .callback = Last.cb });
+
+    var session = db.session();
+    defer session.deinit();
+    var oid: zom.Oid = undefined;
+    {
+        var tx = try session.begin(.read_write);
+        defer tx.deinit();
+        const c = try tx.create(Customer, .{ .name = "C", .credit_limit = 1 });
+        oid = c.oid;
+        _ = try expectCommittedSeq(try tx.commit());
+    }
+    db.notifications.dispatch();
+    try std.testing.expectEqual(zom.NotificationKind.object_changed, Last.kind);
+    try std.testing.expectEqual(@as(u64, class_id), Last.last_class_id);
+
+    {
+        var tx = try session.begin(.read_write);
+        defer tx.deinit();
+        try tx.delete(zom.Ref(Customer).fromOid(oid));
+        _ = try expectCommittedSeq(try tx.commit());
+    }
+    db.notifications.dispatch();
+    try std.testing.expectEqual(zom.NotificationKind.object_deleted, Last.kind);
+    try std.testing.expectEqual(@as(u64, class_id), Last.last_class_id);
+}
