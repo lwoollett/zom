@@ -707,3 +707,21 @@ test "member-key index: rebuilt on restart, certifier verifies both directions" 
         try std.testing.expect(found);
     }
 }
+
+test "shared transients: discovery by type (no handle tables)" {
+    var tdb = try TestDb.init();
+    defer tdb.deinit();
+
+    const db = try tdb.open();
+    defer db.close();
+
+    // Absent until created; create-if-absent is idempotent and returns
+    // the SAME handle every time.
+    try std.testing.expect(db.sharedTransient(Customer) == null);
+    const t = try db.sharedTransientOrCreate(Customer, .{ .name = "S", .credit_limit = 1 });
+    try std.testing.expectEqual(t.serial, (db.sharedTransient(Customer).?).serial);
+    const again = try db.sharedTransientOrCreate(Customer, .{ .name = "ignored", .credit_limit = 0 });
+    try std.testing.expectEqual(t.serial, again.serial);
+    try db.setSharedTransient(again, .credit_limit, @as(i64, 42));
+    try std.testing.expectEqual(@as(i64, 42), try db.getSharedTransient(t, .credit_limit));
+}

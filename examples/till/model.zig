@@ -128,38 +128,16 @@ pub fn ensureRegister(db: *zom.Database) !void {
     }
 }
 
-// Per-database shared-state slots (fixed, allocation-free: tests run
-// Envs in parallel within one binary — a single global serial would
-// cross databases).
-const SharedSlot = struct { db: *zom.Database, serial: u64 };
-var shared_slots: [16]SharedSlot = @splat(.{ .db = undefined, .serial = 0 });
-
-/// The shared RegisterState transient (created on first boot; shared
-/// transients die with the process, so recreate when missing — the
-/// cached serial is validated against THIS database).
+/// The shared RegisterState transient, discovered BY TYPE (zom's
+/// sharedTransientOrCreate — no hand-rolled handle tables; shared
+/// transients die with the process, and a fresh database simply gets
+/// one created).
 pub fn ensureSharedState(db: *zom.Database) !zom.TransientRef(RegisterState) {
-    if (sharedStateRef(db)) |st| {
-        if (db.getSharedTransient(st, .open)) |_| {
-            return st;
-        } else |_| {}
-    }
-    const ref = try db.createSharedTransient(RegisterState, .{});
-    for (&shared_slots) |*s| {
-        if (s.serial == 0) {
-            s.* = .{ .db = db, .serial = ref.serial };
-            return ref;
-        }
-    }
-    return error.OutOfMemory; // >16 databases in one process
+    return db.sharedTransientOrCreate(RegisterState, .{});
 }
 
 pub fn sharedStateRef(db: *zom.Database) ?zom.TransientRef(RegisterState) {
-    for (shared_slots) |s| {
-        if (s.serial != 0 and s.db == db) {
-            return zom.TransientRef(RegisterState){ .serial = s.serial };
-        }
-    }
-    return null;
+    return db.sharedTransient(RegisterState);
 }
 
 // ---------------------------------------------------------------------------
