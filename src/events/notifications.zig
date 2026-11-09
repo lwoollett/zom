@@ -23,6 +23,9 @@ pub const Notification = struct {
     kind: Kind,
     serial: u64 = 0,
     commit_sequence: u64 = 0,
+    /// Changed/deleted object's class (0 when unknown or when `serial`
+    /// is a collection — collection_changed serials are collections).
+    class_id: u64 = 0,
 };
 
 pub const Callback = *const fn (ctx: *anyopaque, n: Notification) void;

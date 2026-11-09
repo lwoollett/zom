@@ -71,6 +71,8 @@ pub const Transaction = struct {
     created: std.AutoHashMapUnmanaged(u64, StagedObject) = .empty,
     updated: std.AutoHashMapUnmanaged(u64, StagedObject) = .empty,
     deleted: std.AutoHashMapUnmanaged(u64, void) = .empty,
+    /// Class of each staged deletion (notification detail; 0 unknown).
+    deleted_classes: std.AutoHashMapUnmanaged(u64, u64) = .empty,
 
     request_key: ?RequestKey = null,
 
@@ -218,6 +220,7 @@ pub const Transaction = struct {
         self.created.deinit(self.arena());
         self.updated.deinit(self.arena());
         self.deleted.deinit(self.arena());
+        self.deleted_classes.deinit(self.arena());
         self.collection_read_set.deinit(self.arena());
         self.collection_deltas.deinit(self.arena());
         self.created_collections.deinit(self.arena());
@@ -573,7 +576,9 @@ pub const Transaction = struct {
         if (self.created.contains(serial)) {
             // Owned collections die with their owner (S4.1): capture
             // from the staged payload before the slot is discarded.
+            var cls: u64 = 0;
             if (self.created.get(serial)) |slot| {
+                cls = slot.class_id;
                 try staging.discardOwnedCollections(self, serial, slot.class_id, slot.payload);
             }
             _ = self.created.remove(serial);
@@ -590,6 +595,7 @@ pub const Transaction = struct {
             // restrict referrers fail the commit. Without this, children
             // created in this transaction committed as orphans.
             try self.deleted.put(self.arena(), serial, {});
+            try self.deleted_classes.put(self.arena(), serial, cls);
             return;
         }
 
@@ -601,6 +607,7 @@ pub const Transaction = struct {
         try staging.discardOwnedCollections(self, serial, r.class_id, r.payload);
         _ = self.updated.remove(serial);
         try self.deleted.put(self.arena(), serial, {});
+        try self.deleted_classes.put(self.arena(), serial, r.class_id);
     }
 
     // ---- collections ------------------------------------------------------
@@ -2192,7 +2199,9 @@ pub const Transaction = struct {
         if (self.created.contains(serial)) {
             // Owned collections die with their owner (S4.1): capture
             // from the staged payload before the slot is discarded.
+            var cls: u64 = 0;
             if (self.created.get(serial)) |slot| {
+                cls = slot.class_id;
                 try staging.discardOwnedCollections(self, serial, slot.class_id, slot.payload);
             }
             _ = self.created.remove(serial);
@@ -2203,6 +2212,7 @@ pub const Transaction = struct {
             // semantics (zom_issues #1).
             staging.purgeStagedMemberAdds(self, serial);
             try self.deleted.put(self.arena(), serial, {});
+            try self.deleted_classes.put(self.arena(), serial, cls);
             return;
         }
         const r = try staging.resolveSerial(self, serial);
@@ -2212,6 +2222,7 @@ pub const Transaction = struct {
         try staging.discardOwnedCollections(self, serial, r.class_id, r.payload);
         _ = self.updated.remove(serial);
         try self.deleted.put(self.arena(), serial, {});
+        try self.deleted_classes.put(self.arena(), serial, r.class_id);
     }
 
     // ---- dynamic properties (spec "Dynamic properties") ---------------------

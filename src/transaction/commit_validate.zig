@@ -96,6 +96,7 @@ pub fn planDeletions(tx: *Transaction) Error!void {
                         // the serial through `deleted` also purges its
                         // staged collection memberships at apply time.
                         if (tx.created.get(r.from)) |slot| {
+                            try tx.deleted_classes.put(a, r.from, slot.class_id);
                             try staging.discardOwnedCollections(tx, r.from, slot.class_id, slot.payload);
                         }
                         _ = tx.created.remove(r.from);
@@ -164,7 +165,10 @@ pub fn planDeletions(tx: *Transaction) Error!void {
                                 }
                                 break :blk null;
                             };
-                            if (found) |f| try staging.discardOwnedCollections(tx, r.from, f.class_id, f.payload);
+                            if (found) |f| {
+                                try tx.deleted_classes.put(a, r.from, f.class_id);
+                                try staging.discardOwnedCollections(tx, r.from, f.class_id, f.payload);
+                            }
                         }
                         _ = tx.updated.remove(r.from);
                         try tx.deleted.put(a, r.from, {});
