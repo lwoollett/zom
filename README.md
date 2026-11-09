@@ -270,7 +270,13 @@ switch (try tx.commit()) {
 monotonic `request_seq`) before commit. If the connection dies after the
 durable `COMMIT`, replaying the same key returns the recorded outcome
 instead of applying the mutation twice (`lookupOutcome`,
-`collectOutcomes`).
+`collectOutcomes`). Two rules govern replay: the commit digest covers
+created serials, so a re-executed **create** under the same key can never
+digest-match — it is rejected with `DuplicateRequestKey` (never a double
+apply; resolve lost responses through `lookupOutcome`, and re-execute only
+when the outcome is *absent* — a proven rollback). And digest-matched
+replay requires deterministic re-execution: a method embedding wall-clock
+at run time can never replay — pass timestamps in the request payload.
 
 Every transaction is bounded (`Limits`): max duration 60 s, 100 k
 recorded reads, 10 k staged objects, 16 MiB staged payload, 1 k
