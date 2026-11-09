@@ -2668,6 +2668,45 @@ pub const Transaction = struct {
     /// Reflects the transaction's staged final state (read-your-writes,
     /// same merge as the typed `mkIter`) and records edge-version +
     /// edition deps.
+    /// Untyped member-key seek by relationship id (the wire face's
+    /// mk_get): the first member whose canonical key bytes equal `key`,
+    /// or null. Fast path seeks the committed index when this
+    /// transaction stages no writes; otherwise the staged final state
+    /// merges in (same semantics as the typed `mkGet`).
+    pub fn mkGetRaw(self: *Transaction, owner: u64, rel_id: u32, key: []const u8) Error!?u64 {
+        try self.requireActive();
+        const rel = self.db.registry.relationship(rel_id) orelse return error.NotFound;
+        if (rel.member_key_property_ids.len == 0) return error.ClassMismatch;
+        try self.recordEdgeDep(owner);
+
+        if (self.created.count() + self.updated.count() + self.deleted.count() == 0) {
+            var stmt = try self.read_conn.?.prepare(
+                "SELECT member_serial FROM member_key_index WHERE relationship_id = ? AND owner_serial = ? AND key = ? ORDER BY member_serial LIMIT 1;",
+            );
+            defer stmt.finalize();
+            try stmt.bindInt(1, @intCast(rel_id));
+            try stmt.bindInt(2, @intCast(owner));
+            try stmt.bindBlob(3, key);
+            if (try stmt.step() != .row) return null;
+            const member: u64 = @intCast(@max(stmt.columnInt(0), 0));
+            _ = try staging.resolveSerial(self, member); // edition dependency
+            return member;
+        }
+
+        const raw = try self.mkEntriesMerged(rel_id, owner);
+        for (raw) |e| {
+            if (std.mem.eql(u8, e.key, key)) return e.member;
+        }
+        return null;
+    }
+
+    /// Untyped member-key dictionary size by relationship id (the wire
+    /// face's mk_count).
+    pub fn mkCountRaw(self: *Transaction, owner: u64, rel_id: u32) Error!u64 {
+        const entries = try self.mkIterRaw(owner, rel_id, self.arena());
+        return entries.len;
+    }
+
     pub fn mkIterRaw(self: *Transaction, owner: u64, rel_id: u32, alloc: std.mem.Allocator) Error![]RawMkEntry {
         try self.requireActive();
         const rel = self.db.registry.relationship(rel_id) orelse return error.NotFound;
