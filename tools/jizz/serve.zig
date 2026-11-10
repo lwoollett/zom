@@ -186,9 +186,40 @@ pub const Server = struct {
             query = target[q + 1 ..];
         }
         self.handleRequest(conn, method, path, query, body, cookie, accept) catch |e| {
+            std.debug.print("jizz serve: request failed: {any} {s}\n", .{ e, path });
             const msg = std.fmt.allocPrintSentinel(self.alloc, "jizz serve: {any}\n", .{e}, 0) catch return;
             respond(conn, 500, "text/plain", msg, null) catch {};
         };
+    }
+
+    /// Percent-decode a form/query value (+ → space, %XX → byte).
+    fn percentDecode(alloc: std.mem.Allocator, raw: []const u8) []const u8 {
+        if (std.mem.indexOfScalar(u8, raw, '%') == null and std.mem.indexOfScalar(u8, raw, '+') == null) return raw;
+        var out: std.ArrayListUnmanaged(u8) = .empty;
+        var i: usize = 0;
+        while (i < raw.len) {
+            if (raw[i] == '+') {
+                out.append(alloc, ' ') catch return raw;
+                i += 1;
+            } else if (raw[i] == '%' and i + 2 < raw.len) {
+                const hi = std.fmt.charToDigit(raw[i + 1], 16) catch {
+                    out.append(alloc, raw[i]) catch return raw;
+                    i += 1;
+                    continue;
+                };
+                const lo = std.fmt.charToDigit(raw[i + 2], 16) catch {
+                    out.append(alloc, raw[i]) catch return raw;
+                    i += 1;
+                    continue;
+                };
+                out.append(alloc, @intCast(hi * 16 + lo)) catch return raw;
+                i += 3;
+            } else {
+                out.append(alloc, raw[i]) catch return raw;
+                i += 1;
+            }
+        }
+        return out.items;
     }
 
     fn queryValue(query: []const u8, key: []const u8) ?[]const u8 {
@@ -452,7 +483,7 @@ pub const Server = struct {
             }
             if (bound) continue;
             const v = queryValue(param_source, p) orelse continue;
-            interp.writeField(route_obj.serial, p, .{ .text = v }) catch {};
+            interp.writeField(route_obj.serial, p, .{ .text = percentDecode(arena, v) }) catch {};
         }
         if (is_post) {
             var fit = std.mem.splitScalar(u8, body, '&');
@@ -465,7 +496,7 @@ pub const Server = struct {
                     if (std.mem.eql(u8, p, key)) known_param = true;
                 }
                 if (known_param) continue;
-                interp.writeField(route_obj.serial, key, .{ .text = val }) catch {
+                interp.writeField(route_obj.serial, key, .{ .text = percentDecode(arena, val) }) catch {
                     // Unknown fields are ignored (progress forms, CSRF
                     // tokens, client chrome).
                 };
@@ -473,16 +504,25 @@ pub const Server = struct {
         }
 
         var result: zom.scm.interp.Value = .nil;
-        if (is_post) {
-            // POST routes run execute() first (IOrbRoute semantics);
-            // its result feeds render(executeResult).
+        // IOrbRoute phase semantics (verb-independent): execute()
+        // runs on EVERY hit (Dealer seats players on GET /); its
+        // success COMMITS the request tx (JADE methods are `updating`
+        // — the explicit commitTransaction inside is depth-counted).
+        // Render-only routes skip straight to render(Success).
+        // Execute failures render the error branch (myError) and
+        // roll back — partial writes must not persist.
+        var commit_request = false;
+        if (interp.hasMethod(handler_class, "execute")) {
             const ex = interp.runMethod(handler_class, "execute", route_obj.serial, &.{}) catch |e| blk: {
                 std.debug.print("jizz serve: execute() failed: {any}: {s}\n", .{ e, interp.err orelse "?" });
-                // Execute failures render the error branch with
-                // whatever myError was set (possibly none).
                 interp.err = null;
                 break :blk zom.scm.interp.Value{ .int = 0 };
             };
+            // IOrbRoute: Failure(0) → render the error branch and
+            // roll back; anything else (Success(1), the nil returned
+            // by `return inheritMethod()`, literal values) COMMITS —
+            // JADE `updating` methods commit at method exit.
+            commit_request = !(ex == .int and ex.int == 0);
             result = interp.runMethod(handler_class, "render", route_obj.serial, &.{
                 .{ .name = "executeResult", .value = ex },
             }) catch |e| {
@@ -492,6 +532,7 @@ pub const Server = struct {
             result = interp.runMethod(handler_class, "render", route_obj.serial, &.{
                 .{ .name = "executeResult", .value = .{ .int = 1 } },
             }) catch |e| {
+                std.debug.print("jizz serve: render({s}) failed: {any}: {s}\n", .{ handler_class, e, interp.err orelse "?" });
                 return self.fail(conn, e, interp.err);
             };
         }
@@ -514,11 +555,11 @@ pub const Server = struct {
 
         // Response: redirect > body.
         if (req_ctx.redirect_url) |url| {
-            try self.finishTx(is_post, &tx, route_obj.serial);
+            try self.finishTx(commit_request, &tx, route_obj.serial, req_ctx.vc_serial);
             return respondLoc(conn, 302, "text/plain", "", set_cookie, url);
         }
 
-        try self.finishTx(is_post, &tx, route_obj.serial);
+        try self.finishTx(commit_request, &tx, route_obj.serial, req_ctx.vc_serial);
 
         switch (result) {
             .text => |html| try respond(conn, 200, "text/html; charset=utf-8", html, set_cookie),
@@ -527,14 +568,20 @@ pub const Server = struct {
         }
     }
 
-    /// Transient discipline: GETs need nothing — the armed
-    /// `defer tx.deinit()` aborts (rolls back) the request tx
-    /// (route/view/transient objects vanish). POSTs delete the route
-    /// object (cascading its collections) and COMMIT; the defer's
-    /// deinit on a committed tx is the documented-safe pattern.
-    /// NEVER deinit manually here — the defer is armed.
-    fn finishTx(self: *Server, is_post: bool, tx: *zom.Transaction, route_serial: u64) !void {
-        if (!is_post) return;
+    /// Transient discipline: non-committing requests need nothing —
+    /// the armed `defer tx.deinit()` aborts (rolls back) the request
+    /// tx (route/view/transient objects vanish). Committing requests
+    /// (execute() returned Success) delete the route object
+    /// (cascading its collections) and COMMIT; the defer's deinit on
+    /// a committed tx is the documented-safe pattern. NEVER deinit
+    /// manually here — the defer is armed.
+    fn finishTx(self: *Server, commit_request: bool, tx: *zom.Transaction, route_serial: u64, vc_serial: u64) !void {
+        if (!commit_request) return;
+        // The route object AND its ViewController are per-request
+        // transients: the VC's currentView peer ref points at the
+        // route — deleting only the route leaves a dangling validated
+        // edge (InvalidReference at commit). Delete both.
+        if (vc_serial != 0) tx.deleteBySerial(vc_serial) catch {};
         tx.deleteBySerial(route_serial) catch {};
         const result = try tx.commit();
         _ = result;
@@ -766,6 +813,34 @@ pub const Server = struct {
                     tmpl_name = inner[0..sp];
                     expr = std.mem.trim(u8, inner[sp + 1 ..], " \t");
                 }
+                // DYNAMIC template (Orb@addDynamicTemplate): the
+                // schema binds the name to a class whose render(object)
+                // decides the fragment (state- and session-dependent).
+                var dynamic_done = false;
+                if (ctx != null and ctx.?.interp != null) {
+                    for (self.schema.templates) |t| {
+                        if (t.handler_class.len == 0 or !std.mem.eql(u8, t.name, tmpl_name)) continue;
+                        const r = ctx.?.interp.?.runMethod(t.handler_class, "render", null, &.{
+                            .{ .name = "object", .value = .{ .ref = serial } },
+                        }) catch |e| {
+                            std.debug.print("jizz serve: dynamic template {s} failed: {any}: {s}\n", .{ tmpl_name, e, ctx.?.interp.?.err orelse "?" });
+                            try out.appendSlice(self.alloc, "<!-- dynamic template failed -->");
+                            dynamic_done = true;
+                            break;
+                        };
+                        switch (r) {
+                            .text => |html| try out.appendSlice(self.alloc, html),
+                            .nil => {},
+                            else => try out.appendSlice(self.alloc, "(non-html dynamic template)"),
+                        }
+                        dynamic_done = true;
+                        break;
+                    }
+                }
+                if (dynamic_done) {
+                    rest = tail[close + 3 ..];
+                    continue;
+                }
                 const sub = self.templates.get(tmpl_name) orelse {
                     try out.appendSlice(self.alloc, "<!-- include missing -->");
                     rest = tail[close + 3 ..];
@@ -827,6 +902,11 @@ pub const Server = struct {
         // With a request context: evaluate through the REQUEST
         // interpreter (same tx — uncommitted objects visible).
         var v: zom.scm.interp.Value = undefined;
+        // Host hooks (`orb-headers` — page chrome the host injects):
+        // no-op for the facsimile host.
+        if (std.mem.startsWith(u8, std.mem.trim(u8, expr, " \t"), "orb-")) {
+            return;
+        }
         if (ctx) |c| {
             if (c.interp) |ip| {
                 v = ip.evalTemplateExpr(serial, expr) catch {

@@ -339,7 +339,8 @@ test "interp: owned collections (JADE Array refs) + exceptions (slice 3)" {
     try std.testing.expectEqual(@as(i64, 3), v.int);
     v = try interp.runMethod("Widget", "firstPartLabel", widget.serial, &.{});
     try std.testing.expectEqualStrings("aaaa", v.text);
-    v = try interp.runMethod("Widget", "partAt", widget.serial, &.{.{ .name = "i", .value = .{ .int = 1 } }});
+    // JADE collections are 1-based: parts[2] is the second member.
+    v = try interp.runMethod("Widget", "partAt", widget.serial, &.{.{ .name = "i", .value = .{ .int = 2 } }});
     try std.testing.expectEqualStrings("bb", v.text);
     v = try interp.runMethod("Widget", "hasPart", widget.serial, &.{.{ .name = "g", .value = .{ .ref = serials[2] } }});
     try std.testing.expectEqual(true, v.boolean);

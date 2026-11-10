@@ -122,6 +122,9 @@ pub const Route = struct {
 pub const Template = struct {
     name: []const u8,
     path: []const u8,
+    /// Non-empty for DYNAMIC templates (Orb@addDynamicTemplate): the
+    /// class whose `render(object) : Binary` produces the fragment.
+    handler_class: []const u8 = "",
 };
 
 pub const VirtualDir = struct {

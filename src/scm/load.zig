@@ -49,7 +49,9 @@ fn jadeTypeToKind(t: ir.JadeType) ?registry.DynamicValueKind {
         .string, .string_sized, .string_utf8, .string_utf8_sized, .binary, .binary_sized => .text,
         .integer, .integer64 => .int_signed,
         .boolean => .boolean,
-        .character => .int_unsigned,
+        // Character flows as a 1-char string end to end (jtok reads
+        // 'x' literals as strings; char constants dupe to text).
+        .character => .text,
         .timestamp => .timestamp,
         .date => .date,
         .time => .time,
@@ -266,7 +268,22 @@ fn classDesc(
     // Controller-owned keyed dictionaries: the elem's root ref
     // (restrict + member key), mirroring the emitted `.root`.
     if (root_struct) {
+        // ONE root rel per elem, keyed by the LAST-declared dict's
+        // field (the converter's rule — the emitted apps' mkGet uses
+        // it; the other dicts SCAN, exactly as their scaffold fns do).
+        var last_dict: ?map.DictView = null;
         for (controller_dicts) |d| {
+            if (std.mem.eql(u8, d.elem, c.name)) {
+                if (last_dict == null) last_dict = d;
+            }
+        }
+        for (controller_dicts) |d| {
+            if (last_dict == null or d.class != last_dict.?.class) {
+                if (std.mem.eql(u8, d.elem, c.name)) {
+                    try a.decisions.add(alloc, d.class.name, "scan dict", try std.fmt.allocPrint(alloc, "→ {s} dictionary scans the root membership (keyed by a sibling dict)", .{d.class.name}));
+                }
+                continue;
+            }
             if (!std.mem.eql(u8, d.elem, c.name)) continue;
             const ka = keyAttrDeep(a, c, d.keys[0]) orelse continue;
             const unique = !d.class.duplicates_allowed;
@@ -439,13 +456,54 @@ fn webClassDesc(alloc: std.mem.Allocator, a: *map.Analysis, c: *const ir.Class, 
                 .name = at.name,
                 .kind = kind,
             });
+        } else if (at.jade_type == .class and (std.mem.endsWith(u8, at.type_name, "Array") or
+            std.mem.endsWith(u8, at.type_name, "Dictionary") or
+            std.mem.endsWith(u8, at.type_name, "Set") or
+            std.mem.endsWith(u8, at.type_name, "List")))
+        {
+            // Collection-typed ATTRIBUTES (dataSpeakersList:
+            // StringArray): untyped collection properties.
+            try colls.append(alloc, .{
+                .property_id = try propIdOf(alloc, effective_name, at.name),
+                .element_class_id = 0,
+                .key_kind = .sequence,
+            });
+            try a.decisions.add(alloc, c.name, "owned seq (web)", try std.fmt.allocPrint(alloc, "{s}.{s} → untyped collection property (attr-typed {s})", .{ c.name, at.name, at.type_name }));
         }
     }
     for (c.refs) |r| {
-        const target = a.classByName(r.target) orelse continue;
+        const target = a.classByName(r.target) orelse {
+            // Imported framework collections (StringArray, …) with no
+            // IR entry: an UNTYPED collection (element set by use).
+            if (std.mem.endsWith(u8, r.target, "Array") or
+                std.mem.endsWith(u8, r.target, "Dictionary") or
+                std.mem.endsWith(u8, r.target, "Set") or
+                std.mem.endsWith(u8, r.target, "List"))
+            {
+                try colls.append(alloc, .{
+                    .property_id = try propIdOf(alloc, effective_name, r.name),
+                    .element_class_id = 0,
+                    .key_kind = .sequence,
+                });
+                try a.decisions.add(alloc, c.name, "owned seq (web)", try std.fmt.allocPrint(alloc, "{s}.{s} → untyped collection property (imported {s})", .{ c.name, r.name, r.target }));
+            }
+            continue;
+        };
         const role = a.roleOf(target);
         if (role == .dict or role == .dyna_dict or role == .array) {
-            if (target.elem_class.len == 0) continue;
+            if (target.elem_class.len == 0) {
+                // Header-only collection classes (StringArray): no
+                // element type — an UNTYPED collection property.
+                if (role == .array or role == .dyna_dict) {
+                    try colls.append(alloc, .{
+                        .property_id = try propIdOf(alloc, effective_name, r.name),
+                        .element_class_id = 0,
+                        .key_kind = .sequence,
+                    });
+                    try a.decisions.add(alloc, c.name, "owned seq (web)", try std.fmt.allocPrint(alloc, "{s}.{s} → untyped collection property (header-only {s})", .{ c.name, r.name, r.target }));
+                }
+                continue;
+            }
             // Unique attr-keyed member dictionaries stay DICTS (root-rel
             // membership) when the caller excludes them.
             if (exclude_keyed_dicts and role == .dict and !target.duplicates_allowed and
