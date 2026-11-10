@@ -45,10 +45,36 @@ pub const Value = union(enum) {
     boolean: bool,
     /// Object reference by serial (JADE object reference; nil-able).
     ref: u64,
+    /// A JADE dictionary reference resolved to its runtime shape: the
+    /// inverse of `back_ref` on `elem_class`, restricted to members of
+    /// `owner_serial` (optionally filtered by a predicate method).
+    coll: *const CollInfo,
+    /// A class extent (`Class.instances`).
+    extent: []const u8,
+    /// A numeric range (`foreach i in a to b`).
+    range: Range,
 
     pub fn isNil(self: Value) bool {
         return self == .nil;
     }
+};
+
+pub const CollInfo = struct {
+    owner_serial: u64,
+    ref_name: []const u8,
+    elem_class: []const u8,
+    /// The elem-side parent ref that points back at the owner class
+    /// (from inverseDefinitions).
+    back_ref: []const u8,
+    /// Predicate method on elem_class filtering this dict (where
+    /// clauses), or "".
+    where_pred: []const u8 = "",
+};
+
+pub const Range = struct {
+    lo: i64,
+    hi: i64,
+    down: bool = false,
 };
 
 /// Host bindings: the database, the loaded schema, and the class-name
@@ -92,16 +118,33 @@ pub const Interp = struct {
     /// Source line of the statement being executed (error context).
     cur_line: []const u8 = "",
 
+    const SwitchCase = struct {
+        /// Label tokens (empty for default). Top-level `:` stripped.
+        label: []const jtok.Tok = &.{},
+        /// Statement on the case line itself (`default: return "";`).
+        inline_stmt: ?*const Stmt = null,
+        body: []Stmt = &.{},
+        is_default: bool = false,
+    };
+
     const Stmt = struct {
         line: []const u8,
         toks: []const jtok.Tok,
-        /// Block children (if/while/begin bodies).
+        /// Block children (if/while/begin/foreach bodies).
         children: []Stmt = &.{},
         /// else-branch of an if.
         else_children: []Stmt = &.{},
         kind: Kind = .plain,
+        /// foreach: loop variable name.
+        loop_var: []const u8 = "",
+        /// foreach: domain tokens (collection / extent / `a to b`).
+        domain: []const jtok.Tok = &.{},
+        /// foreach: optional `where` predicate tokens (over the loop var).
+        where_toks: []const jtok.Tok = &.{},
+        /// switch: case list (label tokens + bodies).
+        cases: []SwitchCase = &.{},
 
-        const Kind = enum { plain, if_blk, while_blk, group };
+        const Kind = enum { plain, if_blk, while_blk, group, foreach_blk, switch_blk };
     };
 
     const Frame = struct {
@@ -283,11 +326,15 @@ pub const Interp = struct {
             const t0 = toks[0];
             if (t0.kind == .ident) {
                 if (std.mem.eql(u8, t0.text, "endif") or std.mem.eql(u8, t0.text, "endwhile") or
-                    std.mem.eql(u8, t0.text, "endwhile;"))
+                    std.mem.eql(u8, t0.text, "endwhile;") or
+                    std.mem.startsWith(u8, t0.text, "endforeach") or
+                    std.mem.startsWith(u8, t0.text, "endswitch"))
                 {
                     return out.toOwnedSlice(alloc);
                 }
-                if (std.mem.eql(u8, t0.text, "else") or std.mem.eql(u8, t0.text, "elseif")) {
+                if (std.mem.eql(u8, t0.text, "else") or std.mem.eql(u8, t0.text, "elseif") or
+                    std.mem.eql(u8, t0.text, "case") or std.mem.eql(u8, t0.text, "default"))
+                {
                     return out.toOwnedSlice(alloc);
                 }
                 if (std.mem.eql(u8, t0.text, "end") or std.mem.eql(u8, t0.text, "end;")) {
@@ -311,7 +358,10 @@ pub const Interp = struct {
                         if (std.mem.eql(u8, kw, "else")) {
                             pos.* += 1;
                             node.else_children = try parseStmts(alloc, lines, pos, depth + 1);
-                            continue;
+                            // `else` is terminal — break WITHOUT the
+                            // loop increment (it would eat the endif
+                            // and the statement after it).
+                            break;
                         }
                         if (std.mem.startsWith(u8, kw, "elseif")) {
                             const cond = std.mem.trim(u8, kw["elseif".len..], " \t");
@@ -380,6 +430,74 @@ pub const Interp = struct {
                     var node = Stmt{ .line = line, .toks = toks, .kind = .group };
                     node.children = try parseStmts(alloc, lines, pos, depth + 1);
                     if (pos.* < lines.len) pos.* += 1; // end / end;
+                    try out.append(alloc, node);
+                    continue;
+                }
+                if (std.mem.eql(u8, t0.text, "foreach")) {
+                    pos.* += 1;
+                    const joined = if (std.mem.endsWith(u8, line, "do") or std.mem.endsWith(u8, line, "do;"))
+                        line
+                    else
+                        try joinUntilKeyword(alloc, lines, pos, "do", "foreach ");
+                    const jt = try jtok.tokenizeLine(alloc, joined);
+                    var node = Stmt{ .line = joined, .toks = jt, .kind = .foreach_blk };
+                    node.children = try parseStmts(alloc, lines, pos, depth + 1);
+                    if (pos.* < lines.len) pos.* += 1; // endforeach
+                    try out.append(alloc, node);
+                    continue;
+                }
+                if (std.mem.eql(u8, t0.text, "switch")) {
+                    pos.* += 1;
+                    const joined = if (std.mem.endsWith(u8, line, "do") or std.mem.endsWith(u8, line, "do;"))
+                        line
+                    else
+                        try joinUntilKeyword(alloc, lines, pos, "do", "switch ");
+                    const jt = try jtok.tokenizeLine(alloc, joined);
+                    var node = Stmt{ .line = joined, .toks = jt, .kind = .switch_blk };
+                    var cases: std.ArrayListUnmanaged(SwitchCase) = .empty;
+                    while (pos.* < lines.len) {
+                        const cline = std.mem.trim(u8, lines[pos.*], " \t\r");
+                        if (std.mem.startsWith(u8, cline, "endswitch")) {
+                            pos.* += 1;
+                            break;
+                        }
+                        const ctoks = try jtok.tokenizeLine(alloc, cline);
+                        if (ctoks.len == 0) {
+                            pos.* += 1;
+                            continue;
+                        }
+                        const is_case = ctoks[0].kind == .ident and std.mem.eql(u8, ctoks[0].text, "case");
+                        const is_default = ctoks[0].kind == .ident and std.mem.eql(u8, ctoks[0].text, "default");
+                        if (!is_case and !is_default) {
+                            return out.toOwnedSlice(alloc); // malformed; fail at exec
+                        }
+                        pos.* += 1;
+                        var sc = SwitchCase{ .is_default = is_default };
+                        // Split at the LAST top-level `:` — label before,
+                        // inline statement after (`default: return "";`).
+                        var colon: ?usize = null;
+                        var depth_paren: usize = 0;
+                        for (ctoks, 0..) |t, ti| {
+                            if (t.kind == .op and std.mem.eql(u8, t.text, "(")) depth_paren += 1;
+                            if (t.kind == .op and std.mem.eql(u8, t.text, ")")) depth_paren -%= 1;
+                            if (t.kind == .op and std.mem.eql(u8, t.text, ":") and depth_paren == 0) colon = ti;
+                        }
+                        if (colon) |ci| {
+                            if (ci > 1) sc.label = ctoks[1..ci];
+                            const inline_toks = ctoks[ci + 1 ..];
+                            if (inline_toks.len > 0) {
+                                const ist = try alloc.create(Stmt);
+                                ist.* = .{ .line = cline, .toks = inline_toks };
+                                sc.inline_stmt = ist;
+                            }
+                        } else {
+                            sc.label = ctoks[1..];
+                        }
+                        sc.body = try parseStmts(alloc, lines, pos, depth + 1);
+                        try cases.append(alloc, sc);
+                        continue;
+                    }
+                    node.cases = try cases.toOwnedSlice(alloc);
                     try out.append(alloc, node);
                     continue;
                 }
@@ -453,6 +571,15 @@ pub const Interp = struct {
                     guard += 1;
                     if (guard > 1_000_000) return self.fail("while loop exceeded 1e6 iterations", .{});
                 }
+                return;
+            },
+            .foreach_blk => {
+                // `foreach <var> in <domain> [where <pred>] do`
+                try self.execForeach(frame, s);
+                return;
+            },
+            .switch_blk => {
+                try self.execSwitch(frame, s);
                 return;
             },
             .plain => {},
@@ -530,6 +657,169 @@ pub const Interp = struct {
         _ = try self.evalExpr(frame, toks);
     }
 
+    /// foreach over a dict collection, a class extent, or a numeric
+    /// `a to b` / `a downto b` range; optional `where` predicate over
+    /// the loop variable; `delete <var>` bodies are safe (the domain
+    /// is a snapshot).
+    fn execForeach(self: *Interp, frame: *Frame, s: *const Stmt) Error!void {
+        const toks = s.toks;
+        if (toks.len < 4 or toks[0].text.len == 0 or
+            !(toks[0].kind == .ident and std.mem.eql(u8, toks[0].text, "foreach")) or
+            !(toks[2].kind == .ident and std.mem.eql(u8, toks[2].text, "in")))
+        {
+            return self.fail("malformed foreach", .{});
+        }
+        const var_name = toks[1].text;
+        var rest = toks[3..];
+        if (rest.len > 0 and rest[rest.len - 1].kind == .ident and
+            (std.mem.eql(u8, rest[rest.len - 1].text, "do") or std.mem.eql(u8, rest[rest.len - 1].text, "do;")))
+        {
+            rest = rest[0 .. rest.len - 1];
+        }
+        // Split off a `where` predicate at top level.
+        var domain = rest;
+        var where_toks: []const jtok.Tok = &.{};
+        var depth_paren: usize = 0;
+        for (rest, 0..) |t, ti| {
+            if (t.kind == .op and std.mem.eql(u8, t.text, "(")) depth_paren += 1;
+            if (t.kind == .op and std.mem.eql(u8, t.text, ")")) depth_paren -%= 1;
+            if (depth_paren == 0 and t.kind == .ident and std.mem.eql(u8, t.text, "where")) {
+                domain = rest[0..ti];
+                where_toks = rest[ti + 1 ..];
+                break;
+            }
+        }
+
+        // Numeric range form (`a to b` / `a downto b`)?
+        var range_at: ?usize = null;
+        var down = false;
+        depth_paren = 0;
+        for (domain, 0..) |t, ti| {
+            if (t.kind == .op and std.mem.eql(u8, t.text, "(")) depth_paren += 1;
+            if (t.kind == .op and std.mem.eql(u8, t.text, ")")) depth_paren -%= 1;
+            if (depth_paren == 0 and t.kind == .ident and
+                (std.mem.eql(u8, t.text, "to") or std.mem.eql(u8, t.text, "downto")))
+            {
+                range_at = ti;
+                down = std.mem.eql(u8, t.text, "downto");
+                break;
+            }
+        }
+
+        if (range_at) |at| {
+            const lo = try self.evalExpr(frame, domain[0..at]);
+            const hi = try self.evalExpr(frame, domain[at + 1 ..]);
+            if (lo != .int or hi != .int) return self.fail("foreach range bounds must be integers", .{});
+            var i = lo.int;
+            const stop = hi.int;
+            const step: i64 = if (down) -1 else 1;
+            var guard: usize = 0;
+            while (true) {
+                if (down and i < stop) break;
+                if (!down and i > stop) break;
+                guard += 1;
+                if (guard > 10_000_000) return self.fail("foreach range exceeded 1e7 iterations", .{});
+                try frame.locals.put(self.arena, var_name, .{ .int = i });
+                if (where_toks.len > 0) {
+                    const keep = try self.evalExpr(frame, where_toks);
+                    if (!(keep == .boolean and keep.boolean)) {
+                        i += step;
+                        continue;
+                    }
+                }
+                try self.execStmts(frame, s.children);
+                if (frame.returning) return;
+                i += step;
+            }
+            return;
+        }
+
+        const domain_val = try self.evalExpr(frame, domain);
+        switch (domain_val) {
+            .coll => |coll| {
+                const members = try self.collMembers(coll);
+                for (members) |serial| {
+                    try frame.locals.put(self.arena, var_name, .{ .ref = serial });
+                    if (where_toks.len > 0) {
+                        const keep = try self.evalExpr(frame, where_toks);
+                        if (!(keep == .boolean and keep.boolean)) continue;
+                    }
+                    try self.execStmts(frame, s.children);
+                    if (frame.returning) return;
+                }
+            },
+            .extent => |cls_name| {
+                const cid = self.host.name_to_id.get(cls_name) orelse
+                    return self.fail("class {s} not registered by the loader", .{cls_name});
+                const all = self.host.tx.allInstancesRaw(cid, self.arena) catch |e| {
+                    return self.fail("instances({s}): {any}", .{ cls_name, e });
+                };
+                for (all) |serial| {
+                    try frame.locals.put(self.arena, var_name, .{ .ref = serial });
+                    if (where_toks.len > 0) {
+                        const keep = try self.evalExpr(frame, where_toks);
+                        if (!(keep == .boolean and keep.boolean)) continue;
+                    }
+                    try self.execStmts(frame, s.children);
+                    if (frame.returning) return;
+                }
+            },
+            .range => |r| {
+                var i = r.lo;
+                const step: i64 = if (r.down) -1 else 1;
+                var guard: usize = 0;
+                while (true) {
+                    if (r.down and i < r.hi) break;
+                    if (!r.down and i > r.hi) break;
+                    guard += 1;
+                    if (guard > 10_000_000) return self.fail("foreach range exceeded 1e7 iterations", .{});
+                    try frame.locals.put(self.arena, var_name, .{ .int = i });
+                    if (where_toks.len > 0) {
+                        const keep = try self.evalExpr(frame, where_toks);
+                        if (!(keep == .boolean and keep.boolean)) {
+                            i += step;
+                            continue;
+                        }
+                    }
+                    try self.execStmts(frame, s.children);
+                    if (frame.returning) return;
+                    i += step;
+                }
+            },
+            else => return self.fail("foreach domain is not a collection, extent, or range", .{}),
+        }
+    }
+
+    /// `switch <expr> do` — first matching `case (<label>):` wins (no
+    /// fallthrough); `default:` last.
+    fn execSwitch(self: *Interp, frame: *Frame, s: *const Stmt) Error!void {
+        var scrut_toks = s.toks[1..];
+        if (scrut_toks.len > 0 and scrut_toks[scrut_toks.len - 1].kind == .ident and
+            std.mem.eql(u8, scrut_toks[scrut_toks.len - 1].text, "do"))
+        {
+            scrut_toks = scrut_toks[0 .. scrut_toks.len - 1];
+        }
+        const scrutinee = try self.evalExpr(frame, scrut_toks);
+        var default_case: ?*const SwitchCase = null;
+        for (s.cases) |*case| {
+            if (case.is_default) {
+                default_case = case;
+                continue;
+            }
+            const label = try self.evalExpr(frame, case.label);
+            const eq = try self.compare("=", scrutinee, label);
+            if (eq == .boolean and eq.boolean) {
+                if (case.inline_stmt) |ist| try self.execStmt(frame, ist);
+                try self.execStmts(frame, case.body);
+                return;
+            }
+        }
+        if (default_case) |dc| {
+            if (dc.inline_stmt) |ist| try self.execStmt(frame, ist);
+            try self.execStmts(frame, dc.body);
+        }
+    }
+
     fn evalCond(self: *Interp, frame: *Frame, toks: []const jtok.Tok) Error!bool {
         // `if <expr> then` / `while <expr> do`
         var rest = toks[1..];
@@ -560,7 +850,7 @@ pub const Interp = struct {
                 const old = try self.readField(serial, lhs[2].text);
                 value = try self.applyCompound(op, old, value);
             }
-            try self.writeField(frame, serial, lhs[2].text, value);
+            try self.writeField(serial, lhs[2].text, value);
             return;
         }
         if (lhs.len == 1 and lhs[0].kind == .ident) {
@@ -590,7 +880,7 @@ pub const Interp = struct {
                 const old = try self.readField(serial, lhs[2].text);
                 value = try self.applyCompound(op, old, value);
             }
-            try self.writeField(frame, serial, lhs[2].text, value);
+            try self.writeField(serial, lhs[2].text, value);
             return;
         }
         return self.fail("unsupported assignment target", .{});
@@ -668,7 +958,9 @@ pub const Interp = struct {
         return self.host.id_to_name.get(cid) orelse self.fail("serial {d}: class {d} not registered by the loader", .{ serial, cid });
     }
 
-    fn readField(self: *Interp, serial: u64, name: []const u8) Error!Value {
+    /// Read one field by NAME (dynamic property, relationship ref,
+    /// or class constant). Host-facing.
+    pub fn readField(self: *Interp, serial: u64, name: []const u8) Error!Value {
         const cid = try self.serialClassId(serial);
         // Dynamic property?
         for (self.host.db.registry.dynamicPropertiesOf(cid)) |p| {
@@ -690,15 +982,22 @@ pub const Interp = struct {
         if (self.host.id_to_name.get(cid)) |cname| {
             if (findConst(self.host.schema, cname, name)) |k| return constToValue(k);
         }
+        // Dictionary-typed reference (allContentState): resolves to the
+        // inverse of the elem's parent ref, optionally where-filtered.
+        if (self.host.id_to_name.get(cid)) |cname| {
+            if (try self.resolveDictRef(cname, name, serial)) |v| return v;
+        }
         return self.fail("no property {s} on serial {d}", .{ name, serial });
     }
 
-    fn writeField(self: *Interp, frame: *Frame, serial: u64, name: []const u8, value: Value) Error!void {
+    /// Write one field by NAME (dynamic property via setDynamic;
+    /// relationship ref via canonical payload splice). Host-facing.
+    pub fn writeField(self: *Interp, serial: u64, name: []const u8, value: Value) Error!void {
         const cid = try self.serialClassId(serial);
         const vt = self.host.db.registry.classFor(cid).?;
         for (self.host.db.registry.dynamicPropertiesOf(cid)) |p| {
             if (!std.mem.eql(u8, p.name, name)) continue;
-            const dv = try self.valueToDynamic(frame, value, p.kind);
+            const dv = try self.valueToDynamic(value, p.kind);
             self.host.tx.setDynamic(serial, p.property_id, dv) catch |e| {
                 return self.fail("setDynamic({s}): {any}", .{ name, e });
             };
@@ -740,8 +1039,7 @@ pub const Interp = struct {
         return self.fail("no property {s} on class {s}", .{ name, self.host.id_to_name.get(cid) orelse "?" });
     }
 
-    fn valueToDynamic(self: *Interp, frame: *Frame, value: Value, kind: DynamicValueKind) Error!DynamicValue {
-        _ = frame;
+    fn valueToDynamic(self: *Interp, value: Value, kind: DynamicValueKind) Error!DynamicValue {
         return switch (value) {
             .int => |v| switch (kind) {
                 .int_signed => .{ .int = v },
@@ -756,6 +1054,22 @@ pub const Interp = struct {
             .boolean => |b| .{ .boolean = b },
             .ref => |s| .{ .reference = .{ .database_id = self.host.db.db_id, .serial = s } },
             .nil => .{ .text = "" }, // dynamic null: text "" is the closest MVP mapping
+            .coll, .extent, .range => return self.fail("collection value into a {s} property", .{@tagName(kind)}),
+        };
+    }
+
+    fn dynamicEql(a: DynamicValue, b: DynamicValue) bool {
+        if (@intFromEnum(std.meta.activeTag(a)) != @intFromEnum(std.meta.activeTag(b))) return false;
+        return switch (a) {
+            .boolean => |v| v == b.boolean,
+            .int => |v| v == b.int,
+            .uint => |v| v == b.uint,
+            .text => |v| std.mem.eql(u8, v, b.text),
+            .reference => |o| std.mem.eql(u8, &o.database_id, &b.reference.database_id) and o.serial == b.reference.serial,
+            .decimal => |v| v == b.decimal,
+            .date => |v| v == b.date,
+            .time => |v| v == b.time,
+            .timestamp => |v| v == b.timestamp,
         };
     }
 
@@ -947,6 +1261,15 @@ pub const Interp = struct {
                 } else {
                     v = try self.interp.readOn(v, name_tok.text);
                 }
+                // Indexed dictionary access: `dict[key]` — the member
+                // whose single member-key field equals `key`.
+                while (self.peek()) |nt| {
+                    if (!(nt.kind == .op and std.mem.eql(u8, nt.text, "["))) break;
+                    self.pos += 1; // [
+                    const key = try self.expr();
+                    if (!self.expectOp("]")) return self.interp.fail("unclosed [", .{});
+                    v = try self.interp.indexColl(v, key);
+                }
             }
             return v;
         }
@@ -1061,6 +1384,104 @@ pub const Interp = struct {
         };
     }
 
+    /// Resolve a dict-typed IR ref into a runtime collection value by
+    /// pairing it with its inverseDefinitions entry (dict ref ↔ elem
+    /// parent ref). Returns null when `name` is not a dict ref.
+    fn resolveDictRef(self: *Interp, owner_class: []const u8, ref_name: []const u8, owner_serial: u64) Error!?Value {
+        const owner = map.findClass(self.host.schema, owner_class) orelse return null;
+        var where_pred: []const u8 = "";
+        var elem_class: []const u8 = "";
+        var found_ref = false;
+        for (owner.refs) |r| {
+            if (!std.mem.eql(u8, r.name, ref_name)) continue;
+            const target = map.findClass(self.host.schema, r.target) orelse return null;
+            const role = map.roleOf(self.host.schema, target);
+            if (role != .dict and role != .dyna_dict) return null;
+            elem_class = if (target.elem_class.len > 0) target.elem_class else "";
+            where_pred = if (r.where_pred.len > 0) r.where_pred else "";
+            found_ref = true;
+        }
+        if (!found_ref or elem_class.len == 0) return null;
+        // Find the back-ref: the inverse pairing this dict ref with the
+        // elem-side parent ref.
+        var back_ref: []const u8 = "";
+        for (self.host.schema.inverses) |inv| {
+            if (!std.mem.eql(u8, inv.a_class, owner_class)) continue;
+            if (!std.mem.eql(u8, inv.a_ref, ref_name)) continue;
+            if (std.mem.eql(u8, inv.b_class, elem_class)) {
+                back_ref = inv.b_ref;
+                break;
+            }
+        }
+        if (back_ref.len == 0) return null; // peerOf dicts (owned seq shape): deferred
+        const info = self.arena.create(CollInfo) catch return error.OutOfMemory;
+        info.* = .{
+            .owner_serial = owner_serial,
+            .ref_name = ref_name,
+            .elem_class = elem_class,
+            .back_ref = back_ref,
+            .where_pred = where_pred,
+        };
+        return .{ .coll = info };
+    }
+
+    /// Enumerate a dict collection: the elem class extent filtered by
+    /// back-ref == owner (plus the where predicate, dispatched as a
+    /// method call per elem — JADE condition methods).
+    fn collMembers(self: *Interp, coll: *const CollInfo) Error![]u64 {
+        const cid = self.host.name_to_id.get(coll.elem_class) orelse
+            return self.fail("dict elem class {s} not registered", .{coll.elem_class});
+        const all = self.host.tx.allInstancesRaw(cid, self.arena) catch |e| {
+            return self.fail("instances({s}): {any}", .{ coll.elem_class, e });
+        };
+        var out: std.ArrayListUnmanaged(u64) = .empty;
+        for (all) |serial| {
+            const back = try self.readField(serial, coll.back_ref);
+            const member = switch (back) {
+                .ref => |bs| bs == coll.owner_serial,
+                else => false,
+            };
+            if (!member) continue;
+            if (coll.where_pred.len > 0) {
+                const v = try self.callOn(.{ .ref = serial }, coll.where_pred, &.{});
+                if (!(v == .boolean and v.boolean)) continue;
+            }
+            try out.append(self.arena, serial);
+        }
+        return out.items;
+    }
+
+    /// Single-key dictionary lookup: the member of `coll` whose
+    /// member-key field (the back-ref relationship's first key
+    /// property) equals `key`. Nil when absent (JADE dict indexing).
+    fn indexColl(self: *Interp, base: Value, key: Value) Error!Value {
+        if (base != .coll) return self.fail("indexed access needs a dictionary", .{});
+        const coll = base.coll;
+        const members = try self.collMembers(coll);
+        if (members.len == 0) return .nil;
+        // The elem's relationship named by back_ref carries the key.
+        const elem_cid = self.host.name_to_id.get(coll.elem_class) orelse
+            return self.fail("dict elem {s} not registered", .{coll.elem_class});
+        const vt = self.host.db.registry.classFor(elem_cid) orelse
+            return self.fail("class {d} not registered", .{elem_cid});
+        var key_pid: ?u32 = null;
+        for (vt.rels) |rel| {
+            if (!std.mem.eql(u8, rel.name, coll.back_ref)) continue;
+            if (rel.member_key_property_ids.len != 1) continue;
+            key_pid = rel.member_key_property_ids[0];
+        }
+        const pid = key_pid orelse
+            return self.fail("dictionary {s} is not single-keyed; indexed access needs one key", .{coll.ref_name});
+        const desc = self.host.db.registry.dynamicPropertyFor(elem_cid, pid) orelse
+            return self.fail("key property {d} of {s} has no descriptor", .{ pid, coll.elem_class });
+        const key_dyn = try self.valueToDynamic(key, desc.kind);
+        for (members) |serial| {
+            const member_val = (self.host.tx.getDynamic(serial, pid) catch null) orelse continue;
+            if (dynamicEql(member_val, key_dyn)) return .{ .ref = serial };
+        }
+        return .nil;
+    }
+
     /// `.name` read on a value: object field, class static, or scalar
     /// attribute.
     fn readOn(self: *Interp, base: Value, name: []const u8) Error!Value {
@@ -1088,7 +1509,10 @@ pub const Interp = struct {
                         return .{ .ref = if (std.mem.eql(u8, name, "firstInstance")) serials[0] else serials[serials.len - 1] };
                     }
                     if (std.mem.eql(u8, name, "instances")) {
-                        return self.fail("Class.instances iteration arrives with collection support", .{});
+                        if (self.host.name_to_id.get(cls_name) == null) {
+                            return self.fail("class {s} not registered by the loader", .{cls_name});
+                        }
+                        return .{ .extent = cls_name };
                     }
                     // Class constant (T::Const accessed as T.Const in bodies).
                     if (findConst(self.host.schema, cls_name, name)) |k| return constToValue(k);
@@ -1101,7 +1525,48 @@ pub const Interp = struct {
     }
 
     fn callOn(self: *Interp, recv: Value, name: []const u8, args: []const Value) Error!Value {
+        // Dictionary operations (parentOf member-key dicts): add/remove
+        // go through the elem's back-ref, exactly the JADE semantics
+        // the runtime models as the relationship itself.
+        if (recv == .coll) {
+            const coll = recv.coll;
+            if (std.mem.eql(u8, name, "includes")) {
+                if (args.len != 1 or args[0] != .ref) return self.fail("includes(ref)", .{});
+                const members = try self.collMembers(coll);
+                for (members) |m| {
+                    if (m == args[0].ref) return .{ .boolean = true };
+                }
+                return .{ .boolean = false };
+            }
+            if (std.mem.eql(u8, name, "add")) {
+                if (args.len != 1 or args[0] != .ref) return self.fail("add(ref)", .{});
+                try self.writeField(args[0].ref, coll.back_ref, .{ .ref = coll.owner_serial });
+                return .nil;
+            }
+            if (std.mem.eql(u8, name, "remove")) {
+                if (args.len != 1 or args[0] != .ref) return self.fail("remove(ref)", .{});
+                try self.writeField(args[0].ref, coll.back_ref, .nil);
+                return .nil;
+            }
+            if (std.mem.eql(u8, name, "size")) {
+                const members = try self.collMembers(coll);
+                return .{ .int = @intCast(members.len) };
+            }
+            return self.fail("unsupported dictionary method {s}", .{name});
+        }
+        if (recv == .extent) {
+            if (std.mem.eql(u8, name, "size")) {
+                const cid = self.host.name_to_id.get(recv.extent) orelse
+                    return self.fail("class {s} not registered", .{recv.extent});
+                const all = self.host.tx.allInstancesRaw(cid, self.arena) catch |e| {
+                    return self.fail("instances({s}): {any}", .{ recv.extent, e });
+                };
+                return .{ .int = @intCast(all.len) };
+            }
+            return self.fail("unsupported extent method {s}", .{name});
+        }
         switch (recv) {
+            .coll, .extent, .range => return self.fail("only dictionary operations are supported on collections", .{}),
             .ref => |serial| {
                 // Virtual dispatch through the runtime class chain.
                 const cname = try self.classNameOf(serial);
@@ -1154,6 +1619,9 @@ pub const Interp = struct {
             if (std.mem.eql(u8, name, "setSecondsFromUnixEpoch")) {
                 if (args.len != 1 or args[0] != .int) return self.fail("setSecondsFromUnixEpoch(n)", .{});
                 return .{ .int = args[0].int * 1000 };
+            }
+            if (std.mem.eql(u8, name, "String") or std.mem.eql(u8, name, "StringUtf8")) {
+                return .{ .text = try std.fmt.allocPrint(self.arena, "{d}", .{recv.int}) };
             }
         }
         // String methods.
@@ -1222,6 +1690,7 @@ pub const Interp = struct {
             .boolean => |b| if (b) "true" else "false",
             .nil => "",
             .ref => return self.fail("object reference in string concatenation", .{}),
+            .coll, .extent, .range => return self.fail("collection value in string concatenation", .{}),
         };
     }
 };

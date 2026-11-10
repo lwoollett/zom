@@ -11,8 +11,10 @@ typeHeaders
 	Widget subclassOf Items;
 	Gadget subclassOf Items;
 	ContentByID subclassOf MemberKeyDictionary loadFactor = 66;
+	Gadgets subclassOf MemberKeyDictionary loadFactor = 66;
 membershipDefinitions
 	ContentByID of Widget;
+	Gadgets of Gadget;
 typeDefinitions
 	RootSchemaApp completeDefinition
 	(
@@ -31,6 +33,8 @@ typeDefinitions
 	Widget completeDefinition
 	(
 	constantDefinitions
+		BandLow:                      Integer = 10;
+		BandHigh:                     Integer = 20;
 		KindA:                         StringUtf8 = "a";
 		KindB:                         StringUtf8 = "b";
 	attributeDefinitions
@@ -39,6 +43,8 @@ typeDefinitions
 		score:                         Integer;
 	referenceDefinitions
 		myController:                  ModelController   explicitEmbeddedInverse, protected;
+		allGadgets:                    Gadgets   explicitInverse;
+		allActive:                     Gadgets  where Gadget::isActive explicitInverse;
 	jadeMethodDefinitions
 		init(
 			setId: StringUtf8;
@@ -47,12 +53,26 @@ typeDefinitions
 		describe(): StringUtf8;
 		bump(
 			by: Integer) updating;
+		gadgetCount(): Integer;
+		countActive(): Integer;
+		labelCount(
+			lbl: StringUtf8): Integer;
+		toggleGadget(
+			g: Gadget): Boolean updating;
+		gadgetByLabel(
+			lbl: StringUtf8): StringUtf8;
+		switchKind(): StringUtf8;
+		rangeSum(): Integer;
 	)
 	Gadget completeDefinition
 	(
 	attributeDefinitions
 		label:                         StringUtf8;
+		active:                        Boolean;
+	referenceDefinitions
+		myWidget:                      Widget   explicitEmbeddedInverse;
 	jadeMethodDefinitions
+		isActive(): Boolean condition;
 		labelTwice(): StringUtf8;
 	)
 memberKeyDefinitions
@@ -60,8 +80,14 @@ memberKeyDefinitions
 	(
 		id;
 	)
+	Gadgets completeDefinition
+	(
+		label;
+	)
 inverseDefinitions
 	contentByID of ModelController automatic peerOf myController of Widget manual;
+	allGadgets of Widget automatic parentOf myWidget of Gadget manual;
+	allActive of Widget automatic parentOf myWidget of Gadget manual;
 typeSources
 	Widget (
 	jadeMethodSources
@@ -110,9 +136,129 @@ begin
 	endwhile;
 end;
 }
+gadgetCount
+{
+gadgetCount(): Integer;
+
+vars
+	g: Gadget;
+	count: Integer;
+
+begin
+	foreach g in self.allGadgets do
+		count += 1;
+	endforeach;
+	return count;
+end;
+}
+countActive
+{
+countActive(): Integer;
+
+vars
+	g: Gadget;
+	count: Integer;
+
+begin
+	foreach g in self.allActive do
+		count += 1;
+	endforeach;
+	return count;
+end;
+}
+labelCount
+{
+labelCount(lbl: StringUtf8): Integer;
+
+vars
+	g: Gadget;
+	count: Integer;
+
+begin
+	foreach g in self.allGadgets where g.label = lbl do
+		count += 1;
+	endforeach;
+	return count;
+end;
+}
+toggleGadget
+{
+toggleGadget(g: Gadget): Boolean updating;
+
+vars
+	ret: Boolean;
+
+begin
+	if self.allGadgets.includes(g) then
+		self.allGadgets.remove(g);
+		ret := false;
+	else
+		self.allGadgets.add(g);
+		ret := true;
+	endif;
+	return ret;
+end;
+}
+gadgetByLabel
+{
+gadgetByLabel(lbl: StringUtf8): StringUtf8;
+
+vars
+	g: Gadget;
+
+begin
+	g := self.allGadgets[lbl];
+	if g = null then
+		return "none";
+	endif;
+	return g.labelTwice();
+end;
+}
+switchKind
+{
+switchKind(): StringUtf8;
+
+vars
+
+begin
+	switch self.kind do
+		case (Widget.KindA):
+			return "is A";
+		case Widget.KindB:
+			return "is B";
+		default:
+			return "is other";
+	endswitch;
+end;
+}
+rangeSum
+{
+rangeSum(): Integer;
+
+vars
+	i: Integer;
+	sum: Integer;
+
+begin
+	foreach i in Widget.BandLow to Widget.BandHigh do
+		sum += i;
+	endforeach;
+	return sum;
+end;
+}
 	)
 	Gadget (
 	jadeMethodSources
+isActive
+{
+isActive(): Boolean condition;
+
+vars
+
+begin
+	return self.active;
+end;
+}
 labelTwice
 {
 labelTwice(): StringUtf8;

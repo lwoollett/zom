@@ -1,9 +1,13 @@
-//! zom-scmshell — the runtime-facsimile Stage 1 milestone surface:
+//! zom-jizz — JIZZ, the JADE Interpreter for Zig Zom: the runtime-
+//! facsimile host (Stages 1-2). Loads a `.scm`, registers descriptor-
+//! defined classes, drives objects through the raw face, and executes
+//! method bodies (`call Class.method`) through the interpreter.
+//! Formerly zom-scmshell; same surface:
 //! load a JADE `.scm` at runtime, register its schema as descriptor
 //! classes, and drive objects headless (create/get/set/list/find/del,
 //! certifier) through the raw face.
 //!
-//!   zom-scmshell <schema.scm> [--db path] [--exec "cmd; cmd; ..."]
+//!   zom-jizz <schema.scm> [--db path] [--exec "cmd; cmd; ..."]
 //!
 //! Without --exec it reads commands from stdin (one per line). The
 //! transaction is implicit: the first command opens a read-write
@@ -16,7 +20,7 @@ const Io = std.Io;
 const zom = @import("zom");
 
 const usage =
-    \\usage: zom-scmshell <schema.scm> [--db <path>] [--exec "cmd; cmd; ..."]
+    \\usage: zom-jizz <schema.scm> [--db <path>] [--exec "cmd; cmd; ..."]
     \\commands:
     \\  classes | props <Class> | decisions
     \\  create <Class> [k=v ...]     values: "text" | 123 | @serial/@root/@last | true/false
@@ -81,7 +85,7 @@ pub fn main(init: std.process.Init) !void {
         return;
     }
     const scm_path = args[0];
-    var db_path: []const u8 = "scmshell.db";
+    var db_path: []const u8 = "jizz.db";
     var exec_script: ?[]const u8 = null;
     var i: usize = 1;
     while (i < nargs) : (i += 1) {
@@ -97,7 +101,7 @@ pub fn main(init: std.process.Init) !void {
     // Parse + load the schema.
     const src = try std.Io.Dir.cwd().readFileAlloc(io, scm_path, arena, Io.Limit.limited(64 << 20));
     const schema = zom.scm.parse.parse(arena, scm_path, src) catch {
-        try err_out.print("scmshell: parse failed: {s}\n", .{zom.scm.parse.last_error});
+        try err_out.print("jizz: parse failed: {s}\n", .{zom.scm.parse.last_error});
         try err_out.flush();
         return error.ParseFailed;
     };
@@ -105,7 +109,7 @@ pub fn main(init: std.process.Init) !void {
 
     const db_path_z = try std.fmt.allocPrintSentinel(arena, "{s}", .{db_path}, 0);
     const db = zom.Database.open(init.gpa, db_path_z, .{}) catch |e| {
-        try err_out.print("scmshell: cannot open db {s}: {any}\n", .{ db_path, e });
+        try err_out.print("jizz: cannot open db {s}: {any}\n", .{ db_path, e });
         try err_out.flush();
         return e;
     };
@@ -113,7 +117,7 @@ pub fn main(init: std.process.Init) !void {
     var by_name: std.StringHashMapUnmanaged(u64) = .empty;
     for (loaded.classes) |desc| {
         db.registerDynamicClass(desc) catch |e| {
-            try err_out.print("scmshell: registerDynamicClass({s}) failed: {any}\n", .{ desc.name, e });
+            try err_out.print("jizz: registerDynamicClass({s}) failed: {any}\n", .{ desc.name, e });
             try err_out.flush();
             return e;
         };
@@ -157,7 +161,7 @@ pub fn main(init: std.process.Init) !void {
         var in_buffer: [1 << 16]u8 = undefined;
         var fr: std.Io.File.Reader = .init(.stdin(), io, &in_buffer);
         while (true) {
-            try out.print("scm> ", .{});
+            try out.print("jizz> ", .{});
             try out.flush();
             const line = fr.interface.takeDelimiterExclusive('\n') catch break;
             if (line.len == 0) break;
@@ -255,6 +259,9 @@ fn runCommand(sh: *Shell, cmd: []const u8) !bool {
             .text => |v| try out.print("\"{s}\"", .{v}),
             .boolean => |v| try out.print("{}", .{v}),
             .ref => |v| try out.print("@{d}", .{v}),
+            .coll => |v| try out.print("<dict {s}>", .{v.ref_name}),
+            .extent => |v| try out.print("<instances {s}>", .{v}),
+            .range => |v| try out.print("<range {d}..{d}>", .{ v.lo, v.hi }),
         }
         try out.print("\n", .{});
         return false;
@@ -451,12 +458,12 @@ fn runCommand(sh: *Shell, cmd: []const u8) !bool {
             };
             const pid = propIdByName(sh, raw.class_id, parsed.name) orelse
                 relPropIdByName(sh, raw.class_id, parsed.name) orelse
-            {
-                try out.print("no prop {s}\n", .{parsed.name});
-                return false;
-            };
-            t.setDynamic(serial, pid, parsed.value) catch |e| {
-                try out.print("setDynamic: {any}\n", .{e});
+                {
+                    try out.print("no prop {s}\n", .{parsed.name});
+                    return false;
+                };
+            setAnyProp(sh, t, serial, pid, parsed.value) catch |e| {
+                try out.print("set: {any}\n", .{e});
                 return false;
             };
         }
@@ -530,6 +537,33 @@ fn parseSerial(sh: *Shell, s: []const u8) ?u64 {
     return std.fmt.parseInt(u64, s, 10) catch null;
 }
 
+/// Write one property by id: dynamic properties through setDynamic;
+/// relationship refs through a canonical payload splice (same bytes
+/// the interpreter writes).
+fn setAnyProp(sh: *Shell, t: *zom.Transaction, serial: u64, pid: u32, value: zom.DynamicValue) !void {
+    if (sh.db.registry.dynamicPropertyFor((try t.readRaw(serial)).class_id, pid) != null) {
+        return t.setDynamic(serial, pid, value);
+    }
+    const raw = try t.readRaw(serial);
+    const vt = sh.db.registry.classFor(raw.class_id) orelse return error.NotFound;
+    var is_rel = false;
+    for (vt.rels) |rel| {
+        if (rel.property_id == pid) is_rel = true;
+    }
+    if (!is_rel) return error.NotFound;
+    var bytes: []const u8 = &.{};
+    var tag: zom.codec.Tag = .null;
+    if (value == .reference) {
+        tag = .reference;
+        const buf = try sh.arena.alloc(u8, 24);
+        @memcpy(buf[0..16], &sh.db.db_id);
+        std.mem.writeInt(u64, buf[16..24], value.reference.serial, .little);
+        bytes = buf;
+    }
+    const new_payload = try zom.codec.replaceProperty(sh.arena, raw.payload, pid, tag, bytes);
+    try t.updateRaw(serial, raw.class_id, raw.layout_version, new_payload);
+}
+
 fn propIdByName(sh: *Shell, class_id: u64, name: []const u8) ?u32 {
     for (sh.db.registry.dynamicPropertiesOf(class_id)) |p| {
         if (std.mem.eql(u8, p.name, name)) return p.property_id;
@@ -584,7 +618,7 @@ fn printValue(out: *Io.Writer, v: zom.DynamicValue) !void {
 }
 
 fn dynamicEql(a: zom.DynamicValue, b: zom.DynamicValue) bool {
-    if (@intFromEnum(std.meta.activeTag(a)) != @intFromEnum(std.meta.activeTag(b))) return false;
+    if (@backingInt(std.meta.activeTag(a)) != @backingInt(std.meta.activeTag(b))) return false;
     return switch (a) {
         .text => |s| std.mem.eql(u8, s, b.text),
         .int => |v| v == b.int,

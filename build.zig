@@ -164,18 +164,19 @@ pub fn build(b: *std.Build) void {
     const convert_tests = b.addTest(.{ .root_module = convert_test_mod });
     const run_convert_tests = b.addRunArtifact(convert_tests);
 
-    // scmshell (runtime-facsimile Stage 1): load a .scm at runtime and
-    // drive descriptor-defined classes headless through the raw face.
-    const scmshell_mod = b.createModule(.{
-        .root_source_file = b.path("tools/scmshell/main.zig"),
+    // JIZZ — the JADE Interpreter for Zig Zom (runtime-facsimile
+    // Stages 1-2): load a .scm at runtime, drive descriptor-defined
+    // classes and execute method bodies through the raw face.
+    const jizz_mod = b.createModule(.{
+        .root_source_file = b.path("tools/jizz/main.zig"),
         .target = target,
         .optimize = optimize,
         .imports = &.{.{ .name = "zom", .module = mod }},
     });
-    const scmshell_exe = b.addExecutable(.{ .name = "zom-scmshell", .root_module = scmshell_mod });
-    const scmshell_install = b.addInstallArtifact(scmshell_exe, .{});
-    const scmshell_step = b.step("scmshell", "Build the JADE .scm runtime query shell");
-    scmshell_step.dependOn(&scmshell_install.step);
+    const jizz_exe = b.addExecutable(.{ .name = "zom-jizz", .root_module = jizz_mod });
+    const jizz_install = b.addInstallArtifact(jizz_exe, .{});
+    const jizz_step = b.step("jizz", "Build JIZZ — the JADE Interpreter for Zig Zom");
+    jizz_step.dependOn(&jizz_install.step);
 
     // Acceptance / behaviour / generative suites (tests/, own module
     // importing `zom` exactly like a consumer would).

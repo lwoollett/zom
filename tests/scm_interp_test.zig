@@ -174,3 +174,114 @@ test "interp: nil coerces in concat; wrong-class reads fail loudly" {
     try std.testing.expect(std.mem.indexOf(u8, msg, "kind") != null);
     try std.testing.expect(std.mem.indexOf(u8, msg, "[at:") != null);
 }
+
+test "interp: foreach/where/indexed/switch/ranges/dict ops (slice 2)" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var tdb = try TestDb.init();
+    defer tdb.deinit();
+    const env = try tdb.open(arena);
+    defer env.db.close();
+
+    var session = env.db.session();
+    defer session.deinit();
+    var tx = try session.begin(.read_write);
+    defer tx.deinit();
+
+    const root_class = classIdOf(env.classes, "Root");
+    const root = try tx.createRaw(root_class, 1, "");
+    var host = try zom.scm.interp.Host.init(arena, env.db, &tx, &env.schema, env.classes);
+    host.root_serial = root.serial;
+    host.controller = "ModelController";
+    var interp = zom.scm.interp.Interp{ .arena = arena, .host = &host };
+
+    // Widget + three Gadgets (unique labels) attached via myWidget.
+    const widget_class = classIdOf(env.classes, "Widget");
+    const gadget_class = classIdOf(env.classes, "Gadget");
+    const widget = try tx.createRaw(widget_class, 1, "");
+    _ = try interp.runMethod("Widget", "init", widget.serial, &.{
+        .{ .name = "setId", .value = .{ .text = "w1" } },
+        .{ .name = "setKind", .value = .{ .text = "a" } },
+        .{ .name = "setScore", .value = .{ .int = 0 } },
+    });
+    const Label = struct { label: []const u8, active: bool };
+    const gadgets = [_]Label{
+        .{ .label = "aa", .active = true },
+        .{ .label = "bb", .active = false },
+        .{ .label = "cc", .active = true },
+    };
+    var serials: [3]u64 = undefined;
+    for (gadgets, 0..) |g, i| {
+        const created = try tx.createRaw(gadget_class, 1, "");
+        serials[i] = created.serial;
+        // Field writes through the interpreter's own path.
+        try interpWriteField(arena, &host, created.serial, "label", .{ .text = g.label });
+        try interpWriteField(arena, &host, created.serial, "active", .{ .boolean = g.active });
+        try interpWriteField(arena, &host, created.serial, "myWidget", .{ .ref = widget.serial });
+    }
+
+    // foreach over the parentOf dict.
+    var v = try interp.runMethod("Widget", "gadgetCount", widget.serial, &.{});
+    try std.testing.expectEqual(@as(i64, 3), v.int);
+    // where-filtered dict (isActive predicate dispatched per member).
+    v = try interp.runMethod("Widget", "countActive", widget.serial, &.{});
+    try std.testing.expectEqual(@as(i64, 2), v.int);
+    // foreach + where over a PARAMETER.
+    v = try interp.runMethod("Widget", "labelCount", widget.serial, &.{
+        .{ .name = "lbl", .value = .{ .text = "aa" } },
+    });
+    try std.testing.expectEqual(@as(i64, 1), v.int);
+    // Indexed single-key dict lookup + dispatch on the result.
+    v = try interp.runMethod("Widget", "gadgetByLabel", widget.serial, &.{
+        .{ .name = "lbl", .value = .{ .text = "bb" } },
+    });
+    try std.testing.expectEqualStrings("bbbb", v.text);
+    v = try interp.runMethod("Widget", "gadgetByLabel", widget.serial, &.{
+        .{ .name = "lbl", .value = .{ .text = "zz" } },
+    });
+    try std.testing.expectEqualStrings("none", v.text);
+    // switch over constants (paren + bare + default).
+    v = try interp.runMethod("Widget", "switchKind", widget.serial, &.{});
+    try std.testing.expectEqualStrings("is A", v.text);
+    // Numeric range with class-qualified constant bounds (10..20 = 165).
+    v = try interp.runMethod("Widget", "rangeSum", widget.serial, &.{});
+    try std.testing.expectEqual(@as(i64, 165), v.int);
+    // Dict membership ops: remove then re-add.
+    v = try interp.runMethod("Widget", "toggleGadget", widget.serial, &.{
+        .{ .name = "g", .value = .{ .ref = serials[0] } },
+    });
+    try std.testing.expectEqual(false, v.boolean);
+    v = try interp.runMethod("Widget", "gadgetCount", widget.serial, &.{});
+    try std.testing.expectEqual(@as(i64, 2), v.int);
+    v = try interp.runMethod("Widget", "toggleGadget", widget.serial, &.{
+        .{ .name = "g", .value = .{ .ref = serials[0] } },
+    });
+    try std.testing.expectEqual(true, v.boolean);
+    v = try interp.runMethod("Widget", "gadgetCount", widget.serial, &.{});
+    try std.testing.expectEqual(@as(i64, 3), v.int);
+
+    // Unique member key: two same-label gadgets under one widget is a
+    // conflict value (duplicatesNotAllowed on the keyed dict).
+    const dup = try tx.createRaw(gadget_class, 1, "");
+    try interpWriteField(arena, &host, dup.serial, "label", .{ .text = "aa" });
+    try interpWriteField(arena, &host, dup.serial, "myWidget", .{ .ref = widget.serial });
+    const result = try tx.commit();
+    try std.testing.expect(result == .conflict);
+    try std.testing.expect(result.conflict.kind == .duplicate_key);
+}
+
+/// Field write through the interpreter's own writeField path (dynamic
+/// props AND relationship refs) — the test's equivalent of JADE
+/// assignments.
+fn interpWriteField(
+    arena: std.mem.Allocator,
+    host: *zom.scm.interp.Host,
+    serial: u64,
+    name: []const u8,
+    value: zom.scm.interp.Value,
+) !void {
+    var interp = zom.scm.interp.Interp{ .arena = arena, .host = host };
+    try interp.writeField(serial, name, value);
+}
