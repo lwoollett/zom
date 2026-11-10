@@ -44,6 +44,21 @@ pub const TimeStamp = scalars.TimeStamp;
 
 pub const sqlite = @import("storage/sqlite.zig");
 
+/// JADE `.scm` front half (lexer/parser/IR/mapping analysis) plus the
+/// runtime schema loader (`scm.load`) — runtime-facsimile plan Stages
+/// 0–1. Lazily analyzed; zero cost for consumers that never load a
+/// schema. The files live in the standalone `scm` module (also used
+/// by tools/convert); `load.zig` is zom-side only.
+pub const scm = struct {
+    pub const lex = front.lex;
+    pub const ir = front.ir;
+    pub const parse = front.parse;
+    pub const map = front.map;
+    /// Runtime schema loader: ir.Schema → DynamicClassDesc set.
+    pub const load = @import("scm/load.zig");
+};
+const front = @import("scm");
+
 const database_mod = @import("runtime/database.zig");
 pub const Database = database_mod.Database;
 pub const Session = database_mod.Session;
@@ -80,6 +95,7 @@ pub const transient_serial_base = ids.transient_serial_base;
 const registry_mod = @import("model/registry.zig");
 pub const RelationshipDesc = registry_mod.RelationshipDesc;
 pub const RelationshipCondition = registry_mod.Condition;
+pub const DynamicClassDesc = registry_mod.DynamicClassDesc;
 pub const DynamicValueKind = registry_mod.DynamicValueKind;
 pub const DynamicPropertyDesc = registry_mod.DynamicPropertyDesc;
 pub const AutoPropDesc = registry_mod.AutoPropDesc;

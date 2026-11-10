@@ -101,7 +101,7 @@ pub fn checkStagedLimits(tx: *Transaction, extra_bytes: usize) Error!void {
 /// no relationship metadata and return an empty list.
 pub fn stagedEdgesOf(tx: *Transaction, staged: StagedObject) Error![]const registry_mod.Edge {
     const vt = tx.db.registry.classFor(staged.class_id) orelse return &.{};
-    return vt.edges_of(staged.payload, tx.arena()) catch |err| switch (err) {
+    return vt.edges_of(vt, staged.payload, tx.arena()) catch |err| switch (err) {
         error.OutOfMemory => error.OutOfMemory,
         else => error.CorruptionDetected,
     };
@@ -109,7 +109,7 @@ pub fn stagedEdgesOf(tx: *Transaction, staged: StagedObject) Error![]const regis
 
 pub fn stagedConditionHolds(tx: *Transaction, staged: StagedObject, cond: registry_mod.Condition) Error!bool {
     const vt = tx.db.registry.classFor(staged.class_id) orelse return false;
-    const key = (vt.key_of(staged.payload, &.{cond.property_id}, tx.arena()) catch |err| switch (err) {
+    const key = (vt.key_of(vt, staged.payload, &.{cond.property_id}, tx.arena()) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return error.CorruptionDetected,
     }) orelse return false;

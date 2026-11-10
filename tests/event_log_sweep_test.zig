@@ -12,7 +12,8 @@
 //!                  txn_validated, commit_done, class_extent_bump,
 //!                  collection_create, object_freeze, object_thaw,
 //!                  transient_create, shared_transient_create,
-//!                  dynamic_property_define, member_key_rebuild, backup,
+//!                  dynamic_property_define, dynamic_class_register,
+//!                  member_key_rebuild, backup,
 //!                  outbox_ack, outcome_lookup, auto_id_reserve,
 //!                  auto_id_alloc, auto_id_bump
 //!   conflict sweep: commit_conflict, entry_conflict, instance_conflict,
@@ -326,6 +327,11 @@ test "event log sweep: happy-path events" {
             .name = "score",
             .kind = .int_signed,
         }); // dynamic_property_define
+        try db.registerDynamicClass(.{
+            .class_id = 49601,
+            .name = "SweepDynamic",
+            .properties = &.{.{ .class_id = 49601, .property_id = 7, .name = "note", .kind = .text }},
+        }); // dynamic_class_register
 
         var session = db.session();
         defer session.deinit();
@@ -428,6 +434,7 @@ test "event log sweep: happy-path events" {
     try expectLogged(content, "transient_create");
     try expectLogged(content, "shared_transient_create");
     try expectLogged(content, "dynamic_property_define");
+    try expectLogged(content, "dynamic_class_register");
     try expectLogged(content, "member_key_rebuild");
     try expectLogged(content, "backup");
     try expectLogged(content, "outbox_ack");

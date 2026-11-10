@@ -4,8 +4,8 @@
 //! diff report can classify each divergence.
 
 const std = @import("std");
-const ir = @import("ir.zig");
-const map = @import("map.zig");
+const ir = @import("scm").ir;
+const map = @import("scm").map;
 
 pub const Emitted = struct {
     text: []u8,
@@ -87,7 +87,7 @@ pub fn emitModels(alloc: std.mem.Allocator, a: *map.Analysis) ![]u8 {
     );
     try w.p("const std = @import(\"std\");\nconst zom = @import(\"zom\");\nconst Ref = zom.Ref;\nconst SeqRef = zom.SeqRef;\nconst Decimal = zom.Decimal;\nconst Date = zom.Date;\nconst Time = zom.Time;\nconst TimeStamp = zom.TimeStamp;\n\n", .{});
 
-    const domain = try domainClasses(alloc, a);
+    const domain = try map.domainClasses(alloc, a);
     const controller_dicts = try controllerAttrKeyedDicts(alloc, a);
     const time_seqs = try byTimeAddedSeqs(alloc, a);
 
@@ -401,42 +401,6 @@ pub fn emitModels(alloc: std.mem.Allocator, a: *map.Analysis) ![]u8 {
     }
 
     return w.buf.toOwnedSlice(alloc);
-}
-
-// ---------------------------------------------------------------------------
-
-pub fn domainClasses(alloc: std.mem.Allocator, a: *map.Analysis) ![]const *const ir.Class {
-    var out: std.ArrayListUnmanaged(*const ir.Class) = .empty;
-    for (a.schema.classes) |*c| {
-        if (a.roleOf(c) != .domain) continue;
-        if (a.controller.len > 0 and std.mem.eql(u8, c.name, a.controller)) {
-            try a.decisions.add(alloc, c.name, "inlined", "the bare singleton owning keyed dicts → synthetic Root (F2)");
-            continue;
-        }
-        if (isTransientDomain(a, c)) {
-            try a.decisions.add(alloc, c.name, "skipped", "transient subclass of a domain branch");
-            continue;
-        }
-        if (c.attrs.len == 0 and c.refs.len == 0) {
-            try a.decisions.add(alloc, c.name, "skipped", "empty domain base (no fields)");
-            continue;
-        }
-        try out.append(alloc, c);
-    }
-    return out.toOwnedSlice(alloc);
-}
-
-fn isTransientDomain(a: *map.Analysis, c: *const ir.Class) bool {
-    // A class whose role resolved to domain but which sits under a
-    // transient ancestor (Error under ItemsTransient).
-    var cur: ?*const ir.Class = c;
-    var hops: usize = 0;
-    while (cur) |cc| : (hops += 1) {
-        if (hops > 128) break;
-        if (cc.transient and a.roleOf(cc) != .schema) return true;
-        cur = a.classByName(cc.parent);
-    }
-    return false;
 }
 
 const DictView = map.DictView;

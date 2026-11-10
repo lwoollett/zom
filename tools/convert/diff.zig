@@ -4,7 +4,7 @@
 //! line belongs to a decision or an open friction ticket.
 
 const std = @import("std");
-const map = @import("map.zig");
+const map = @import("scm").map;
 
 pub const Hunk = struct {
     kind: enum { add, remove },

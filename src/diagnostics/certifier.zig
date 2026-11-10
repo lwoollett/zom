@@ -99,7 +99,7 @@ pub fn certify(db: anytype, alloc: std.mem.Allocator) !Report {
                 continue;
             }
             var expected: std.ArrayList(registry_mod.Edge) = .empty;
-            for (vt.edges_of(payload, db.certifier_scratch.allocator()) catch {
+            for (vt.edges_of(vt, payload, db.certifier_scratch.allocator()) catch {
                 try problems.append(alloc, .{ .kind = .decode_failed, .serial = serial });
                 continue;
             }) |e| {
@@ -173,7 +173,7 @@ pub fn certify(db: anytype, alloc: std.mem.Allocator) !Report {
             const vt = db.registry.classFor(from_class_id);
             var merged: std.ArrayList(registry_mod.Edge) = .empty;
             if (vt) |v| {
-                for (v.edges_of(fobj.columnBlob(1), db.certifier_scratch.allocator()) catch {
+                for (v.edges_of(v, fobj.columnBlob(1), db.certifier_scratch.allocator()) catch {
                     try problems.append(alloc, .{ .kind = .decode_failed, .serial = from });
                     continue;
                 }) |e| {
@@ -376,7 +376,7 @@ pub fn certify(db: anytype, alloc: std.mem.Allocator) !Report {
                 continue;
             }
             const vt = db.registry.classFor(@intCast(@max(fobj.columnInt(0), 0))) orelse continue;
-            const payload_key = (vt.key_of(fobj.columnBlob(1), rel.member_key_property_ids, db.certifier_scratch.allocator()) catch continue) orelse {
+            const payload_key = (vt.key_of(vt, fobj.columnBlob(1), rel.member_key_property_ids, db.certifier_scratch.allocator()) catch continue) orelse {
                 try problems.append(alloc, .{ .kind = .member_key_index_mismatch, .serial = member });
                 continue;
             };
@@ -409,7 +409,7 @@ pub fn certify(db: anytype, alloc: std.mem.Allocator) !Report {
                 const owner: u64 = @intCast(@max(estmt.columnInt(1), 0));
                 const vt = db.registry.classFor(rel.source_class_id) orelse continue;
                 if (rel.condition) |cd| {
-                    const ck = (vt.key_of(estmt.columnBlob(2), &.{cd.property_id}, db.certifier_scratch.allocator()) catch continue) orelse continue;
+                    const ck = (vt.key_of(vt, estmt.columnBlob(2), &.{cd.property_id}, db.certifier_scratch.allocator()) catch continue) orelse continue;
                     if (!std.mem.eql(u8, ck, cd.expected_key)) continue; // condition false: not indexed
                 }
                 var kst = try conn.prepare(

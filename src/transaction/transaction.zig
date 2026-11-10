@@ -1421,7 +1421,7 @@ pub const Transaction = struct {
                     if (final_owner == null or final_owner.? != owner) continue;
                     if (rel.condition != null and !try staging.stagedConditionHolds(self, staged, rel.condition.?)) continue;
                     const vt = self.db.registry.classFor(staged.class_id) orelse continue;
-                    const key = (vt.key_of(staged.payload, rel.member_key_property_ids, a) catch |err| switch (err) {
+                    const key = (vt.key_of(vt, staged.payload, rel.member_key_property_ids, a) catch |err| switch (err) {
                         error.OutOfMemory => return error.OutOfMemory,
                         else => return error.CorruptionDetected,
                     }) orelse continue;
@@ -2226,6 +2226,143 @@ pub const Transaction = struct {
     }
 
     // ---- dynamic properties (spec "Dynamic properties") ---------------------
+
+    /// One (name, value) assignment for `buildRawPayload`.
+    pub const RawProp = struct {
+        name: []const u8,
+        value: DynamicValue,
+    };
+
+    /// Build a canonical payload for a descriptor-defined class from
+    /// (name, value) pairs: names resolve against the class's dynamic
+    /// property descriptors AND its relationship ref fields (parent /
+    /// owner references); kinds are validated the same way setDynamic
+    /// validates them. Output is ascending property-id ordered — the
+    /// same bytes a typed `codec.encode` would write for the same
+    /// values, ready for `createRaw`/`updateRaw`.
+    pub fn buildRawPayload(self: *Transaction, class_id: u64, props: []const RawProp) Error![]u8 {
+        try self.requireActive();
+        const a = self.arena();
+        const vt = self.db.registry.classFor(class_id) orelse return error.NotFound;
+
+        const Part = struct { pid: u32, tag: codec.Tag, bytes: []const u8 };
+        var parts: std.ArrayList(Part) = .empty;
+        for (props) |p| {
+            var pid: u32 = 0;
+            var tag: codec.Tag = .null;
+            switch (p.value) {
+                .boolean => tag = .boolean,
+                .int => tag = .int_signed,
+                .uint => tag = .int_unsigned,
+                .text => tag = .string,
+                .reference => tag = .reference,
+                .decimal => tag = .decimal,
+                .date => tag = .date,
+                .time => tag = .time,
+                .timestamp => tag = .timestamp,
+            }
+            var eff_tag = tag;
+            // Relationship ref fields first (rel.name == ref field name).
+            var via_rel = false;
+            for (vt.rels) |rel| {
+                if (std.mem.eql(u8, rel.name, p.name)) {
+                    if (tag != .reference) return error.ClassMismatch;
+                    pid = rel.property_id;
+                    via_rel = true;
+                    break;
+                }
+            }
+            if (!via_rel) {
+                var found = false;
+                for (self.db.registry.dynamicPropertiesOf(class_id)) |d| {
+                    if (std.mem.eql(u8, d.name, p.name)) {
+                        const want: codec.Tag = switch (d.kind) {
+                            .boolean => .boolean,
+                            .int_signed => .int_signed,
+                            .int_unsigned => .int_unsigned,
+                            .text => .string,
+                            .reference => .reference,
+                            .decimal => .decimal,
+                            .date => .date,
+                            .time => .time,
+                            .timestamp => .timestamp,
+                        };
+                        if (tag != want) {
+                            // Integers coerce onto the blessed-scalar
+                            // kinds (epoch-ms / fixed-point units) — the
+                            // shell's ergonomic spelling of those.
+                            if (p.value == .int and (want == .decimal or want == .date or
+                                want == .time or want == .timestamp))
+                            {
+                                eff_tag = want;
+                                pid = d.property_id;
+                                found = true;
+                                break;
+                            }
+                            return error.ClassMismatch;
+                        }
+                        pid = d.property_id;
+                        found = true;
+                        break;
+                    }
+                }
+                if (!found) return error.NotFound;
+            }
+            for (parts.items) |seen| {
+                if (seen.pid == pid) return error.InvalidArgument;
+            }
+            var vb: std.ArrayList(u8) = .empty;
+            switch (p.value) {
+                .boolean => |v| try vb.append(a, @intFromBool(v)),
+                .int => |v| {
+                    var b: [8]u8 = undefined;
+                    std.mem.writeInt(u64, &b, @bitCast(v), .little);
+                    try vb.appendSlice(a, &b);
+                },
+                .uint => |v| {
+                    var b: [8]u8 = undefined;
+                    std.mem.writeInt(u64, &b, v, .little);
+                    try vb.appendSlice(a, &b);
+                },
+                .text => |v| try vb.appendSlice(a, v),
+                .decimal, .date, .time, .timestamp => |v| {
+                    var b: [8]u8 = undefined;
+                    std.mem.writeInt(u64, &b, @bitCast(v), .little);
+                    try vb.appendSlice(a, &b);
+                },
+                .reference => |oid| {
+                    if (!std.mem.eql(u8, &oid.database_id, &self.db.db_id)) return error.WrongDatabase;
+                    try vb.appendSlice(a, &oid.database_id);
+                    var b: [8]u8 = undefined;
+                    std.mem.writeInt(u64, &b, oid.serial, .little);
+                    try vb.appendSlice(a, &b);
+                },
+            }
+            try parts.append(a, .{ .pid = pid, .tag = eff_tag, .bytes = vb.items });
+        }
+
+        // Ascending property-id order (canonical).
+        std.mem.sort(Part, parts.items, {}, struct {
+            fn lessThan(_: void, x: Part, y: Part) bool {
+                return x.pid < y.pid;
+            }
+        }.lessThan);
+
+        var out: std.ArrayList(u8) = .empty;
+        var header: [4]u8 = undefined;
+        for (parts.items) |part| {
+            std.mem.writeInt(u32, &header, part.pid, .little);
+            try out.appendSlice(a, &header);
+            try out.append(a, @backingInt(part.tag));
+            if (part.tag == .string) {
+                var lb: [4]u8 = undefined;
+                std.mem.writeInt(u32, &lb, @intCast(part.bytes.len), .little);
+                try out.appendSlice(a, &lb);
+            }
+            try out.appendSlice(a, part.bytes);
+        }
+        return out.items;
+    }
 
     pub const DynamicValue = union(enum) {
         boolean: bool,

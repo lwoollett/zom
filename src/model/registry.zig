@@ -108,14 +108,17 @@ pub const ClassVTable = struct {
     /// All auto-increment properties reachable from this class:
     /// inherited (ancestor's identity) plus own.
     auto_props: []const AutoPropDesc = &.{},
-    /// Extract all reference edges from a canonical payload.
-    edges_of: *const fn (payload: []const u8, alloc: std.mem.Allocator) Error![]const Edge,
+    /// Extract all reference edges from a canonical payload. The
+    /// vtable is passed so descriptor-defined (dynamic) classes can
+    /// resolve relationship ids from `vt.rels` — typed closures ignore
+    /// it.
+    edges_of: *const fn (vt: *const ClassVTable, payload: []const u8, alloc: std.mem.Allocator) Error![]const Edge,
     /// Return a new payload with one reference field nulled. Returns null
     /// when the field is already null. The result is allocated with `alloc`.
-    null_edge: *const fn (payload: []const u8, property_id: u32, alloc: std.mem.Allocator) Error!?[]const u8,
+    null_edge: *const fn (vt: *const ClassVTable, payload: []const u8, property_id: u32, alloc: std.mem.Allocator) Error!?[]const u8,
     /// Canonical member-key bytes for one property id of this class, or
     /// null when the property is absent from the payload.
-    key_of: *const fn (payload: []const u8, property_ids: []const u32, alloc: std.mem.Allocator) Error!?[]const u8,
+    key_of: *const fn (vt: *const ClassVTable, payload: []const u8, property_ids: []const u32, alloc: std.mem.Allocator) Error!?[]const u8,
     /// Collection-valued properties reachable from this class (own +
     /// inherited — classDefOf merges parent props): targets of the
     /// owned-collection lifetime rule (S4.1).
@@ -156,6 +159,56 @@ pub const DynamicPropertyDesc = struct {
     optional: bool = false,
 };
 
+/// Declaration of a descriptor-defined class (runtime-facsimile
+/// Stage 1): a class with no native struct, laid out entirely by
+/// runtime descriptors. See `Registry.registerDynamicClass`.
+pub const DynamicClassDesc = struct {
+    class_id: u64,
+    name: []const u8,
+    layout_version: u32 = 1,
+    /// Declared parent class id (0 for roots); must be registered
+    /// first, exactly like registerClass.
+    parent_class_id: u64 = 0,
+    /// OWN properties only (scalars and unowned peer references —
+    /// kind .reference peer props become relationship_id-0 dynamic
+    /// edges). Reference properties tracked by a relationship in
+    /// `relationships` must NOT be listed here.
+    properties: []const DynamicPropertyDesc = &.{},
+    /// OWN relationships (parent/owner refs). Inherited descriptors
+    /// come from the parent chain automatically.
+    relationships: []const RelationshipDesc = &.{},
+    /// OWN auto-increment properties (inherited counters merge from
+    /// the parent chain; the declaring ancestor owns the identity).
+    auto_props: []const AutoPropDesc = &.{},
+};
+
+/// Registry-owned storage backing a dynamic class's vtable (deep
+/// copies; freed in deinit). Typed vtables reference comptime-static
+/// data and never appear here.
+const DynamicClassOwned = struct {
+    name: []const u8 = "",
+    rels: []RelationshipDesc = &.{},
+    auto_props: []AutoPropDesc = &.{},
+
+    fn deinit(self: *DynamicClassOwned, alloc: std.mem.Allocator) void {
+        if (self.name.len > 0) alloc.free(self.name);
+        for (self.rels) |rel| {
+            alloc.free(rel.name);
+            if (rel.member_key_property_ids.len > 0) alloc.free(rel.member_key_property_ids);
+            for (rel.member_key_fields) |f| alloc.free(f);
+            if (rel.member_key_fields.len > 0) alloc.free(rel.member_key_fields);
+            if (rel.condition) |cond| alloc.free(cond.expected_key);
+        }
+        if (self.rels.len > 0) alloc.free(self.rels);
+        for (self.auto_props) |ap| {
+            alloc.free(ap.field);
+            if (ap.scope_field) |sf| alloc.free(sf);
+        }
+        if (self.auto_props.len > 0) alloc.free(self.auto_props);
+        self.* = .{};
+    }
+};
+
 pub const Registry = struct {
     alloc: std.mem.Allocator,
     by_class: std.AutoHashMapUnmanaged(u64, *const ClassVTable) = .empty,
@@ -170,6 +223,9 @@ pub const Registry = struct {
     rel_list: std.ArrayList(*const RelationshipDesc) = .empty,
     /// Vtables allocated by registerClass, freed in deinit.
     allocated: std.ArrayList(*ClassVTable) = .empty,
+    /// Deep-copied descriptor storage behind dynamic-class vtables
+    /// (registerDynamicClass), freed in deinit.
+    dynamic_classes: std.ArrayList(*DynamicClassOwned) = .empty,
 
     pub fn init(alloc: std.mem.Allocator) Registry {
         return .{ .alloc = alloc };
@@ -186,6 +242,11 @@ pub const Registry = struct {
         self.dynamic_by_class.deinit(self.alloc);
         for (self.allocated.items) |vt| self.alloc.destroy(vt);
         self.allocated.deinit(self.alloc);
+        for (self.dynamic_classes.items) |owned| {
+            owned.deinit(self.alloc);
+            self.alloc.destroy(owned);
+        }
+        self.dynamic_classes.deinit(self.alloc);
         self.by_class.deinit(self.alloc);
         self.parent_of.deinit(self.alloc);
         self.by_rel_id.deinit(self.alloc);
@@ -315,6 +376,147 @@ pub const Registry = struct {
     /// All registered relationship descriptors (certifier scans).
     pub fn relationships(self: *const Registry) []const *const RelationshipDesc {
         return self.rel_list.items;
+    }
+
+    // ------------------------------------------------------------------
+    // Descriptor-defined classes (runtime-facsimile plan Stage 1)
+    // ------------------------------------------------------------------
+
+    /// Register a class with no native struct: the layout is described
+    /// entirely by runtime descriptors (JADE .scm loader, shadow
+    /// migration targets). Properties become descriptor-backed dynamic
+    /// properties (getDynamic/setDynamic, payload keyed by property id);
+    /// `relationships` carries the reference properties the planner
+    /// tracks (their property ids must NOT also appear in `properties`,
+    /// which is for scalars and unowned peer references — peer refs of
+    /// kind .reference become relationship_id-0 dynamic edges). The
+    /// parent chain merges rels/auto-props exactly like registerClass:
+    /// inherited ids stay owned by the ancestor, redeclaration is an
+    /// error. All descriptor memory is copied and freed in deinit.
+    pub fn registerDynamicClass(self: *Registry, desc: DynamicClassDesc) Error!void {
+        if (self.by_class.contains(desc.class_id)) return error.DuplicateClassId;
+        if (desc.parent_class_id != 0 and self.by_class.get(desc.parent_class_id) == null) {
+            return error.ParentNotRegistered;
+        }
+
+        // Own relationship ids: inherited ids stay with the ancestor
+        // (same rules as registerClass — a same-id rel from a different
+        // source class is a collision).
+        const parent_rels: []const RelationshipDesc = if (desc.parent_class_id != 0)
+            self.by_class.get(desc.parent_class_id).?.rels
+        else
+            &.{};
+        const parent_autos: []const AutoPropDesc = if (desc.parent_class_id != 0)
+            self.by_class.get(desc.parent_class_id).?.auto_props
+        else
+            &.{};
+        for (desc.relationships) |rel| {
+            for (parent_rels) |irel| {
+                if (rel.id == irel.id) return error.DuplicateRelationshipId;
+            }
+            if (self.rel_owner.contains(rel.id) and
+                self.rel_owner.get(rel.id).?.class_id != desc.parent_class_id)
+            {
+                return error.DuplicateRelationshipId;
+            }
+            for (desc.properties) |p| {
+                if (p.property_id == rel.property_id) return error.InvalidRelationshipDeclaration;
+            }
+        }
+        for (desc.auto_props) |ap| {
+            for (parent_autos) |iap| {
+                if (std.mem.eql(u8, ap.field, iap.field)) return error.InvalidRelationshipDeclaration;
+            }
+        }
+
+        // Deep-copy the merged descriptor set; the registry owns it.
+        const owned = self.alloc.create(DynamicClassOwned) catch return error.OutOfMemory;
+        errdefer self.alloc.destroy(owned);
+        owned.* = .{};
+        errdefer owned.deinit(self.alloc);
+        owned.name = self.alloc.dupe(u8, desc.name) catch return error.OutOfMemory;
+        owned.rels = self.alloc.alloc(RelationshipDesc, parent_rels.len + desc.relationships.len) catch return error.OutOfMemory;
+        for (parent_rels, 0..) |rel, i| owned.rels[i] = try self.dupeRelDesc(rel);
+        for (desc.relationships, parent_rels.len..) |rel, i| owned.rels[i] = try self.dupeRelDesc(rel);
+        owned.auto_props = self.alloc.alloc(AutoPropDesc, parent_autos.len + desc.auto_props.len) catch return error.OutOfMemory;
+        for (parent_autos, 0..) |ap, i| owned.auto_props[i] = try self.dupeAutoPropDesc(ap);
+        for (desc.auto_props, parent_autos.len..) |ap, i| owned.auto_props[i] = try self.dupeAutoPropDesc(ap);
+
+        const stored = self.alloc.create(ClassVTable) catch return error.OutOfMemory;
+        errdefer self.alloc.destroy(stored);
+        stored.* = .{
+            .class_id = desc.class_id,
+            .layout_version = desc.layout_version,
+            .parent_class_id = desc.parent_class_id,
+            .rels = owned.rels,
+            .auto_props = owned.auto_props,
+            .edges_of = dynamicEdgesOf,
+            .null_edge = dynamicNullEdge,
+            .key_of = dynamicKeyOf,
+        };
+        try self.allocated.append(self.alloc, stored);
+        errdefer _ = self.allocated.pop();
+        try self.by_class.put(self.alloc, desc.class_id, stored);
+        try self.parent_of.put(self.alloc, desc.class_id, desc.parent_class_id);
+        for (owned.rels[parent_rels.len..]) |*rel| {
+            if (self.by_rel_id.contains(rel.id)) continue; // defensive: checked above
+            try self.by_rel_id.put(self.alloc, rel.id, rel);
+            try self.rel_owner.put(self.alloc, rel.id, stored);
+            try self.rel_list.append(self.alloc, rel);
+        }
+        try self.dynamic_classes.append(self.alloc, owned);
+
+ // Properties: own plus the parent chain's descriptor-backed props
+        // re-registered under this class id (getDynamic/setDynamic and
+        // preserveDynamicProps resolve by exact class id; typed parents
+        // contribute only properties added via defineDynamicProperty).
+        for (desc.properties) |p| {
+            try self.defineDynamicProperty(.{
+                .class_id = desc.class_id,
+                .property_id = p.property_id,
+                .name = p.name,
+                .kind = p.kind,
+                .optional = p.optional,
+            });
+        }
+        var chain = desc.parent_class_id;
+        var hops: usize = 0;
+        while (chain != 0 and hops < 256) : (hops += 1) {
+            for (self.dynamicPropertiesOf(chain)) |p| {
+                if (self.dynamicPropertyFor(desc.class_id, p.property_id) != null) continue;
+                try self.defineDynamicProperty(.{
+                    .class_id = desc.class_id,
+                    .property_id = p.property_id,
+                    .name = p.name,
+                    .kind = p.kind,
+                    .optional = p.optional,
+                });
+            }
+            chain = self.parent_of.get(chain) orelse 0;
+        }
+    }
+
+    fn dupeRelDesc(self: *Registry, rel: RelationshipDesc) Error!RelationshipDesc {
+        var out = rel;
+        out.name = self.alloc.dupe(u8, rel.name) catch return error.OutOfMemory;
+        out.member_key_property_ids = self.alloc.dupe(u32, rel.member_key_property_ids) catch return error.OutOfMemory;
+        const fields = self.alloc.alloc([]const u8, rel.member_key_fields.len) catch return error.OutOfMemory;
+        for (rel.member_key_fields, 0..) |f, i| fields[i] = self.alloc.dupe(u8, f) catch return error.OutOfMemory;
+        out.member_key_fields = fields;
+        if (rel.condition) |cond| {
+            out.condition = .{
+                .property_id = cond.property_id,
+                .expected_key = self.alloc.dupe(u8, cond.expected_key) catch return error.OutOfMemory,
+            };
+        }
+        return out;
+    }
+
+    fn dupeAutoPropDesc(self: *Registry, ap: AutoPropDesc) Error!AutoPropDesc {
+        var out = ap;
+        out.field = self.alloc.dupe(u8, ap.field) catch return error.OutOfMemory;
+        if (ap.scope_field) |sf| out.scope_field = self.alloc.dupe(u8, sf) catch return error.OutOfMemory;
+        return out;
     }
 
     /// All auto-increment properties reachable from a registered class
@@ -713,6 +915,95 @@ fn collectionPropsOf(comptime T: type) []const CollectionPropDesc {
     }
 }
 
+/// Payload-generic edges_of for descriptor-defined classes: every
+/// relationship's property read from the canonical payload by id (the
+/// tag carries the kind — no struct decode needed). Absent or null
+/// properties emit no edge, exactly like the typed closures.
+fn dynamicEdgesOf(vt: *const ClassVTable, payload: []const u8, alloc: std.mem.Allocator) Error![]const Edge {
+    var out: std.ArrayList(Edge) = .empty;
+    for (vt.rels) |rel| {
+        const view = (try codec.readProperty(payload, rel.property_id)) orelse continue;
+        if (view.tag != .reference) continue;
+        if (view.value.len != 24) return error.CorruptionDetected;
+        out.append(alloc, .{
+            .property_id = rel.property_id,
+            .relationship_id = rel.id,
+            .to_serial = std.mem.readInt(u64, view.value[16..24], .little),
+        }) catch return error.OutOfMemory;
+    }
+    return out.items;
+}
+
+/// Payload-generic null_edge: splice a .null tag in place of one
+/// reference property (ascending property-id order is preserved by
+/// replaceProperty itself).
+fn dynamicNullEdge(vt: *const ClassVTable, payload: []const u8, property_id: u32, alloc: std.mem.Allocator) Error!?[]const u8 {
+    var is_rel_prop = false;
+    for (vt.rels) |rel| {
+        if (rel.property_id == property_id) {
+            is_rel_prop = true;
+            break;
+        }
+    }
+    if (!is_rel_prop) return error.InvalidRelationshipDeclaration;
+    const view = (try codec.readProperty(payload, property_id)) orelse return null;
+    if (view.tag == .null) return null;
+    if (view.tag != .reference) return error.CorruptionDetected;
+    return codec.replaceProperty(alloc, payload, property_id, .null, "") catch return error.OutOfMemory;
+}
+
+/// Payload-generic key_of: canonical member-key bytes driven purely by
+/// each property's payload tag — byte-identical to the typed closures
+/// (i64 sign-flipped big-endian, u64/serial plain big-endian, text raw
+/// for single keys and length-framed inside compound keys, bool 1
+/// byte for conditions). A key property absent from the payload
+/// yields null.
+fn dynamicKeyOf(vt: *const ClassVTable, payload: []const u8, property_ids: []const u32, alloc: std.mem.Allocator) Error!?[]const u8 {
+    _ = vt;
+    var out: std.ArrayListUnmanaged(u8) = .empty;
+    for (property_ids) |pid| {
+        const view = (try codec.readProperty(payload, pid)) orelse return null;
+        switch (view.tag) {
+            .int_signed => {
+                if (view.value.len != 8) return error.CorruptionDetected;
+                const v = std.mem.readInt(i64, view.value[0..8], .little);
+                var b: [8]u8 = undefined;
+                std.mem.writeInt(u64, &b, @as(u64, @bitCast(v)) ^ (@as(u64, 1) << 63), .big);
+                out.appendSlice(alloc, &b) catch return error.OutOfMemory;
+            },
+            .int_unsigned => {
+                if (view.value.len != 8) return error.CorruptionDetected;
+                var b: [8]u8 = undefined;
+                std.mem.writeInt(u64, &b, std.mem.readInt(u64, view.value[0..8], .little), .big);
+                out.appendSlice(alloc, &b) catch return error.OutOfMemory;
+            },
+            .reference => {
+                if (view.value.len != 24) return error.CorruptionDetected;
+                var b: [8]u8 = undefined;
+                std.mem.writeInt(u64, &b, std.mem.readInt(u64, view.value[16..24], .little), .big);
+                out.appendSlice(alloc, &b) catch return error.OutOfMemory;
+            },
+            .string => {
+                if (view.value.len > collections_mod.max_key_len) return error.CorruptionDetected;
+                if (property_ids.len == 1) {
+                    out.appendSlice(alloc, view.value) catch return error.OutOfMemory;
+                } else {
+                    var lb: [4]u8 = undefined;
+                    std.mem.writeInt(u32, &lb, @intCast(view.value.len), .little);
+                    out.appendSlice(alloc, &lb) catch return error.OutOfMemory;
+                    out.appendSlice(alloc, view.value) catch return error.OutOfMemory;
+                }
+            },
+            .boolean => {
+                if (view.value.len != 1) return error.CorruptionDetected;
+                out.append(alloc, view.value[0]) catch return error.OutOfMemory;
+            },
+            else => return error.CorruptionDetected,
+        }
+    }
+    return out.toOwnedSlice(alloc) catch return error.OutOfMemory;
+}
+
 fn refTargetOf(comptime FT: type) ?type {
     if (comptime ids.isRefType(FT)) return FT.zom_ref_target;
     if (@typeInfo(FT) == .optional) {
@@ -722,9 +1013,10 @@ fn refTargetOf(comptime FT: type) ?type {
     return null;
 }
 
-fn edgesOfFn(comptime T: type) *const fn ([]const u8, std.mem.Allocator) Error![]const Edge {
+fn edgesOfFn(comptime T: type) *const fn (*const ClassVTable, []const u8, std.mem.Allocator) Error![]const Edge {
     return struct {
-        fn edgesOf(payload: []const u8, alloc: std.mem.Allocator) Error![]const Edge {
+        fn edgesOf(vt: *const ClassVTable, payload: []const u8, alloc: std.mem.Allocator) Error![]const Edge {
+            _ = vt;
             // Merged set: inherited relationships (same ids as the
             // declaring ancestor) plus own — subclass payloads emit
             // inherited edges too.
@@ -779,9 +1071,10 @@ const collections_mod = @import("../collection/collections.zig");
 /// i64/u64 8-byte big-endian (u64 order), Ref fields the serial as u64,
 /// []const u8 a u32-LE length frame + bytes. Reversible, deterministic
 /// component-wise total order, exact-blob uniqueness.
-fn keyOfFn(comptime T: type) *const fn ([]const u8, []const u32, std.mem.Allocator) Error!?[]const u8 {
+fn keyOfFn(comptime T: type) *const fn (*const ClassVTable, []const u8, []const u32, std.mem.Allocator) Error!?[]const u8 {
     return struct {
-        fn keyOf(payload: []const u8, property_ids: []const u32, alloc: std.mem.Allocator) Error!?[]const u8 {
+        fn keyOf(vt: *const ClassVTable, payload: []const u8, property_ids: []const u32, alloc: std.mem.Allocator) Error!?[]const u8 {
+            _ = vt;
             const def = comptime schema.classDefOf(T);
             const value = try codec.decode(T, payload, alloc);
             var out: std.ArrayListUnmanaged(u8) = .empty;
@@ -835,9 +1128,10 @@ fn keyOfFn(comptime T: type) *const fn ([]const u8, []const u32, std.mem.Allocat
     }.keyOf;
 }
 
-fn nullEdgeFn(comptime T: type) *const fn ([]const u8, u32, std.mem.Allocator) Error!?[]const u8 {
+fn nullEdgeFn(comptime T: type) *const fn (*const ClassVTable, []const u8, u32, std.mem.Allocator) Error!?[]const u8 {
     return struct {
-        fn nullEdge(payload: []const u8, property_id: u32, alloc: std.mem.Allocator) Error!?[]const u8 {
+        fn nullEdge(vt: *const ClassVTable, payload: []const u8, property_id: u32, alloc: std.mem.Allocator) Error!?[]const u8 {
+            _ = vt;
             const def = comptime schema.classDefOf(T);
             var value = try codec.decode(T, payload, alloc);
             inline for (def.props) |p| {

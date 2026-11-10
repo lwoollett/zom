@@ -16,10 +16,10 @@
 const std = @import("std");
 const Io = std.Io;
 
-const lex = @import("lex.zig");
-const ir = @import("ir.zig");
-const parse = @import("parse.zig");
-const map = @import("map.zig");
+const lex = @import("scm").lex;
+const ir = @import("scm").ir;
+const parse = @import("scm").parse;
+const map = @import("scm").map;
 const emit = @import("emit.zig");
 const scaffold = @import("scaffold.zig");
 const xlate = @import("xlate.zig");
@@ -133,7 +133,7 @@ fn run(
         // the emitter's DECISIONS (owned-seq accessors etc.) are
         // authoritative for the translator — populate them
         _ = try emit.emitModels(arena, &analysis_t);
-        const domain = try emit.domainClasses(arena, &analysis_t);
+        const domain = try map.domainClasses(arena, &analysis_t);
         // methods on domain classes, with bodies from sources
         var rep: std.ArrayListUnmanaged(u8) = .empty;
         try rep.print(arena, "# method-body translation report\n\n| class.method | stmts | translated | coverage |\n| --- | --- | --- | --- |\n", .{});

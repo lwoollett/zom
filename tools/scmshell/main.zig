@@ -1,0 +1,524 @@
+//! zom-scmshell — the runtime-facsimile Stage 1 milestone surface:
+//! load a JADE `.scm` at runtime, register its schema as descriptor
+//! classes, and drive objects headless (create/get/set/list/find/del,
+//! certifier) through the raw face.
+//!
+//!   zom-scmshell <schema.scm> [--db path] [--exec "cmd; cmd; ..."]
+//!
+//! Without --exec it reads commands from stdin (one per line). The
+//! transaction is implicit: the first command opens a read-write
+//! transaction; `commit`/`rollback` close it (uncommitted work rolls
+//! back at quit). Reference values are `@<serial>`, `@root`, or
+//! `@last`.
+
+const std = @import("std");
+const Io = std.Io;
+const zom = @import("zom");
+
+const usage =
+    \\usage: zom-scmshell <schema.scm> [--db <path>] [--exec "cmd; cmd; ..."]
+    \\commands:
+    \\  classes | props <Class> | decisions
+    \\  create <Class> [k=v ...]     values: "text" | 123 | @serial/@root/@last | true/false
+    \\  get <serial> | list <Class> | find <Class> k=v | del <serial>
+    \\  set <serial> [k=v ...]
+    \\  commit | rollback | certify | quit
+    \\
+;
+
+const Shell = struct {
+    arena: std.mem.Allocator,
+    db: *zom.Database,
+    session: zom.Session,
+    tx: ?zom.Transaction = null,
+    by_name: std.StringHashMapUnmanaged(u64) = .empty,
+    decisions: zom.scm.map.Decisions = .{},
+    root_serial: u64 = 0,
+    last_serial: u64 = 0,
+    out: *Io.Writer,
+
+    fn ensureTx(self: *Shell) !*zom.Transaction {
+        if (self.tx == null) self.tx = try self.session.begin(.read_write);
+        return &self.tx.?;
+    }
+
+    fn endTx(self: *Shell) void {
+        if (self.tx) |*t| {
+            t.deinit();
+            self.tx = null;
+        }
+    }
+};
+
+pub fn main(init: std.process.Init) !void {
+    const io = init.io;
+    const arena = init.arena.allocator();
+
+    var args: [16][]const u8 = undefined;
+    var nargs: usize = 0;
+    var it = try std.process.Args.Iterator.initAllocator(init.minimal.args, init.gpa);
+    defer it.deinit();
+    _ = it.next(); // argv[0]
+    while (it.next()) |a| {
+        if (nargs >= args.len) break;
+        args[nargs] = a;
+        nargs += 1;
+    }
+
+    var stdout_buffer: [1 << 16]u8 = undefined;
+    var fw: std.Io.File.Writer = .init(.stdout(), io, &stdout_buffer);
+    const out = &fw.interface;
+    var stderr_buffer: [4096]u8 = undefined;
+    var few: std.Io.File.Writer = .init(.stderr(), io, &stderr_buffer);
+    const err_out = &few.interface;
+
+    if (nargs < 1) {
+        try out.print("{s}", .{usage});
+        try out.flush();
+        return;
+    }
+    const scm_path = args[0];
+    var db_path: []const u8 = "scmshell.db";
+    var exec_script: ?[]const u8 = null;
+    var i: usize = 1;
+    while (i < nargs) : (i += 1) {
+        if (std.mem.eql(u8, args[i], "--db") and i + 1 < nargs) {
+            i += 1;
+            db_path = args[i];
+        } else if (std.mem.eql(u8, args[i], "--exec") and i + 1 < nargs) {
+            i += 1;
+            exec_script = args[i];
+        }
+    }
+
+    // Parse + load the schema.
+    const src = try std.Io.Dir.cwd().readFileAlloc(io, scm_path, arena, Io.Limit.limited(64 << 20));
+    const schema = zom.scm.parse.parse(arena, scm_path, src) catch {
+        try err_out.print("scmshell: parse failed: {s}\n", .{zom.scm.parse.last_error});
+        try err_out.flush();
+        return error.ParseFailed;
+    };
+    const loaded = try zom.scm.load.load(arena, &schema);
+
+    const db_path_z = try std.fmt.allocPrintSentinel(arena, "{s}", .{db_path}, 0);
+    const db = zom.Database.open(init.gpa, db_path_z, .{}) catch |e| {
+        try err_out.print("scmshell: cannot open db {s}: {any}\n", .{ db_path, e });
+        try err_out.flush();
+        return e;
+    };
+    defer db.close();
+    var by_name: std.StringHashMapUnmanaged(u64) = .empty;
+    for (loaded.classes) |desc| {
+        db.registerDynamicClass(desc) catch |e| {
+            try err_out.print("scmshell: registerDynamicClass({s}) failed: {any}\n", .{ desc.name, e });
+            try err_out.flush();
+            return e;
+        };
+        try by_name.put(arena, desc.name, desc.class_id);
+    }
+    var shell = Shell{
+        .arena = arena,
+        .db = db,
+        .session = db.session(),
+        .out = out,
+        .by_name = by_name,
+        .decisions = loaded.decisions,
+    };
+    defer shell.session.deinit();
+    defer shell.endTx();
+
+    // Ensure the Root instance exists (synthetic root object).
+    if (shell.by_name.get("Root")) |root_class| {
+        const t = try shell.ensureTx();
+        const existing = try t.allInstancesRaw(root_class, arena);
+        if (existing.len == 0) {
+            const created = try t.createRaw(root_class, 1, "");
+            shell.root_serial = created.serial;
+            try out.print("root created serial={d}\n", .{created.serial});
+        } else {
+            shell.root_serial = existing[0];
+            try out.print("root serial={d}\n", .{shell.root_serial});
+        }
+    }
+
+    if (exec_script) |script| {
+        var lines = std.mem.splitScalar(u8, script, ';');
+        while (lines.next()) |line| {
+            if (line.len == 0) continue;
+            if (try runCommand(&shell, std.mem.trim(u8, line, " \t\r\n"))) break;
+        }
+    } else {
+        var in_buffer: [1 << 16]u8 = undefined;
+        var fr: std.Io.File.Reader = .init(.stdin(), io, &in_buffer);
+        while (true) {
+            try out.print("scm> ", .{});
+            try out.flush();
+            const line = fr.interface.takeDelimiterExclusive('\n') catch break;
+            if (line.len == 0) break;
+            const cmd = std.mem.trim(u8, line, " \t\r\n");
+            if (cmd.len == 0) continue;
+            if (try runCommand(&shell, cmd)) break;
+        }
+    }
+    try out.flush();
+}
+
+/// Returns true when the shell should stop (`quit`).
+fn runCommand(sh: *Shell, cmd: []const u8) !bool {
+    const out = sh.out;
+    var toks: [32][]const u8 = undefined;
+    var ntok: usize = 0;
+    {
+        // Whitespace tokenizer that keeps double-quoted spans (with
+        // quotes) as single tokens — parseAssign strips the quotes.
+        var pos: usize = 0;
+        while (pos < cmd.len and ntok < toks.len) {
+            while (pos < cmd.len and (cmd[pos] == ' ' or cmd[pos] == '\t')) pos += 1;
+            if (pos >= cmd.len) break;
+            if (cmd[pos] == '"') {
+                const end = std.mem.indexOfScalarPos(u8, cmd, pos + 1, '"') orelse break;
+                toks[ntok] = cmd[pos .. end + 1];
+                ntok += 1;
+                pos = end + 1;
+            } else {
+                const start = pos;
+                while (pos < cmd.len and cmd[pos] != ' ' and cmd[pos] != '\t') {
+                    // A quote inside a token (title="Two Words") spans
+                    // to its closing quote — the space inside is data.
+                    if (cmd[pos] == '"') {
+                        if (std.mem.indexOfScalarPos(u8, cmd, pos + 1, '"')) |qend| {
+                            pos = qend;
+                        } else break;
+                    }
+                    pos += 1;
+                }
+                toks[ntok] = cmd[start..pos];
+                ntok += 1;
+            }
+        }
+    }
+    if (ntok == 0) return false;
+    const op = toks[0];
+    const rest = toks[1..ntok];
+
+    if (std.mem.eql(u8, op, "quit")) return true;
+    if (std.mem.eql(u8, op, "classes")) {
+        var it2 = sh.by_name.iterator();
+        while (it2.next()) |e| {
+            try out.print("{s} ({d})\n", .{ e.key_ptr.*, e.value_ptr.* });
+        }
+        return false;
+    }
+    if (std.mem.eql(u8, op, "decisions")) {
+        for (sh.decisions.list.items) |d| {
+            try out.print("{s}: {s} — {s}\n", .{ d.entity, d.action, d.reason });
+        }
+        return false;
+    }
+    if (std.mem.eql(u8, op, "props")) {
+        if (ntok < 2) {
+            try out.print("props <Class>\n", .{});
+            return false;
+        }
+        const cid = sh.by_name.get(rest[0]) orelse {
+            try out.print("no class {s}\n", .{rest[0]});
+            return false;
+        };
+        const vt = sh.db.registry.classFor(cid).?;
+        for (sh.db.registry.dynamicPropertiesOf(cid)) |p| {
+            try out.print("  {s}: {s} (pid {d})\n", .{ p.name, @tagName(p.kind), p.property_id });
+        }
+        for (vt.rels) |rel| {
+            if (rel.member_key_property_ids.len > 0) {
+                try out.print("  {s}: ref -> rel {d} ({s}, keyed", .{ rel.name, rel.id, @tagName(rel.policy) });
+                for (rel.member_key_fields) |f| try out.print(" {s}", .{f});
+                try out.print(", unique={})\n", .{rel.member_key_unique});
+            } else {
+                try out.print("  {s}: ref -> rel {d} ({s})\n", .{ rel.name, rel.id, @tagName(rel.policy) });
+            }
+        }
+        return false;
+    }
+    if (std.mem.eql(u8, op, "commit")) {
+        if (sh.tx) |*t| {
+            const result = try t.commit();
+            switch (result) {
+                .committed => try out.print("committed\n", .{}),
+                .conflict => |c| try out.print("conflict: {any}\n", .{c}),
+            }
+            sh.endTx();
+        } else {
+            try out.print("no open transaction\n", .{});
+        }
+        return false;
+    }
+    if (std.mem.eql(u8, op, "rollback")) {
+        if (sh.tx != null) {
+            sh.endTx();
+            try out.print("rolled back\n", .{});
+        } else {
+            try out.print("no open transaction\n", .{});
+        }
+        return false;
+    }
+    if (std.mem.eql(u8, op, "certify")) {
+        sh.endTx();
+        var report = try sh.db.certify(sh.arena);
+        if (report.ok()) {
+            try out.print("certified: {d} objects, {d} edges OK\n", .{ report.checked_objects, report.checked_edges });
+        } else {
+            for (report.problems) |p| try out.print("PROBLEM: {s}\n", .{p.detail});
+        }
+        return false;
+    }
+    if (std.mem.eql(u8, op, "create")) {
+        if (ntok < 2) {
+            try out.print("create <Class> [k=v ...]\n", .{});
+            return false;
+        }
+        const cid = sh.by_name.get(rest[0]) orelse {
+            try out.print("no class {s}\n", .{rest[0]});
+            return false;
+        };
+        var props: std.ArrayListUnmanaged(zom.Transaction.RawProp) = .empty;
+        for (rest[1..]) |kv| {
+            const parsed = parseAssign(sh, kv) catch {
+                try out.print("bad value {s}\n", .{kv});
+                return false;
+            };
+            try props.append(sh.arena, .{ .name = parsed.name, .value = parsed.value });
+        }
+        const t = sh.ensureTx() catch {
+            try out.print("cannot open transaction\n", .{});
+            return false;
+        };
+        const payload = t.buildRawPayload(cid, props.items) catch |e| {
+            try out.print("buildRawPayload: {any}\n", .{e});
+            return false;
+        };
+        const created = t.createRaw(cid, 1, payload) catch |e| {
+            try out.print("createRaw: {any}\n", .{e});
+            return false;
+        };
+        sh.last_serial = created.serial;
+        try out.print("created {s} serial={d}", .{ rest[0], created.serial });
+        for (created.assigned) |ap| try out.print(" (auto {d}={d})", .{ ap.property_id, ap.value });
+        try out.print("\n", .{});
+        return false;
+    }
+    if (std.mem.eql(u8, op, "get")) {
+        if (ntok < 2) return false;
+        const serial = parseSerial(sh, rest[0]) orelse {
+            try out.print("bad serial\n", .{});
+            return false;
+        };
+        const t = sh.ensureTx() catch {
+            try out.print("cannot open transaction\n", .{});
+            return false;
+        };
+        dumpObject(sh, t, serial) catch |e| {
+            try out.print("get: {any}\n", .{e});
+        };
+        return false;
+    }
+    if (std.mem.eql(u8, op, "list") or std.mem.eql(u8, op, "find")) {
+        if (ntok < 2) return false;
+        const cid = sh.by_name.get(rest[0]) orelse {
+            try out.print("no class {s}\n", .{rest[0]});
+            return false;
+        };
+        var want_name: []const u8 = "";
+        var want: zom.DynamicValue = undefined;
+        if (std.mem.eql(u8, op, "find")) {
+            if (ntok < 3) {
+                try out.print("find <Class> k=v\n", .{});
+                return false;
+            }
+            const parsed = parseAssign(sh, rest[1]) catch {
+                try out.print("bad value\n", .{});
+                return false;
+            };
+            want_name = parsed.name;
+            want = parsed.value;
+        }
+        const t = sh.ensureTx() catch {
+            try out.print("cannot open transaction\n", .{});
+            return false;
+        };
+        const serials = t.allInstancesRaw(cid, sh.arena) catch |e| {
+            try out.print("list: {any}\n", .{e});
+            return false;
+        };
+        var shown: usize = 0;
+        for (serials) |serial| {
+            if (want_name.len > 0) {
+                const pid = propIdByName(sh, cid, want_name) orelse {
+                    try out.print("no prop {s}\n", .{want_name});
+                    return false;
+                };
+                const v = (t.getDynamic(serial, pid) catch continue) orelse continue;
+                if (!dynamicEql(v, want)) continue;
+            }
+            dumpObject(sh, t, serial) catch continue;
+            shown += 1;
+            if (shown >= 50) {
+                try out.print("... (capped at 50)\n", .{});
+                break;
+            }
+        }
+        if (shown == 0) try out.print("(none)\n", .{});
+        return false;
+    }
+    if (std.mem.eql(u8, op, "set")) {
+        if (ntok < 3) {
+            try out.print("set <serial> k=v ...\n", .{});
+            return false;
+        }
+        const serial = parseSerial(sh, rest[0]) orelse {
+            try out.print("bad serial\n", .{});
+            return false;
+        };
+        const t = sh.ensureTx() catch {
+            try out.print("cannot open transaction\n", .{});
+            return false;
+        };
+        for (rest[1..]) |kv| {
+            const parsed = parseAssign(sh, kv) catch {
+                try out.print("bad value {s}\n", .{kv});
+                return false;
+            };
+            const raw = t.readRaw(serial) catch |e| {
+                try out.print("readRaw: {any}\n", .{e});
+                return false;
+            };
+            const pid = propIdByName(sh, raw.class_id, parsed.name) orelse
+                relPropIdByName(sh, raw.class_id, parsed.name) orelse
+            {
+                try out.print("no prop {s}\n", .{parsed.name});
+                return false;
+            };
+            t.setDynamic(serial, pid, parsed.value) catch |e| {
+                try out.print("setDynamic: {any}\n", .{e});
+                return false;
+            };
+        }
+        try out.print("staged\n", .{});
+        return false;
+    }
+    if (std.mem.eql(u8, op, "del")) {
+        if (ntok < 2) return false;
+        const serial = parseSerial(sh, rest[0]) orelse {
+            try out.print("bad serial\n", .{});
+            return false;
+        };
+        const t = sh.ensureTx() catch {
+            try out.print("cannot open transaction\n", .{});
+            return false;
+        };
+        t.deleteBySerial(serial) catch |e| {
+            try out.print("delete: {any}\n", .{e});
+            return false;
+        };
+        try out.print("staged delete {d}\n", .{serial});
+        return false;
+    }
+    try out.print("unknown command {s}\n", .{op});
+    return false;
+}
+
+const Assign = struct { name: []const u8, value: zom.DynamicValue };
+
+fn parseAssign(sh: *Shell, kv: []const u8) !Assign {
+    const eq = std.mem.indexOfScalar(u8, kv, '=') orelse return error.BadAssign;
+    const name = kv[0..eq];
+    const raw = kv[eq + 1 ..];
+    if (raw.len > 0 and raw[0] == '"') {
+        if (raw.len < 2 or raw[raw.len - 1] != '"') return error.BadAssign;
+        return .{ .name = name, .value = .{ .text = raw[1 .. raw.len - 1] } };
+    }
+    if (raw.len > 0 and raw[0] == '@') {
+        const serial = parseSerial(sh, raw[1..]) orelse return error.BadAssign;
+        return .{ .name = name, .value = .{ .reference = .{ .database_id = sh.db.db_id, .serial = serial } } };
+    }
+    if (std.mem.eql(u8, raw, "true")) return .{ .name = name, .value = .{ .boolean = true } };
+    if (std.mem.eql(u8, raw, "false")) return .{ .name = name, .value = .{ .boolean = false } };
+    if (std.fmt.parseInt(i64, raw, 10)) |v| {
+        return .{ .name = name, .value = .{ .int = v } };
+    } else |_| {}
+    return .{ .name = name, .value = .{ .text = raw } };
+}
+
+fn parseSerial(sh: *Shell, s: []const u8) ?u64 {
+    if (std.mem.eql(u8, s, "root")) return sh.root_serial;
+    if (std.mem.eql(u8, s, "last")) return sh.last_serial;
+    if (s.len > 0 and s[0] == '@') return parseSerial(sh, s[1..]);
+    return std.fmt.parseInt(u64, s, 10) catch null;
+}
+
+fn propIdByName(sh: *Shell, class_id: u64, name: []const u8) ?u32 {
+    for (sh.db.registry.dynamicPropertiesOf(class_id)) |p| {
+        if (std.mem.eql(u8, p.name, name)) return p.property_id;
+    }
+    return null;
+}
+
+fn relPropIdByName(sh: *Shell, class_id: u64, name: []const u8) ?u32 {
+    const vt = sh.db.registry.classFor(class_id) orelse return null;
+    for (vt.rels) |rel| {
+        if (std.mem.eql(u8, rel.name, name)) return rel.property_id;
+    }
+    return null;
+}
+
+fn dumpObject(sh: *Shell, t: *zom.Transaction, serial: u64) !void {
+    const out = sh.out;
+    const raw = try t.readRaw(serial);
+    const cid = raw.class_id;
+    var name: []const u8 = "?";
+    var itn = sh.by_name.iterator();
+    while (itn.next()) |e| {
+        if (e.value_ptr.* == cid) name = e.key_ptr.*;
+    }
+    try out.print("[{d}] {s}", .{ serial, name });
+    for (sh.db.registry.dynamicPropertiesOf(cid)) |p| {
+        if (try t.getDynamic(serial, p.property_id)) |v| {
+            try out.print(" {s}=", .{p.name});
+            try printValue(out, v);
+        }
+    }
+    const vt = sh.db.registry.classFor(cid).?;
+    for (vt.rels) |rel| {
+        if (try zom.codec.readProperty(raw.payload, rel.property_id)) |vw| {
+            if (vw.tag == .reference and vw.value.len == 24) {
+                try out.print(" {s}=@{d}", .{ rel.name, std.mem.readInt(u64, vw.value[16..24], .little) });
+            }
+        }
+    }
+    try out.print("\n", .{});
+}
+
+fn printValue(out: *Io.Writer, v: zom.DynamicValue) !void {
+    switch (v) {
+        .text => |s| try out.print("\"{s}\"", .{s}),
+        .int => |i| try out.print("{d}", .{i}),
+        .uint => |u| try out.print("{d}", .{u}),
+        .boolean => |b| try out.print("{}", .{b}),
+        .reference => |oid| try out.print("@{d}", .{oid.serial}),
+        .decimal, .date, .time, .timestamp => |x| try out.print("{d}", .{x}),
+    }
+}
+
+fn dynamicEql(a: zom.DynamicValue, b: zom.DynamicValue) bool {
+    if (@intFromEnum(std.meta.activeTag(a)) != @intFromEnum(std.meta.activeTag(b))) return false;
+    return switch (a) {
+        .text => |s| std.mem.eql(u8, s, b.text),
+        .int => |v| v == b.int,
+        .uint => |v| v == b.uint,
+        .boolean => |v| v == b.boolean,
+        .reference => |o| std.mem.eql(u8, &o.database_id, &b.reference.database_id) and o.serial == b.reference.serial,
+        .decimal => |v| v == b.decimal,
+        .date => |v| v == b.date,
+        .time => |v| v == b.time,
+        .timestamp => |v| v == b.timestamp,
+    };
+}

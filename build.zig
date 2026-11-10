@@ -24,6 +24,16 @@ pub fn build(b: *std.Build) void {
         .file = b.path("vendor/sqlite/sqlite3.c"),
         .flags = &.{ "-DSQLITE_THREADSAFE=1", "-DSQLITE_OMIT_DEPRECATED" },
     });
+    // Pure JADE .scm front half (parse/IR/mapping analysis) shared by
+    // the zom runtime facade (re-exported as zom.scm) and the converter
+    // tool. A separate module so zom-convert stays sqlite-free; the
+    // files compile once, here.
+    const scm_mod = b.createModule(.{
+        .root_source_file = b.path("src/scm/scm.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    mod.addImport("scm", scm_mod);
     const build_options = b.addOptions();
     build_options.addOption([]const u8, "sqlite_version", sqlite_version);
     mod.addOptions("zom_build_options", build_options);
@@ -124,6 +134,7 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("tools/convert/main.zig"),
         .target = target,
         .optimize = optimize,
+        .imports = &.{.{ .name = "scm", .module = scm_mod }},
     });
     const convert_exe = b.addExecutable(.{ .name = "zom-convert", .root_module = convert_mod });
     const convert_install = b.addInstallArtifact(convert_exe, .{});
@@ -145,10 +156,26 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("tools/convert/tests.zig"),
         .target = target,
         .optimize = optimize,
-        .imports = &.{.{ .name = "zom", .module = mod }},
+        .imports = &.{
+            .{ .name = "zom", .module = mod },
+            .{ .name = "scm", .module = scm_mod },
+        },
     });
     const convert_tests = b.addTest(.{ .root_module = convert_test_mod });
     const run_convert_tests = b.addRunArtifact(convert_tests);
+
+    // scmshell (runtime-facsimile Stage 1): load a .scm at runtime and
+    // drive descriptor-defined classes headless through the raw face.
+    const scmshell_mod = b.createModule(.{
+        .root_source_file = b.path("tools/scmshell/main.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{.{ .name = "zom", .module = mod }},
+    });
+    const scmshell_exe = b.addExecutable(.{ .name = "zom-scmshell", .root_module = scmshell_mod });
+    const scmshell_install = b.addInstallArtifact(scmshell_exe, .{});
+    const scmshell_step = b.step("scmshell", "Build the JADE .scm runtime query shell");
+    scmshell_step.dependOn(&scmshell_install.step);
 
     // Acceptance / behaviour / generative suites (tests/, own module
     // importing `zom` exactly like a consumer would).

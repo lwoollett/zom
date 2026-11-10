@@ -11,10 +11,10 @@
 //! pending a loader; dump determinism is pinned below in the meantime.
 
 const std = @import("std");
-const lex = @import("lex.zig");
-const ir = @import("ir.zig");
-const parse = @import("parse.zig");
-const map = @import("map.zig");
+const lex = @import("scm").lex;
+const ir = @import("scm").ir;
+const parse = @import("scm").parse;
+const map = @import("scm").map;
 const emit = @import("emit.zig");
 const scaffold = @import("scaffold.zig");
 const xlate = @import("xlate.zig");
