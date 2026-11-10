@@ -17,8 +17,19 @@ pub fn tokenizeLine(alloc: std.mem.Allocator, line: []const u8) ![]Tok {
     var i: usize = 0;
     while (i < line.len) {
         const c = line[i];
+        // `//` line comment — everything to EOL is ignored.
+        if (c == '/' and i + 1 < line.len and line[i + 1] == '/') break;
         if (c == ' ' or c == '\t') {
             i += 1;
+            continue;
+        }
+        // Binary literal #[f0 9f a4 af] — kept RAW (prefix included)
+        // so the evaluator can decode the hex bytes.
+        if (c == '#' and i + 1 < line.len and line[i + 1] == '[') {
+            var j = i + 2;
+            while (j < line.len and line[j] != ']') j += 1;
+            try out.append(alloc, .{ .kind = .str, .text = line[i..@min(j + 1, line.len)] });
+            i = j + 1;
             continue;
         }
         if (c == '"') {

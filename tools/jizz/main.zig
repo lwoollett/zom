@@ -31,6 +31,12 @@ const usage =
     \\
 ;
 
+/// Host file reader for parseFile (data XMLs beside the schema).
+fn readScriptFile(path: []const u8, alloc: std.mem.Allocator) anyerror![]const u8 {
+    const io = host_io orelse return error.NoIo;
+    return std.Io.Dir.cwd().readFileAlloc(io.*, path, alloc, .limited(16 << 20));
+}
+
 const Shell = struct {
     arena: std.mem.Allocator,
     db: *zom.Database,
@@ -41,6 +47,7 @@ const Shell = struct {
     schema: *const zom.scm.ir.Schema,
     classes: []const zom.DynamicClassDesc = &.{},
     controller: []const u8 = "",
+    scm_dir: []const u8 = "",
     root_serial: u64 = 0,
     last_serial: u64 = 0,
     out: *Io.Writer,
@@ -57,6 +64,8 @@ const Shell = struct {
         }
     }
 };
+
+var host_io: ?*std.Io = null;
 
 pub fn main(init: std.process.Init) !void {
     const io = init.io;
@@ -85,6 +94,7 @@ pub fn main(init: std.process.Init) !void {
         try out.flush();
         return;
     }
+    host_io = @constCast(&io);
     const scm_path = args[0];
     var db_path: []const u8 = "jizz.db";
     var exec_script: ?[]const u8 = null;
@@ -95,6 +105,8 @@ pub fn main(init: std.process.Init) !void {
         if (std.mem.eql(u8, args[i], "--db") and i + 1 < nargs) {
             i += 1;
             db_path = args[i];
+        } else if (std.mem.eql(u8, args[i], "--dump-parse")) {
+            zom.scm.interp.debug_parse = true;
         } else if (std.mem.eql(u8, args[i], "--exec") and i + 1 < nargs) {
             i += 1;
             exec_script = args[i];
@@ -130,7 +142,9 @@ pub fn main(init: std.process.Init) !void {
             }
         }
     }
-    const loaded = try zom.scm.load.loadOptions(arena, &schema, .{ .include_web = serve_dir != null });
+    // The web layer registers in BOTH modes: serve needs routes, exec
+    // needs transient parser/controller classes (seeding scripts).
+    const loaded = try zom.scm.load.loadOptions(arena, &schema, .{ .include_web = true });
 
     const db_path_z = try std.fmt.allocPrintSentinel(arena, "{s}", .{db_path}, 0);
     const db = zom.Database.open(init.gpa, db_path_z, .{}) catch |e| {
@@ -148,6 +162,9 @@ pub fn main(init: std.process.Init) !void {
         };
         try by_name.put(arena, desc.name, desc.class_id);
     }
+    // The .scm's directory (script-rooted data files, addHtmlTemplate
+    // fallbacks).
+    const scm_dir = if (std.mem.lastIndexOfScalar(u8, scm_path, '/')) |p| scm_path[0..p] else ".";
     var shell = Shell{
         .arena = arena,
         .db = db,
@@ -158,6 +175,7 @@ pub fn main(init: std.process.Init) !void {
         .schema = &schema,
         .classes = loaded.classes,
         .controller = loaded.controller,
+        .scm_dir = scm_dir,
     };
     defer shell.session.deinit();
     defer shell.endTx();
@@ -283,7 +301,7 @@ fn runCommand(sh: *Shell, cmd: []const u8) !bool {
         const method_name = rest[0][dot + 1 ..];
         var self_serial: ?u64 = null;
         var arg_base: usize = 1;
-        if (ntok >= 2) {
+        if (ntok >= 2 and rest.len >= 2) {
             // A second token that parses as a serial (digits/root/last)
             // is the receiver; k=v tokens never parse as one.
             if (parseSerial(sh, rest[1])) |s| {
@@ -308,6 +326,8 @@ fn runCommand(sh: *Shell, cmd: []const u8) !bool {
         var host = try zom.scm.interp.Host.init(sh.arena, sh.db, t, sh.schema, sh.classes);
         host.root_serial = sh.root_serial;
         host.controller = sh.controller;
+        host.scm_dir = sh.scm_dir;
+        host.read_file = readScriptFile;
         var interp = zom.scm.interp.Interp{ .arena = sh.arena, .host = &host };
         const result = interp.runMethod(class_name, method_name, self_serial, args.items) catch |e| {
             try out.print("interp: {any}: {s}\n", .{ e, interp.err orelse "" });
@@ -395,7 +415,7 @@ fn runCommand(sh: *Shell, cmd: []const u8) !bool {
         if (report.ok()) {
             try out.print("certified: {d} objects, {d} edges OK\n", .{ report.checked_objects, report.checked_edges });
         } else {
-            for (report.problems) |p| try out.print("PROBLEM: {s}\n", .{p.detail});
+            for (report.problems) |p| try out.print("PROBLEM: {s}: {s}\n", .{ @tagName(p.kind), p.detail });
         }
         return false;
     }

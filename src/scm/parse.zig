@@ -1152,6 +1152,10 @@ fn harvestOrbCalls(
         } else if (std.mem.eql(u8, fname, "addHtmlTemplate")) {
             if (nargs < 2) return p.fail("Orb@addHtmlTemplate with {d} args", .{nargs});
             try templates.append(alloc, .{ .name = unquote(args[0]), .path = args[1] });
+        } else if (std.mem.eql(u8, fname, "addDynamicTemplate")) {
+            if (nargs < 2) return p.fail("Orb@addDynamicTemplate with {d} args", .{nargs});
+            // name → class whose render(object) produces the fragment.
+            try templates.append(alloc, .{ .name = unquote(args[0]), .path = args[1], .handler_class = args[1] });
         } else if (std.mem.eql(u8, fname, "addVirtualDirectory")) {
             if (nargs < 2) return p.fail("Orb@addVirtualDirectory with {d} args", .{nargs});
             var cache: u32 = 0;
