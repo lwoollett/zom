@@ -1126,6 +1126,19 @@ fn harvestOrbCalls(
                 .pattern = unquote(args[1]),
                 .handler_class = args[2],
             });
+        } else if (std.mem.eql(u8, fname, "addRouteWithParameters")) {
+            if (nargs < 4) return p.fail("Orb@addRouteWithParameters with {d} args", .{nargs});
+            var rparams: std.ArrayListUnmanaged([]const u8) = .empty;
+            var ai: usize = 3;
+            while (ai < nargs) : (ai += 1) {
+                try rparams.append(alloc, unquote(args[ai]));
+            }
+            try routes.append(alloc, .{
+                .verb = unquote(args[0]),
+                .pattern = unquote(args[1]),
+                .handler_class = args[2],
+                .params = try rparams.toOwnedSlice(alloc),
+            });
         } else if (std.mem.eql(u8, fname, "addLiveRoute")) {
             if (nargs < 3) return p.fail("Orb@addLiveRoute with {d} args", .{nargs});
             try routes.append(alloc, .{

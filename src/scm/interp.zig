@@ -159,6 +159,9 @@ pub const OrbHost = struct {
     sessionStart: *const fn (ctx: *anyopaque, user_serial: u64) void,
     /// End the current session.
     sessionEnd: *const fn (ctx: *anyopaque) void,
+    /// Channel capture for the SSE host: the template + member set of
+    /// the last Orb@liveUpdate (the host re-renders and diffs these).
+    liveUpdate: *const fn (ctx: *anyopaque, template: []const u8, members: []const u64) void,
 };
 
 pub var debug_parse = false;
@@ -1353,7 +1356,17 @@ pub const Interp = struct {
                 };
                 return;
             }
-            const dv = try self.valueToDynamic(value, p.kind);
+            // Form-bound values arrive as text: coerce onto numeric
+            // kinds (the pragmatic Orb submit rule).
+            var v2 = value;
+            if (v2 == .text and (p.kind == .int_signed or p.kind == .int_unsigned or
+                p.kind == .decimal or p.kind == .timestamp or p.kind == .date or p.kind == .time))
+            {
+                const n = std.fmt.parseInt(i64, std.mem.trim(u8, v2.text, " \t"), 10) catch
+                    return self.fail("{s}: \"{s}\" is not numeric", .{ name, v2.text });
+                v2 = .{ .int = n };
+            }
+            const dv = try self.valueToDynamic(v2, p.kind);
             self.host.tx.setDynamic(serial, p.property_id, dv) catch |e| {
                 return self.fail("setDynamic({s}): {any}", .{ name, e });
             };
@@ -2568,10 +2581,13 @@ pub const Interp = struct {
         const orb = self.host.orb orelse
             return self.fail("Orb@{s} needs a serving host", .{method});
         if (std.mem.eql(u8, method, "bind") or std.mem.eql(u8, method, "bindRaw")) {
-            if (args.len != 2 or args[0] != .text or args[1] != .ref) {
+            if (args.len != 2 or args[0] != .text or (args[1] != .ref and args[1] != .nil)) {
                 return self.fail("Orb@{s}(template, object)", .{method});
             }
-            const html = orb.bind(orb.ctx, args[0].text, args[1].ref) catch |e| {
+            // A null object binds the template shell (expressions
+            // render empty).
+            const bind_serial: u64 = if (args[1] == .ref) args[1].ref else 0;
+            const html = orb.bind(orb.ctx, args[0].text, bind_serial) catch |e| {
                 return self.fail("bind({s}): {any}", .{ args[0].text, e });
             };
             return .{ .text = html };
@@ -2621,6 +2637,7 @@ pub const Interp = struct {
                 };
                 try frag.appendSlice(self.arena, html);
             }
+            orb.liveUpdate(orb.ctx, args[1].text, members);
             return .{ .text = frag.items };
         }
         if (std.mem.eql(u8, method, "sessionStart")) {
