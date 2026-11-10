@@ -5,8 +5,8 @@
 //! total statements.
 
 const std = @import("std");
-const ir = @import("ir.zig");
-const map = @import("map.zig");
+const ir = @import("scm").ir;
+const map = @import("scm").map;
 const lookup = @import("xlate_lookup.zig");
 const emit_mod = @import("xlate_emit.zig");
 

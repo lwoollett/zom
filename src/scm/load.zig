@@ -1,0 +1,357 @@
+//! Runtime schema loader (runtime-facsimile plan Stage 1): maps a
+//! parsed JADE `.scm` (src/scm ir.Schema) onto a set of
+//! `DynamicClassDesc` declarations ready for
+//! `Database.registerDynamicClass`. The mapping decisions MIRROR the
+//! converter's emitter (tools/convert/emit.zig) — same role analysis
+//! (map.zig), same dictionary rules (controller-owned keyed dicts →
+//! synthetic Root with restrict+member-key; explicitEmbeddedInverse
+//! parent refs → cascade; owner-first compound keys / F3 domain-owned
+//! single keys → member keys), same auto-increment detection
+//! (`lastInstance.id + 1` markers in create bodies) — but expressed as
+//! runtime descriptors instead of emitted structs.
+//!
+//! Divergences from the emitter (recorded in `decisions`):
+//!   - owned collections (Array/DynaDictionary refs → SeqRef fields)
+//!     are deferred: the ref is skipped, not registered;
+//!   - PEER references (explicitInverse to domain classes, no
+//!     relationship in the emitted apps) register as descriptor-backed
+//!     dynamic reference properties — relationship_id-0 edges that
+//!     commit validates, slightly STRICTER than the typed surface.
+
+const std = @import("std");
+const ir = @import("scm").ir;
+const map = @import("scm").map;
+const registry = @import("../model/registry.zig");
+const auto_id = @import("../model/auto_id.zig");
+
+pub const LoadResult = struct {
+    /// Dynamic class declarations in REGISTRATION ORDER (parents
+    /// before children; the synthetic Root first when present).
+    classes: []registry.DynamicClassDesc,
+    /// Corpus-pinned mapping decisions (same shape as the converter's
+    /// decision log — reportable, diffable).
+    decisions: map.Decisions,
+};
+
+fn classIdOf(alloc: std.mem.Allocator, name: []const u8) !u64 {
+    return auto_id.hash32(try std.fmt.allocPrint(alloc, "jade.{s}", .{name}));
+}
+
+fn propIdOf(alloc: std.mem.Allocator, class_name: []const u8, field: []const u8) !u32 {
+    return auto_id.hash32(try std.fmt.allocPrint(alloc, "jade.{s}.{s}", .{ class_name, field }));
+}
+
+fn jadeTypeToKind(t: ir.JadeType) ?registry.DynamicValueKind {
+    return switch (t) {
+        .string, .string_sized, .string_utf8, .string_utf8_sized, .binary, .binary_sized => .text,
+        .integer, .integer64 => .int_signed,
+        .boolean => .boolean,
+        .character => .int_unsigned,
+        .timestamp => .timestamp,
+        .date => .date,
+        .time => .time,
+        .decimal_scaled => .decimal,
+        else => null,
+    };
+}
+
+fn keyEligible(t: ir.JadeType) bool {
+    return t == .integer or t == .integer64 or t == .string or t == .string_utf8 or
+        t == .string_sized or t == .string_utf8_sized;
+}
+
+/// Find an attr by name on the class or its ancestor chain; returns
+/// the attr AND the declaring class name (property ids hash under the
+/// DECLARING class, matching inherited-property id semantics).
+const DeepAttr = struct { attr: *const ir.Attr, decl_class: []const u8 };
+
+fn keyAttrDeep(a: *const map.Analysis, c: *const ir.Class, name: []const u8) ?DeepAttr {
+    var cur: ?*const ir.Class = c;
+    var hops: usize = 0;
+    while (cur) |cc| : (hops += 1) {
+        if (hops > 128) break;
+        for (cc.attrs) |*at| {
+            if (std.mem.eql(u8, at.name, name)) return .{ .attr = at, .decl_class = cc.name };
+        }
+        if (cc.parent.len == 0 or std.mem.eql(u8, cc.parent, "?")) break;
+        cur = a.classByName(cc.parent);
+    }
+    return null;
+}
+
+/// A compound-key component may be an ATTR or a REF (S4.2: ref-typed
+/// keys encode the member serial). Returns the declaring class for
+/// the property-id hash.
+const DeepField = struct { decl_class: []const u8 };
+
+fn keyFieldDeep(a: *const map.Analysis, c: *const ir.Class, name: []const u8) ?DeepField {
+    var cur: ?*const ir.Class = c;
+    var hops: usize = 0;
+    while (cur) |cc| : (hops += 1) {
+        if (hops > 128) break;
+        for (cc.attrs) |*at| {
+            if (std.mem.eql(u8, at.name, name)) return .{ .decl_class = cc.name };
+        }
+        for (cc.refs) |*rf| {
+            if (std.mem.eql(u8, rf.name, name)) return .{ .decl_class = cc.name };
+        }
+        if (cc.parent.len == 0 or std.mem.eql(u8, cc.parent, "?")) break;
+        cur = a.classByName(cc.parent);
+    }
+    return null;
+}
+
+pub fn load(alloc: std.mem.Allocator, s: *const ir.Schema) !LoadResult {
+    var a = try map.analyze(alloc, s);
+
+    // Controller-owned attr-keyed dictionaries (emit's
+    // controllerAttrKeyedDicts, verbatim rules): keyed root
+    // relationships. Blessed-scalar keys get a note, not a member key.
+    var controller_dicts: std.ArrayListUnmanaged(map.DictView) = .empty;
+    for (a.dicts) |d| {
+        if (!d.controller_owned or d.dyna or d.keys.len != 1) continue;
+        const elem = a.classByName(d.elem) orelse continue;
+        const ka = keyAttrDeep(&a, elem, d.keys[0]) orelse continue;
+        if (!keyEligible(ka.attr.jade_type)) {
+            try a.decisions.add(alloc, d.class.name, "noted", try std.fmt.allocPrint(alloc, "key field {s} not member-key eligible at runtime — unkeyed root relationship", .{ka.attr.name}));
+            continue;
+        }
+        try controller_dicts.append(alloc, .{ .class = d.class, .elem = d.elem, .keys = d.keys, .where_pred = d.where_pred });
+    }
+
+    // The set of registered classes: the SHARED domain-class selection
+    // (map.domainClasses — same filter the emitter uses) + synthetic Root.
+    const order = try map.domainClasses(alloc, &a);
+    // Topological order: parents before children (registerDynamicClass
+    // requires the parent first). Fixed-point passes; cycles cannot
+    // exist in the scm (JADE rejects them) — cap at classes.len passes.
+    var sorted: std.ArrayListUnmanaged(*const ir.Class) = .empty;
+    var deferred: std.ArrayListUnmanaged(*const ir.Class) = .empty;
+    try deferred.appendSlice(alloc, order);
+    var pass: usize = 0;
+    while (deferred.items.len > 0) : (pass += 1) {
+        if (pass > s.classes.len) return error.ParentCycle;
+        var remaining: std.ArrayListUnmanaged(*const ir.Class) = .empty;
+        for (deferred.items) |c| {
+            var parent_ready = true;
+            if (c.parent.len > 0 and !std.mem.eql(u8, c.parent, "?")) {
+                // Only parents that are IN the registered set gate
+                // ordering; filtered-out bases (empty/controller) do not.
+                if (containsClass(order, c.parent)) {
+                    parent_ready = containsClass(sorted.items, c.parent);
+                }
+            }
+            if (parent_ready) {
+                try sorted.append(alloc, c);
+            } else {
+                try remaining.append(alloc, c);
+            }
+        }
+        deferred.deinit(alloc);
+        deferred = remaining;
+    }
+
+    var classes: std.ArrayListUnmanaged(registry.DynamicClassDesc) = .empty;
+    const root_struct = a.root_struct and controller_dicts.items.len > 0;
+    if (root_struct) {
+        try classes.append(alloc, .{
+            .class_id = try classIdOf(alloc, "Root"),
+            .name = "Root",
+        });
+        try a.decisions.add(alloc, "(root)", "registered", "synthetic Root for controller-owned keyed dictionaries");
+    }
+    for (sorted.items) |c| {
+        try classes.append(alloc, try classDesc(alloc, &a, c, s, order, controller_dicts.items, root_struct));
+    }
+    return .{
+        .classes = try classes.toOwnedSlice(alloc),
+        .decisions = a.decisions,
+    };
+}
+
+fn containsClass(list: []const *const ir.Class, name: []const u8) bool {
+    for (list) |c| {
+        if (std.mem.eql(u8, c.name, name)) return true;
+    }
+    return false;
+}
+
+fn classDesc(
+    alloc: std.mem.Allocator,
+    a: *map.Analysis,
+    c: *const ir.Class,
+    s: *const ir.Schema,
+    domain: []const *const ir.Class,
+    controller_dicts: []const map.DictView,
+    root_struct: bool,
+) !registry.DynamicClassDesc {
+    var props: std.ArrayListUnmanaged(registry.DynamicPropertyDesc) = .empty;
+    var rels: std.ArrayListUnmanaged(registry.RelationshipDesc) = .empty;
+    var autos: std.ArrayListUnmanaged(registry.AutoPropDesc) = .empty;
+
+    const cid = try classIdOf(alloc, c.name);
+
+    // Scalar attrs (own only — inherited properties arrive via the
+    // parent chain at registration).
+    for (c.attrs) |at| {
+        if (jadeTypeToKind(at.jade_type)) |kind| {
+            try props.append(alloc, .{
+                .class_id = cid,
+                .property_id = try propIdOf(alloc, c.name, at.name),
+                .name = at.name,
+                .kind = kind,
+            });
+        } else {
+            try a.decisions.add(alloc, c.name, "skipped attr", try std.fmt.allocPrint(alloc, "{s}: {s} has no runtime property kind", .{ at.name, at.type_name }));
+        }
+    }
+
+    // Controller-owned keyed dictionaries: the elem's root ref
+    // (restrict + member key), mirroring the emitted `.root`.
+    if (root_struct) {
+        for (controller_dicts) |d| {
+            if (!std.mem.eql(u8, d.elem, c.name)) continue;
+            const ka = keyAttrDeep(a, c, d.keys[0]) orelse continue;
+            const unique = !d.class.duplicates_allowed;
+            try rels.append(alloc, .{
+                .id = try propIdOf(alloc, c.name, "root"),
+                .name = "root",
+                .property_id = try propIdOf(alloc, c.name, "root"),
+                .source_class_id = cid,
+                .target_class_id = try classIdOf(alloc, "Root"),
+                .cardinality = .one_to_many,
+                .policy = .restrict,
+                .member_key_property_ids = try mkPids(alloc, c, &.{.{ .attr = ka.attr, .decl_class = ka.decl_class }}),
+                .member_key_fields = try alloc.dupe([]const u8, &.{ka.attr.name}),
+                .member_key_unique = unique,
+            });
+            try a.decisions.add(alloc, d.class.name, "root member key", try std.fmt.allocPrint(alloc, "→ {s}.root keyed {s} (restrict, unique={})", .{ c.name, ka.attr.name, unique }));
+        }
+    }
+
+    // References.
+    for (c.refs) |r| {
+        const target = a.classByName(r.target) orelse continue;
+        const target_role = a.roleOf(target);
+        if (target_role != .domain) {
+            if (target_role == .array or target_role == .dyna_dict) {
+                try a.decisions.add(alloc, c.name, "skipped ref", try std.fmt.allocPrint(alloc, "{s}: owned collections deferred (Stage 1)", .{r.name}));
+            }
+            continue;
+        }
+        if (std.mem.eql(u8, r.target, a.controller)) continue; // root shape, handled above
+        if (r.explicit_embedded_inverse) {
+            // Parent ref: cascade ownership, optionally keyed by the
+            // dictionary rules (owner-first compound / F3 single).
+            var mk_pids: std.ArrayListUnmanaged(u32) = .empty;
+            var mk_fields: std.ArrayListUnmanaged([]const u8) = .empty;
+            var mk_unique = false;
+            for (a.dicts) |d| {
+                if (d.dyna) continue;
+                if (!std.mem.eql(u8, d.elem, c.name)) continue;
+                if (!std.mem.eql(u8, d.owner_class, r.target)) continue;
+                if (d.keys.len >= 2 and std.mem.eql(u8, d.keys[0], r.name)) {
+                    // Owner-first compound (S4.2): key over the fields
+                    // AFTER the owner ref. Components may be attrs OR
+                    // refs (ref-typed keys encode the member serial).
+                    for (d.keys[1..]) |kf| {
+                        const kf2 = keyFieldDeep(a, c, kf) orelse break;
+                        try mk_pids.append(alloc, try propIdOf(alloc, kf2.decl_class, kf));
+                        try mk_fields.append(alloc, kf);
+                    }
+                    if (mk_fields.items.len + 1 == d.keys.len) {
+                        mk_unique = !d.class.duplicates_allowed;
+                        try a.decisions.add(alloc, d.class.name, "native member key", try std.fmt.allocPrint(alloc, "→ {s}.{s} compound keyed (S4.2 collapse)", .{ c.name, r.name }));
+                    } else {
+                        mk_pids.clearRetainingCapacity();
+                        mk_fields.clearRetainingCapacity();
+                    }
+                } else if (d.keys.len == 1) {
+                    // F3 domain-owned single-key dict.
+                    const ka = keyAttrDeep(a, c, d.keys[0]) orelse continue;
+                    if (!keyEligible(ka.attr.jade_type)) continue;
+                    try mk_pids.append(alloc, try propIdOf(alloc, ka.decl_class, ka.attr.name));
+                    try mk_fields.append(alloc, ka.attr.name);
+                    mk_unique = !d.class.duplicates_allowed;
+                    try a.decisions.add(alloc, d.class.name, "native member key", try std.fmt.allocPrint(alloc, "→ {s}.{s} keyed {s} (F3 domain-owned dict)", .{ c.name, r.name, ka.attr.name }));
+                }
+                if (mk_fields.items.len > 0) break;
+            }
+            try rels.append(alloc, .{
+                .id = try propIdOf(alloc, c.name, r.name),
+                .name = r.name,
+                .property_id = try propIdOf(alloc, c.name, r.name),
+                .source_class_id = cid,
+                .target_class_id = try classIdOf(alloc, r.target),
+                .cardinality = .one_to_many,
+                .policy = .cascade,
+                .member_key_property_ids = try mk_pids.toOwnedSlice(alloc),
+                .member_key_fields = try mk_fields.toOwnedSlice(alloc),
+                .member_key_unique = mk_unique,
+            });
+        } else {
+            // Peer reference: descriptor-backed dynamic reference
+            // property (validated relationship_id-0 edge).
+            try props.append(alloc, .{
+                .class_id = cid,
+                .property_id = try propIdOf(alloc, c.name, r.name),
+                .name = r.name,
+                .kind = .reference,
+                .optional = true,
+            });
+            try a.decisions.add(alloc, c.name, "peer ref", try std.fmt.allocPrint(alloc, "{s} → dynamic reference property (validated id-0 edge)", .{r.name}));
+        }
+    }
+
+    // Auto-increment ids: `Class.lastInstance.id` (or the dict-last
+    // `last.id + 1` variant) in create bodies — the emitter's marker
+    // scan, verbatim.
+    {
+        const marker = try std.fmt.allocPrint(alloc, "{s}.lastInstance.id", .{c.name});
+        for (s.sources) |src| {
+            const hit = std.mem.indexOf(u8, src.body, marker) != null or
+                (std.mem.indexOf(u8, src.body, "last.id + 1") != null and
+                    std.mem.startsWith(u8, src.class, c.name));
+            if (!hit) continue;
+            for (c.attrs) |at| {
+                if (std.mem.eql(u8, at.name, "id") and (at.jade_type == .integer or at.jade_type == .integer64)) {
+                    try autos.append(alloc, .{
+                        .class_id = cid,
+                        .property_id = try propIdOf(alloc, c.name, "id"),
+                        .field = "id",
+                        .signed = true,
+                    });
+                    try a.decisions.add(alloc, c.name, "auto_increment id", "lastInstance.id + 1 in create → auto counter");
+                }
+            }
+            break;
+        }
+    }
+
+    var parent_id: u64 = 0;
+    if (c.parent.len > 0 and !std.mem.eql(u8, c.parent, "?")) {
+        // The parent counts only when it is itself a REGISTERED dynamic
+        // class (member of the shared domain-class selection).
+        if (containsClass(domain, c.parent)) {
+            parent_id = try classIdOf(alloc, c.parent);
+        }
+    }
+
+    return .{
+        .class_id = cid,
+        .name = c.name,
+        .parent_class_id = parent_id,
+        .properties = try props.toOwnedSlice(alloc),
+        .relationships = try rels.toOwnedSlice(alloc),
+        .auto_props = try autos.toOwnedSlice(alloc),
+    };
+}
+
+fn mkPids(alloc: std.mem.Allocator, c: *const ir.Class, keys: []const DeepAttr) ![]u32 {
+    _ = c;
+    var out: std.ArrayListUnmanaged(u32) = .empty;
+    for (keys) |k| {
+        try out.append(alloc, try propIdOf(alloc, k.decl_class, k.attr.name));
+    }
+    return out.toOwnedSlice(alloc);
+}

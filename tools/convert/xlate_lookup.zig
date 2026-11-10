@@ -1,6 +1,6 @@
 const std = @import("std");
-const ir = @import("ir.zig");
-const map = @import("map.zig");
+const ir = @import("scm").ir;
+const map = @import("scm").map;
 const core = @import("xlate.zig");
 const expr_mod = @import("xlate_expr.zig");
 

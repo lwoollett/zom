@@ -361,3 +361,42 @@ pub fn analyze(alloc: std.mem.Allocator, s: *const ir.Schema) !Analysis {
     a.dicts = try dicts.toOwnedSlice(alloc);
     return a;
 }
+
+// ---------------------------------------------------------------------------
+// Domain-class selection (shared by the emitter and the runtime loader
+// — ONE source of truth for "which scm classes become zom classes")
+// ---------------------------------------------------------------------------
+
+pub fn domainClasses(alloc: std.mem.Allocator, a: *Analysis) ![]const *const ir.Class {
+    var out: std.ArrayListUnmanaged(*const ir.Class) = .empty;
+    for (a.schema.classes) |*c| {
+        if (a.roleOf(c) != .domain) continue;
+        if (a.controller.len > 0 and std.mem.eql(u8, c.name, a.controller)) {
+            try a.decisions.add(alloc, c.name, "inlined", "the bare singleton owning keyed dicts → synthetic Root (F2)");
+            continue;
+        }
+        if (isTransientDomain(a, c)) {
+            try a.decisions.add(alloc, c.name, "skipped", "transient subclass of a domain branch");
+            continue;
+        }
+        if (c.attrs.len == 0 and c.refs.len == 0) {
+            try a.decisions.add(alloc, c.name, "skipped", "empty domain base (no fields)");
+            continue;
+        }
+        try out.append(alloc, c);
+    }
+    return out.toOwnedSlice(alloc);
+}
+
+fn isTransientDomain(a: *Analysis, c: *const ir.Class) bool {
+    // A class whose role resolved to domain but which sits under a
+    // transient ancestor (Error under ItemsTransient).
+    var cur: ?*const ir.Class = c;
+    var hops: usize = 0;
+    while (cur) |cc| : (hops += 1) {
+        if (hops > 128) break;
+        if (cc.transient and a.roleOf(cc) != .schema) return true;
+        cur = a.classByName(cc.parent);
+    }
+    return false;
+}

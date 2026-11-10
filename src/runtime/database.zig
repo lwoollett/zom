@@ -567,7 +567,7 @@ pub const Database = struct {
             });
         }
         for (rows.items) |row| {
-            const key = (vt.key_of(row.payload, rel.member_key_property_ids, a) catch continue) orelse continue;
+            const key = (vt.key_of(vt, row.payload, rel.member_key_property_ids, a) catch continue) orelse continue;
             var ins = try self.writer.prepare(
                 "INSERT OR REPLACE INTO member_key_index(relationship_id, owner_serial, key, member_serial) VALUES(?, ?, ?, ?);",
             );
@@ -861,6 +861,18 @@ pub const Database = struct {
     pub fn defineDynamicProperty(self: *Database, desc: registry_mod.DynamicPropertyDesc) Error!void {
         try self.registry.defineDynamicProperty(desc);
         self.event_log.log("dynamic_property_define", "class_id={d} property_id={d} kind={s}", .{ desc.class_id, desc.property_id, @tagName(desc.kind) });
+    }
+
+    /// Register a descriptor-defined class (runtime-facsimile Stage
+    /// 1): a class with no native struct, laid out by runtime
+    /// descriptors — the JADE .scm loader's target surface. Payload
+    /// operations go through the raw face (createRaw/readRaw/
+    /// updateRaw/allInstancesRaw) and getDynamic/setDynamic.
+    pub fn registerDynamicClass(self: *Database, desc: registry_mod.DynamicClassDesc) Error!void {
+        try self.registry.registerDynamicClass(desc);
+        self.event_log.log("dynamic_class_register", "class_id={d} name={s} props={d} rels={d} parent={d}", .{
+            desc.class_id, desc.name, desc.properties.len, desc.relationships.len, desc.parent_class_id,
+        });
     }
 
     /// Run the logical certifier (read-only). Caller owns the report and

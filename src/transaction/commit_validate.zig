@@ -205,7 +205,7 @@ pub fn nullIncomingEdge(tx: *Transaction, from_serial: u64, to_serial: u64) Erro
     })) |edge| {
         if (edge.to_serial != to_serial) continue;
         const vt2 = tx.db.registry.classFor(r.class_id) orelse continue;
-        const raw_payload = (vt2.null_edge(r.payload, edge.property_id, a) catch |err| switch (err) {
+        const raw_payload = (vt2.null_edge(vt2, r.payload, edge.property_id, a) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => return error.CorruptionDetected,
         }) orelse return;
@@ -229,7 +229,7 @@ pub fn nullEdgeInStaged(tx: *Transaction, slot: *StagedObject, to_serial: u64) E
     const vt = tx.db.registry.classFor(slot.class_id) orelse return;
     for (try staging.stagedEdgesOf(tx, slot.*)) |edge| {
         if (edge.to_serial != to_serial) continue;
-        const raw_payload = (vt.null_edge(slot.payload, edge.property_id, a) catch |err| switch (err) {
+        const raw_payload = (vt.null_edge(vt, slot.payload, edge.property_id, a) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => return error.CorruptionDetected,
         }) orelse return;

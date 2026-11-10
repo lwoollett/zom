@@ -679,7 +679,7 @@ pub fn reindexMember(tx: *Transaction, serial: u64, staged: StagedObject) Error!
         }
         if (owner == null) continue;
         if (rel.condition != null and !try staging.stagedConditionHolds(tx, staged, rel.condition.?)) continue;
-        const key = (vt.key_of(staged.payload, rel.member_key_property_ids, a) catch |err| switch (err) {
+        const key = (vt.key_of(vt, staged.payload, rel.member_key_property_ids, a) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => return error.CorruptionDetected,
         }) orelse continue;
