@@ -1264,6 +1264,26 @@ pub const Interp = struct {
         return self.host.id_to_name.get(cid) orelse self.fail("serial {d}: class {d} not registered by the loader", .{ serial, cid });
     }
 
+    /// Resolve a collection/extent value to its member serials
+    /// (template includes iterate these).
+    pub fn collectionMembers(self: *Interp, val: Value) Error![]u64 {
+        return switch (val) {
+            .coll => |coll| try self.collMembers(coll),
+            .seq => |seq| blk: {
+                const cs = seq.coll_serial orelse break :blk &.{};
+                break :blk self.host.tx.seqMembersRaw(cs, self.arena) catch return error.InterpFailed;
+            },
+            .extent => |cls_name| blk: {
+                const cid = self.host.name_to_id.get(cls_name) orelse
+                    return self.fail("class {s} not registered", .{cls_name});
+                break :blk self.host.tx.allInstancesRaw(cid, self.arena) catch |e| {
+                    return self.fail("instances({s}): {any}", .{ cls_name, e });
+                };
+            },
+            else => &.{},
+        };
+    }
+
     /// Read one field by NAME (dynamic property, relationship ref,
     /// or class constant). Host-facing.
     pub fn readField(self: *Interp, serial: u64, name: []const u8) Error!Value {
@@ -1283,6 +1303,12 @@ pub const Interp = struct {
             const view = (codec.readProperty(raw.payload, rel.property_id) catch null) orelse return .nil;
             if (view.tag != .reference or view.value.len != 24) return .nil;
             return .{ .ref = std.mem.readInt(u64, view.value[16..24], .little) };
+        }
+        // Orb object identity: the serial as text (stable across
+        // renders — the SSE diff key).
+        if (std.mem.eql(u8, name, "orb-id") or std.mem.eql(u8, name, "orbId")) {
+            const text = std.fmt.allocPrint(self.arena, "{d}", .{serial}) catch return error.OutOfMemory;
+            return .{ .text = text };
         }
         // Class constant accessed through a receiver (self.StatusDropped).
         if (self.host.id_to_name.get(cid)) |cname| {
@@ -1815,6 +1841,14 @@ pub const Interp = struct {
                     {
                         return .{ .text = t.text }; // marker; readOn interprets
                     }
+                    // Bare method name with NO parens (template <%% %>
+                    // directives): dispatch on self when it names a
+                    // method on the class chain.
+                    if (self.frame.self_serial) |s| {
+                        if (self.interp.bareMethodOnSelf(s, t.text)) {
+                            return self.interp.callOn(.{ .ref = s }, t.text, &.{});
+                        }
+                    }
                     // Framework enum constants (UUID variants et al.)
                     // live outside the scm — bare markers.
                     if (std.mem.startsWith(u8, t.text, "Variant")) {
@@ -1872,6 +1906,18 @@ pub const Interp = struct {
         const v = try p.expr();
         if (p.pos < toks.len) return self.fail("trailing tokens in expression: {s}", .{toks[p.pos].text});
         return v;
+    }
+
+    /// True when `name` is a method on the object's IR class chain
+    /// (bare-call support for template directives).
+    fn bareMethodOnSelf(self: *Interp, serial: u64, name: []const u8) bool {
+        const cname = self.classNameOf(serial) catch return false;
+        var cname2 = cname;
+        if (std.mem.eql(u8, cname2, "Root") and serial == self.host.root_serial and self.host.controller.len > 0) {
+            cname2 = self.host.controller;
+        }
+        const cls = map.findClass(self.host.schema, cname2) orelse return false;
+        return self.findMethodOn(cls, name) != null;
     }
 
     /// True when `name` is an attribute or reference on the object's
@@ -2559,6 +2605,23 @@ pub const Interp = struct {
                 return .{ .boolean = true };
             }
             return .{ .boolean = false };
+        }
+        if (std.mem.eql(u8, method, "liveUpdate")) {
+            // Initial channel fragment: the template rendered per
+            // collection member (each carries data-orb-id for the
+            // client's diffing).
+            if (args.len != 2 or args[1] != .text) {
+                return self.fail("Orb@liveUpdate(collection, template)", .{});
+            }
+            const members = try self.collectionMembers(args[0]);
+            var frag: std.ArrayListUnmanaged(u8) = .empty;
+            for (members) |m| {
+                const html = orb.bind(orb.ctx, args[1].text, m) catch |e| {
+                    return self.fail("liveUpdate bind({s}): {any}", .{ args[1].text, e });
+                };
+                try frag.appendSlice(self.arena, html);
+            }
+            return .{ .text = frag.items };
         }
         if (std.mem.eql(u8, method, "sessionStart")) {
             if (args.len < 1 or args[0] != .ref) return self.fail("Orb@sessionStart(user)", .{});

@@ -267,17 +267,52 @@ pub const Server = struct {
             return self.serveAsset(conn, path);
         }
         // Route match: JADE "VIEW" ≙ GET; params bind from the query.
+        // Parameterized routes (addViewWithParameters("/content", …,
+        // "contentID")) match pattern + "/" + one segment per param.
         const is_post = std.mem.eql(u8, method, "POST");
         var matched: ?*const zom.scm.ir.Route = null;
+        var path_params: [4][]const u8 = undefined;
+        var path_param_names: [4][]const u8 = undefined;
+        var n_path_params: usize = 0;
         for (self.routes) |*r| {
             const verb_ok = if (is_post)
                 std.mem.eql(u8, r.verb, "POST")
             else
                 std.mem.eql(u8, r.verb, "VIEW") or std.mem.eql(u8, r.verb, "GET");
             if (!verb_ok) continue;
-            if (!std.mem.eql(u8, r.pattern, path)) continue;
-            matched = r;
-            break;
+            if (std.mem.eql(u8, r.pattern, path)) {
+                matched = r;
+                break;
+            }
+        }
+        if (matched == null) {
+            outer: for (self.routes) |*r| {
+                const verb_ok = if (is_post)
+                    std.mem.eql(u8, r.verb, "POST")
+                else
+                    std.mem.eql(u8, r.verb, "VIEW") or std.mem.eql(u8, r.verb, "GET");
+                if (!verb_ok) continue;
+                if (r.params.len == 0 or r.params.len > path_params.len) continue;
+                if (!std.mem.startsWith(u8, path, r.pattern)) continue;
+                if (path.len <= r.pattern.len + 1 or path[r.pattern.len] != '/') continue;
+                var seg_it = std.mem.splitScalar(u8, path[r.pattern.len + 1 ..], '/');
+                var segs: [4][]const u8 = undefined;
+                var nseg: usize = 0;
+                while (seg_it.next()) |seg| {
+                    if (seg.len == 0) continue;
+                    if (nseg >= segs.len) continue :outer;
+                    segs[nseg] = seg;
+                    nseg += 1;
+                }
+                if (nseg != r.params.len) continue;
+                matched = r;
+                for (r.params, 0..) |p, pi| {
+                    path_param_names[pi] = p;
+                    path_params[pi] = segs[pi];
+                }
+                n_path_params = nseg;
+                break;
+            }
         }
         const route = matched orelse {
             return respond(conn, 404, "text/plain", "not found", null);
@@ -343,6 +378,15 @@ pub const Server = struct {
         // attributes (JADE Orb submits every form field by name).
         const param_source = if (is_post) body else query;
         for (route.params) |p| {
+            // Path segments take precedence over query values.
+            var bound = false;
+            for (path_param_names[0..n_path_params], path_params[0..n_path_params]) |pn, pv| {
+                if (std.mem.eql(u8, pn, p)) {
+                    interp.writeField(route_obj.serial, p, .{ .text = pv }) catch {};
+                    bound = true;
+                }
+            }
+            if (bound) continue;
             const v = queryValue(param_source, p) orelse continue;
             interp.writeField(route_obj.serial, p, .{ .text = v }) catch {};
         }
@@ -482,10 +526,42 @@ pub const Server = struct {
                     return;
                 };
                 const inner = std.mem.trim(u8, tail[3..close], " \t\r\n");
-                if (self.templates.get(inner)) |sub| {
+                // `<$$ template expr $$>` — the first token names the
+                // template; the rest evaluates (collection → per
+                // member, ref → that object).
+                var tmpl_name = inner;
+                var expr: []const u8 = "";
+                if (std.mem.indexOfAny(u8, inner, " \t")) |sp| {
+                    tmpl_name = inner[0..sp];
+                    expr = std.mem.trim(u8, inner[sp + 1 ..], " \t");
+                }
+                const sub = self.templates.get(tmpl_name) orelse {
+                    try out.appendSlice(self.alloc, "<!-- include missing -->");
+                    rest = tail[close + 3 ..];
+                    continue;
+                };
+                if (expr.len == 0 or ctx == null or ctx.?.interp == null) {
                     try self.substitute(sub, serial, out, ctx);
                 } else {
-                    try out.appendSlice(self.alloc, "<!-- include missing -->");
+                    const val = ctx.?.interp.?.evalTemplateExpr(serial, expr) catch {
+                        try out.appendSlice(self.alloc, "<!-- include expr failed -->");
+                        rest = tail[close + 3 ..];
+                        continue;
+                    };
+                    switch (val) {
+                        .ref => |m| try self.substitute(sub, m, out, ctx),
+                        .coll, .seq, .extent => {
+                            const members = self.evalMembers(val, ctx.?) catch {
+                                try out.appendSlice(self.alloc, "<!-- include members failed -->");
+                                rest = tail[close + 3 ..];
+                                continue;
+                            };
+                            for (members) |m| {
+                                try self.substitute(sub, m, out, ctx);
+                            }
+                        },
+                        else => {},
+                    }
                 }
                 rest = tail[close + 3 ..];
                 continue;
@@ -584,6 +660,15 @@ pub const Server = struct {
         } else {
             try out.appendSlice(self.alloc, text);
         }
+    }
+
+    /// Resolve a collection/extent VALUE to member serials through the
+    /// request interpreter.
+    fn evalMembers(self: *Server, val: zom.scm.interp.Value, ctx: *ReqCtx) ![]u64 {
+        _ = self;
+        if (ctx.interp == null) return error.NoInterp;
+        const ip = ctx.interp.?;
+        return ip.collectionMembers(val) catch error.MembersFailed;
     }
 
     fn rootSerialLocked(self: *Server) u64 {
