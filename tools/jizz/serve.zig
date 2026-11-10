@@ -23,8 +23,18 @@ pub const Server = struct {
     assets_dir: []const u8,
     /// session token → user serial (cookie "orbsid").
     sessions: std.StringHashMapUnmanaged(u64) = .empty,
+    /// session token → its durable JizzSession row serial (the vc
+    /// link lives on that row).
+    session_rows: std.StringHashMapUnmanaged(u64) = .empty,
+    /// session token → the session's durable ViewController row
+    /// (JADE app.viewController: ONE instance per WebSession whose
+    /// scalar state persists across its requests — the row is the
+    /// resting state; each request materializes a working copy).
+    vc_rows: std.StringHashMapUnmanaged(u64) = .empty,
     /// The host-injected JizzSession class (0 = persistence off).
     session_class_id: u64 = 0,
+    /// JizzSession.vc property id (the row → session-VC link).
+    vc_link_pid: u32 = 0,
     mutex: zom.Mutex = .{},
     listener: net.Listener = undefined,
     cached_root: u64 = 0,
@@ -60,15 +70,25 @@ pub const Server = struct {
         for (classes) |c| {
             try self.by_name.put(alloc, c.name, c.class_id);
         }
-        // Boot: reload DURABLE sessions (restart keeps cookies valid).
+        // Boot: reload DURABLE sessions (restart keeps cookies valid)
+        // and their session-owned ViewControllers.
         if (session_class_id != 0) {
+            self.vc_link_pid = zom.scm.load.hostPropId(alloc, "JizzSession", "vc") catch 0;
             var boot_session = db.session();
             defer boot_session.deinit();
             var boot_tx = try boot_session.begin(.read_only);
             defer boot_tx.deinit();
             const rows = boot_tx.allInstancesRaw(session_class_id, alloc) catch &.{};
             const user_pid = zom.scm.load.hostPropId(alloc, "JizzSession", "user") catch 0;
+            const token_pid = zom.scm.load.hostPropId(alloc, "JizzSession", "token") catch 0;
             for (rows) |r| {
+                if (token_pid != 0) {
+                    if (boot_tx.getDynamic(r, token_pid) catch null) |tv| {
+                        if (tv == .text) {
+                            try self.session_rows.put(alloc, try alloc.dupe(u8, tv.text), r);
+                        }
+                    }
+                }
                 if (readSessionToken(&boot_tx, r, alloc)) |tok| {
                     var user: u64 = 0;
                     if (user_pid != 0) {
@@ -78,6 +98,13 @@ pub const Server = struct {
                     }
                     if (user != 0) {
                         try self.sessions.put(alloc, try alloc.dupe(u8, tok), user);
+                    }
+                    if (self.vc_link_pid != 0) {
+                        if (boot_tx.getDynamic(r, self.vc_link_pid) catch null) |vv| {
+                            if (vv == .reference) {
+                                try self.vc_rows.put(alloc, try alloc.dupe(u8, tok), vv.reference.serial);
+                            }
+                        }
                     }
                 }
             }
@@ -298,6 +325,20 @@ pub const Server = struct {
         server: *Server,
         route_serial: u64 = 0,
         vc_serial: u64 = 0,
+        /// The session's DURABLE ViewController row (0 = anonymous
+        /// request: vc_serial is a plain per-request instance).
+        vc_session_row: u64 = 0,
+        /// vc_serial is a WORKING COPY materialized from the session
+        /// row: deleted at request end (with its transient route
+        /// edge), scalars copied back to the row on commit.
+        vc_working: bool = false,
+        /// The session VC row + JizzSession.vc link were created THIS
+        /// request (login): cache the token→row map entry only after
+        /// the commit succeeded.
+        vc_pending_link: bool = false,
+        /// Token under which a this-request-created session VC is
+        /// cached after commit (login generates a fresh token).
+        vc_pending_token: ?[]const u8 = null,
         redirect_url: ?[]const u8 = null,
         session_user: ?u64 = null,
         new_session: ?u64 = null, // sessionStart wants a cookie set
@@ -447,7 +488,7 @@ pub const Server = struct {
                 sess_user = self.sessions.get(session_token);
                 self.mutex.unlock();
             }
-            return self.sseStream(conn, route, sess_user);
+            return self.sseStream(conn, route, sess_user, session_token);
         }
 
         // Whole-request lock: the interpreter + one writer tx.
@@ -477,7 +518,17 @@ pub const Server = struct {
         req_ctx.route_serial = route_obj.serial;
         const vc_class = self.by_name.get("ViewController") orelse 0;
         if (vc_class != 0) {
-            req_ctx.vc_serial = (try tx.createRaw(vc_class, 1, "")).serial;
+            // Logged-in requests materialize a WORKING COPY of the
+            // session's ViewController (JADE app.viewController: one
+            // per WebSession — its scalar state outlives the request
+            // via the durable row). Anonymous requests keep the
+            // per-request instance.
+            if (req_ctx.session_user != null and session_token.len > 0) {
+                req_ctx.vc_serial = try self.sessionViewCtrl(&tx, session_token, vc_class, &req_ctx);
+            }
+            if (req_ctx.vc_serial == 0) {
+                req_ctx.vc_serial = (try tx.createRaw(vc_class, 1, "")).serial;
+            }
         }
 
         var host = try zom.scm.interp.Host.init(arena, self.db, &tx, self.schema, self.classes);
@@ -579,14 +630,45 @@ pub const Server = struct {
                     if (tx.createRaw(self.session_class_id, 1, "") catch null) |row| {
                         setSessionProp(&tx, row.serial, "token", .{ .text = token }) catch {};
                         setSessionProp(&tx, row.serial, "user", .{ .reference = .{ .database_id = self.db.db_id, .serial = user_serial } }) catch {};
+                        try self.session_rows.put(self.alloc, try self.alloc.dupe(u8, token), row.serial);
+                        // JADE initApp's `create app.viewController
+                        // transient`: the session's ViewController is
+                        // born WITH the session and dies with it. The
+                        // DURABLE row is the resting state; requests
+                        // materialize working copies of it. The
+                        // pre-render anonymous instance is scaffolding
+                        // — discard it with the route.
+                        const vc_class0 = self.by_name.get("ViewController") orelse 0;
+                        if (vc_class0 != 0) {
+                            if (req_ctx.vc_serial != 0 and !req_ctx.vc_working) {
+                                tx.deleteBySerial(req_ctx.vc_serial) catch {};
+                            }
+                            const vc_row = (try tx.createRaw(vc_class0, 1, "")).serial;
+                            req_ctx.vc_session_row = vc_row;
+                            req_ctx.vc_pending_link = true;
+                            req_ctx.vc_pending_token = token;
+                            if (self.vc_link_pid != 0) {
+                                setSessionProp(&tx, row.serial, "vc", .{ .reference = .{ .database_id = self.db.db_id, .serial = vc_row } }) catch {};
+                            }
+                        }
                     }
                 }
             }
         } else if (req_ctx.session_end and session_token.len > 0) {
             _ = self.sessions.remove(session_token);
             set_cookie = "orbsid=; Path=/; Max-Age=0";
+            // The session-owned ViewController dies with the session.
+            if (self.vc_rows.get(session_token)) |vc_row| {
+                tx.deleteBySerial(vc_row) catch {};
+            }
+            _ = self.vc_rows.remove(session_token);
+            req_ctx.vc_working = false; // nothing to copy back
             // Delete the durable row.
             if (self.session_class_id != 0) {
+                if (self.session_rows.get(session_token)) |row_serial| {
+                    tx.deleteBySerial(row_serial) catch {};
+                }
+                _ = self.session_rows.remove(session_token);
                 const rows = tx.allInstancesRaw(self.session_class_id, arena) catch &.{};
                 for (rows) |r| {
                     if (readSessionToken(&tx, r, arena)) |tok| {
@@ -600,11 +682,11 @@ pub const Server = struct {
 
         // Response: redirect > body.
         if (req_ctx.redirect_url) |url| {
-            try self.finishTx(commit_request, &tx, route_obj.serial, req_ctx.vc_serial);
+            try self.finishTx(commit_request, &tx, &req_ctx);
             return respondLoc(conn, 302, "text/plain", "", set_cookie, url);
         }
 
-        try self.finishTx(commit_request, &tx, route_obj.serial, req_ctx.vc_serial);
+        try self.finishTx(commit_request, &tx, &req_ctx);
 
         switch (result) {
             .text => |html| try respond(conn, 200, "text/html; charset=utf-8", html, set_cookie),
@@ -620,17 +702,103 @@ pub const Server = struct {
     /// (cascading its collections) and COMMIT; the defer's deinit on
     /// a committed tx is the documented-safe pattern. NEVER deinit
     /// manually here — the defer is armed.
-    fn finishTx(self: *Server, commit_request: bool, tx: *zom.Transaction, route_serial: u64, vc_serial: u64) !void {
+    ///
+    /// Session requests: the bound VC is a WORKING COPY of the
+    /// session's durable row. Its scalar state is copied back to the
+    /// row BEFORE deletion (setDynamic only — reference props are
+    /// never copied, so the resting row never carries an edge into
+    /// the deleted route; updateRaw cannot express that clear because
+    /// preserveDynamicProps re-splices staged dynamic properties).
+    /// The working copy itself is deleted WITH the route: created-
+    /// then-deleted objects leave no edges to validate.
+    fn finishTx(self: *Server, commit_request: bool, tx: *zom.Transaction, ctx: *ReqCtx) !void {
         if (!commit_request) return;
-        // The route object AND its ViewController are per-request
-        // transients: the VC's currentView peer ref points at the
-        // route — deleting only the route leaves a dangling validated
-        // edge (InvalidReference at commit). Delete both.
-        if (vc_serial != 0) tx.deleteBySerial(vc_serial) catch {};
-        tx.deleteBySerial(route_serial) catch {};
+        if (ctx.vc_working and ctx.vc_serial != 0 and ctx.vc_session_row != 0) {
+            self.copyBackSessionVc(tx, ctx.vc_serial, ctx.vc_session_row);
+        }
+        if (ctx.vc_serial != 0) tx.deleteBySerial(ctx.vc_serial) catch {};
+        tx.deleteBySerial(ctx.route_serial) catch {};
         const result = try tx.commit();
-        _ = result;
+        if (ctx.vc_pending_link and result == .committed) {
+            if (ctx.vc_pending_token) |tok| {
+                try self.vc_rows.put(self.alloc, try self.alloc.dupe(u8, tok), ctx.vc_session_row);
+            }
+        }
         _ = self.generation.fetchAdd(1, .monotonic);
+    }
+
+    /// Copy the working copy's SCALAR dynamic properties onto the
+    /// session's durable row (its resting state between requests).
+    /// Reference properties are skipped: the resting row must never
+    /// hold an edge into a per-request object (the route is deleted
+    /// in the same commit; a surviving edge would fail validation).
+    /// Collection-valued props are skipped with it — session VC
+    /// scalar state only.
+    fn copyBackSessionVc(self: *Server, tx: *zom.Transaction, working: u64, row: u64) void {
+        _ = self;
+        const cls = tx.readRaw(working) catch return;
+        const props = tx.db.registry.dynamicPropertiesOf(cls.class_id);
+        for (props) |p| {
+            if (p.kind == .reference) continue;
+            const v = (tx.getDynamic(working, p.property_id) catch null) orelse continue;
+            tx.setDynamic(row, p.property_id, v) catch continue;
+        }
+    }
+
+    /// The session's ViewController for `token` (JADE
+    /// app.viewController): resolve the session's DURABLE VC row —
+    /// the in-memory map, else the JizzSession.vc link, else a fresh
+    /// create linked from the session row — then materialize a
+    /// WORKING COPY of it for this request's transaction and return
+    /// that serial (the interpreter binds app.viewController to it).
+    /// Returns 0 when no VC applies.
+    fn sessionViewCtrl(self: *Server, tx: *zom.Transaction, token: []const u8, vc_class: u64, ctx: *ReqCtx) !u64 {
+        // 1. In-memory map (verified readable — logout may race).
+        var vc_row: u64 = 0;
+        if (self.vc_rows.get(token)) |serial| {
+            if (tx.readRaw(serial)) |_| {
+                vc_row = serial;
+            } else |_| {}
+        }
+        // 2. The durable JizzSession.vc link (an earlier commit or a
+        // restart recorded it).
+        if (vc_row == 0 and self.vc_link_pid != 0) {
+            if (self.session_rows.get(token)) |row_serial| {
+                if (tx.getDynamic(row_serial, self.vc_link_pid) catch null) |v| {
+                    if (v == .reference and (tx.readRaw(v.reference.serial) catch null) != null) {
+                        vc_row = v.reference.serial;
+                        try self.vc_rows.put(self.alloc, try self.alloc.dupe(u8, token), vc_row);
+                    }
+                }
+            }
+        }
+        // 3. Create the session's own durable VC row, linked from its
+        // JizzSession row (survives restarts like the token row). The
+        // token→row map entry is cached by finishTx after the commit
+        // (vc_pending_link) — never here: this tx may roll back.
+        if (vc_row == 0) {
+            vc_row = (try tx.createRaw(vc_class, 1, "")).serial;
+            if (self.vc_link_pid != 0) {
+                if (self.session_rows.get(token)) |row_serial| {
+                    tx.setDynamic(row_serial, self.vc_link_pid, .{ .reference = .{ .database_id = self.db.db_id, .serial = vc_row } }) catch {};
+                }
+            }
+            ctx.vc_pending_link = true;
+            ctx.vc_pending_token = token;
+        }
+        // Materialize the working copy: a fresh instance carrying the
+        // row's scalar state (references are NOT copied — the route
+        // it pointed at is gone; the app re-points it per request).
+        const working = (try tx.createRaw(vc_class, 1, "")).serial;
+        const props = tx.db.registry.dynamicPropertiesOf(vc_class);
+        for (props) |p| {
+            if (p.kind == .reference) continue;
+            const v = (tx.getDynamic(vc_row, p.property_id) catch null) orelse continue;
+            tx.setDynamic(working, p.property_id, v) catch {};
+        }
+        ctx.vc_session_row = vc_row;
+        ctx.vc_working = true;
+        return working;
     }
 
     fn fail(self: *Server, conn: net.Conn, e: anyerror, msg: ?[]const u8) !void {
@@ -649,7 +817,7 @@ pub const Server = struct {
     /// Re-render a live route once: run its render method (fresh tx,
     /// rolled back), capture the liveUpdate channel, render each
     /// member fragment into CALLER-OWNED memory.
-    fn sseRender(self: *Server, route: *const zom.scm.ir.Route, session_user: ?u64, out_alloc: std.mem.Allocator) ![]MemberFrag {
+    fn sseRender(self: *Server, route: *const zom.scm.ir.Route, session_user: ?u64, token: []const u8, out_alloc: std.mem.Allocator) ![]MemberFrag {
         self.mutex.lock();
         defer self.mutex.unlock();
         var arena_state = std.heap.ArenaAllocator.init(self.alloc);
@@ -666,7 +834,15 @@ pub const Server = struct {
         const route_obj = try tx.createRaw(class_id, 1, "");
         req_ctx.route_serial = route_obj.serial;
         if (self.by_name.get("ViewController")) |vc_class| {
-            req_ctx.vc_serial = (try tx.createRaw(vc_class, 1, "")).serial;
+            // The session-owned VC when the cookie has one (re-render
+            // sees the session's view state); the tx rolls back, so a
+            // fresh instance is fine otherwise.
+            if (token.len > 0) {
+                req_ctx.vc_serial = self.sessionViewCtrl(&tx, token, vc_class, &req_ctx) catch 0;
+            }
+            if (req_ctx.vc_serial == 0) {
+                req_ctx.vc_serial = (try tx.createRaw(vc_class, 1, "")).serial;
+            }
         }
         var host = try zom.scm.interp.Host.init(arena, self.db, &tx, self.schema, self.classes);
         host.controller = self.controller;
@@ -710,7 +886,7 @@ pub const Server = struct {
     /// The live event stream: initial sync (one add with every member
     /// fragment — SILENT, the page render already has state), then on
     /// every generation bump re-render and diff by member id.
-    fn sseStream(self: *Server, conn: net.Conn, route: *const zom.scm.ir.Route, session_user: ?u64) !void {
+    fn sseStream(self: *Server, conn: net.Conn, route: *const zom.scm.ir.Route, session_user: ?u64, token: []const u8) !void {
         // SSE response headers (before any event data).
         try conn.sendAll("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nCache-Control: no-cache\r\nConnection: keep-alive\r\n\r\n");
 
@@ -721,7 +897,7 @@ pub const Server = struct {
 
         // Initial sync is silent: the page's live region already
         // carries the rendered state; only diffs stream from here.
-        last = try self.sseRender(route, session_user, self.alloc);
+        last = try self.sseRender(route, session_user, token, self.alloc);
         {
             var a = std.heap.ArenaAllocator.init(self.alloc);
             defer a.deinit();
@@ -745,7 +921,7 @@ pub const Server = struct {
             beats = 0;
             // Re-render into fresh memory, diff, swap.
             var arena_state = std.heap.ArenaAllocator.init(self.alloc);
-            const next = self.sseRender(route, session_user, arena_state.allocator()) catch |e| {
+            const next = self.sseRender(route, session_user, token, arena_state.allocator()) catch |e| {
                 std.debug.print("jizz sse: re-render failed: {any}\n", .{e});
                 arena_state.deinit();
                 continue;

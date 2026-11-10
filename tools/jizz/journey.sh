@@ -78,25 +78,77 @@ journey_jvsummit() {
         --exec 'certify' > "$TMP/cert.log" 2>&1
     grep -q "certified" "$TMP/cert.log" || { echo "  FAIL: certifier" >&2; return 1; }
     serve jv "$EXAMPLES/JVSummitApp" "$EXAMPLES/JVSummitApp/JvsCutSchema.scm"
-    curl -s -m 30 -o /dev/null -w "%{http_code}" -c "$TMP/jv.jar" "localhost:$PORT/" > "$TMP/r1"
-    step "login page 200" "200" "$(cat "$TMP/r1")" || return 1
-    curl -s -m 30 -o "$TMP/w.html" -w "%{http_code}" -b "$TMP/jv.jar" -c "$TMP/jv.jar" \
-        -X POST "localhost:$PORT/welcome" --data "code=marty%40example.com" > "$TMP/r2"
-    step "welcome 200" "200" "$(cat "$TMP/r2")" || return 1
-    step "greets Marty" "Marty McFly" "$(grep -ao 'Marty McFly' "$TMP/w.html" | head -1)" || return 1
-    curl -s -m 30 -o "$TMP/ag.html" -w "%{http_code}" -b "$TMP/jv.jar" "localhost:$PORT/agenda" > "$TMP/r3"
-    step "agenda 200" "200" "$(cat "$TMP/r3")" || return 1
-    curl -s -m 30 -o /dev/null -w "%{http_code}" -b "$TMP/jv.jar" \
-        -X POST "localhost:$PORT/chatsend" --data "roomid=2&message=Hello%20from%20the%20journey" > "$TMP/r4"
-    step "chatsend 204" "204" "$(cat "$TMP/r4")" || return 1
-    curl -s -m 30 -o "$TMP/chat.html" -w "%{http_code}" -b "$TMP/jv.jar" "localhost:$PORT/chat" > "$TMP/r5"
-    step "chat 200" "200" "$(cat "$TMP/r5")" || return 1
-    step "chat messages render" "Welcome to the Jade Velocity Summit" "$(grep -ao 'Welcome to the Jade Velocity Summit 2025!' "$TMP/chat.html" | head -1)" || return 1
-    step "posted message renders" "Hello from the journey" "$(grep -ao 'Hello from the journey' "$TMP/chat.html" | head -1)" || return 1
+    # TWO CONCURRENT SESSIONS: A = George McFly (stream business),
+    # B = Marty McFly (stream tech). Each cookie must carry its OWN
+    # view state (JADE app.viewController is per WebSession).
+    curl -s -m 30 -o /dev/null -w "%{http_code}" -c "$TMP/jvA.jar" "localhost:$PORT/" > "$TMP/r1"
+    step "A login page 200" "200" "$(cat "$TMP/r1")" || return 1
+    curl -s -m 30 -o "$TMP/wA.html" -w "%{http_code}" -b "$TMP/jvA.jar" -c "$TMP/jvA.jar" \
+        -X POST "localhost:$PORT/welcome" --data "code=george%40example.com" > "$TMP/r2"
+    step "A welcome 200" "200" "$(cat "$TMP/r2")" || return 1
+    step "A greets George" "George McFly" "$(grep -ao 'George McFly' "$TMP/wA.html" | head -1)" || return 1
+    curl -s -m 30 -o /dev/null -w "%{http_code}" -c "$TMP/jvB.jar" "localhost:$PORT/" > "$TMP/r3"
+    step "B login page 200" "200" "$(cat "$TMP/r3")" || return 1
+    curl -s -m 30 -o "$TMP/wB.html" -w "%{http_code}" -b "$TMP/jvB.jar" -c "$TMP/jvB.jar" \
+        -X POST "localhost:$PORT/welcome" --data "code=marty%40example.com" > "$TMP/r4"
+    step "B welcome 200" "200" "$(cat "$TMP/r4")" || return 1
+    step "B greets Marty" "Marty McFly" "$(grep -ao 'Marty McFly' "$TMP/wB.html" | head -1)" || return 1
+    # A navigates: agenda + chat render HER stream (business room).
+    curl -s -m 30 -o "$TMP/agA.html" -w "%{http_code}" -b "$TMP/jvA.jar" "localhost:$PORT/agenda" > "$TMP/r5"
+    step "A agenda 200" "200" "$(cat "$TMP/r5")" || return 1
+    step "A agenda is Business Stream" "Business Stream | Jade Velocity" "$(grep -ao '<title>[^<]*' "$TMP/agA.html" | head -1)" || return 1
+    curl -s -m 30 -o "$TMP/chA.html" -w "%{http_code}" -b "$TMP/jvA.jar" "localhost:$PORT/chat" > "$TMP/r6"
+    step "A chat 200" "200" "$(cat "$TMP/r6")" || return 1
+    step "A chatroom is Business Stream" "Business Stream | Jade Velocity" "$(grep -ao '<title>[^<]*' "$TMP/chA.html" | head -1)" || return 1
+    step "A chat renders seeded room 1 message" "Welcome to the Jade Velocity Summit 2025!" "$(grep -ao 'Welcome to the Jade Velocity Summit 2025!' "$TMP/chA.html" | head -1)" || return 1
+    # B navigates: HER stream (tech room), then another view.
+    curl -s -m 30 -o "$TMP/agB.html" -w "%{http_code}" -b "$TMP/jvB.jar" "localhost:$PORT/agenda" > "$TMP/r7"
+    step "B agenda 200" "200" "$(cat "$TMP/r7")" || return 1
+    step "B agenda is Technical Stream" "Technical Stream | Jade Velocity" "$(grep -ao '<title>[^<]*' "$TMP/agB.html" | head -1)" || return 1
+    curl -s -m 30 -o /dev/null -w "%{http_code}" -b "$TMP/jvB.jar" \
+        -X POST "localhost:$PORT/chatsend" --data "roomid=2&message=Hello%20from%20the%20journey" > "$TMP/r8"
+    step "B chatsend 204" "204" "$(cat "$TMP/r8")" || return 1
+    curl -s -m 30 -o "$TMP/chB.html" -w "%{http_code}" -b "$TMP/jvB.jar" "localhost:$PORT/chat" > "$TMP/r9"
+    step "B chat 200" "200" "$(cat "$TMP/r9")" || return 1
+    step "B chatroom is Technical Stream" "Technical Stream | Jade Velocity" "$(grep -ao '<title>[^<]*' "$TMP/chB.html" | head -1)" || return 1
+    step "B chat renders posted message" "Hello from the journey" "$(grep -ao 'Hello from the journey' "$TMP/chB.html" | head -1)" || return 1
+    curl -s -m 30 -o "$TMP/mapB.html" -w "%{http_code}" -b "$TMP/jvB.jar" "localhost:$PORT/map" > "$TMP/r10"
+    step "B map 200" "200" "$(cat "$TMP/r10")" || return 1
+    step "B map view" "Map | Jade Velocity" "$(grep -ao '<title>[^<]*' "$TMP/mapB.html" | head -1)" || return 1
+    # CROSS-SESSION ISOLATION: after B's navigation A still renders HER
+    # own view, and B's tech-room post never shows in A's business room.
+    curl -s -m 30 -o "$TMP/agA2.html" -w "%{http_code}" -b "$TMP/jvA.jar" "localhost:$PORT/agenda" > "$TMP/r11"
+    step "A agenda again 200 (after B navigated)" "200" "$(cat "$TMP/r11")" || return 1
+    step "A still Business Stream (no clobber)" "Business Stream | Jade Velocity" "$(grep -ao '<title>[^<]*' "$TMP/agA2.html" | head -1)" || return 1
+    curl -s -m 30 -o "$TMP/chA2.html" -w "%{http_code}" -b "$TMP/jvA.jar" "localhost:$PORT/chat" > "$TMP/r12"
+    step "A chat again 200" "200" "$(cat "$TMP/r12")" || return 1
+    if grep -aq "Hello from the journey" "$TMP/chA2.html"; then
+        echo "  FAIL: B's tech-room message leaked into A's business chatroom" >&2; return 1
+    fi
+    echo "  ok: B's message absent from A's chatroom (session-owned rooms)"
+    curl -s -m 30 -o "$TMP/agB2.html" -w "%{http_code}" -b "$TMP/jvB.jar" "localhost:$PORT/agenda" > "$TMP/r13"
+    step "B agenda again 200 (after A navigated)" "200" "$(cat "$TMP/r13")" || return 1
+    step "B still Technical Stream (no clobber)" "Technical Stream | Jade Velocity" "$(grep -ao '<title>[^<]*' "$TMP/agB2.html" | head -1)" || return 1
     pkill -f "zom-jizz.*--serve" 2>/dev/null; sleep 0.5
     "$JIZZ" "$EXAMPLES/JVSummitApp/JvsCutSchema.scm" --db "$TMP/jv.db" \
         --exec 'list ChatMessage' > "$TMP/msg.log" 2>&1
     step "message persisted" "Hello from the journey" "$(grep -ao 'Hello from the journey' "$TMP/msg.log" | head -1)" || return 1
+    # SESSION-SCOPED VIEW STATE in the db: exactly one durable
+    # ViewController row per session (per-request instances never
+    # persist), each carrying ITS session's last committed view.
+    "$JIZZ" "$EXAMPLES/JVSummitApp/JvsCutSchema.scm" --db "$TMP/jv.db" \
+        --exec 'list ViewController' > "$TMP/vc.log" 2>&1
+    nvc=$(grep -c "^\[" "$TMP/vc.log")
+    step "one session VC row per session (found $nvc)" "2" "$nvc" || return 1
+    step "A session VC carries her view" "Business Stream" "$(grep -ao 'section="[^"]*"' "$TMP/vc.log" | head -20 | grep -ao 'Business Stream' | head -1)" || return 1
+    step "B session VC carries her view" "Technical Stream" "$(grep -ao 'section="[^"]*"' "$TMP/vc.log" | head -20 | grep -ao 'Technical Stream' | head -1)" || return 1
+    # RESTART: cookies AND each session's own view state survive.
+    serve jv "$EXAMPLES/JVSummitApp" "$EXAMPLES/JVSummitApp/JvsCutSchema.scm"
+    curl -s -m 30 -o "$TMP/agA3.html" -w "%{http_code}" -b "$TMP/jvA.jar" "localhost:$PORT/agenda" > "$TMP/r14"
+    step "A agenda after restart 200" "200" "$(cat "$TMP/r14")" || return 1
+    step "A still Business Stream after restart" "Business Stream | Jade Velocity" "$(grep -ao '<title>[^<]*' "$TMP/agA3.html" | head -1)" || return 1
+    curl -s -m 30 -o /dev/null -w "%{http_code}" -b "$TMP/jvB.jar" "localhost:$PORT/map" > "$TMP/r15"
+    step "B map after restart 200 (session survives)" "200" "$(cat "$TMP/r15")" || return 1
 }
 
 # -------------------------------------------------------------- JadeStudio
