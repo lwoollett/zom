@@ -47,6 +47,15 @@ journey_anylist() {
         --data "username=journey&password=pass123" > "$TMP/r3"
     step "login 302" "302" "$(cat "$TMP/r3")" || return 1
     grep -q orbsid "$TMP/al.jar" && echo "  ok: session cookie" || { echo "  FAIL: no cookie" >&2; return 1; }
+    # VC get() dispatch: a logged-in request runs the class's get()
+    # body — username binds from the session onto the session's own
+    # durable VC row.
+    curl -s -m 30 -o /dev/null -w "%{http_code}" -b "$TMP/al.jar" "localhost:$PORT/" > "$TMP/r4"
+    step "home 200" "200" "$(cat "$TMP/r4")" || return 1
+    pkill -f "zom-jizz.*--serve" 2>/dev/null; sleep 0.5
+    "$JIZZ" "$EXAMPLES/AnyList/AnyListSchema.scm" --db "$TMP/anylist.db" \
+        --exec 'list ViewController' > "$TMP/al_vc.log" 2>&1
+    step "VC get() binds username from session" 'username="journey"' "$(grep -ao 'username="[^"]*"' "$TMP/al_vc.log" | head -1)" || return 1
 }
 
 # ---------------------------------------------------------------- Dealer
@@ -97,6 +106,9 @@ journey_jvsummit() {
     curl -s -m 30 -o "$TMP/agA.html" -w "%{http_code}" -b "$TMP/jvA.jar" "localhost:$PORT/agenda" > "$TMP/r5"
     step "A agenda 200" "200" "$(cat "$TMP/r5")" || return 1
     step "A agenda is Business Stream" "Business Stream | Jade Velocity" "$(grep -ao '<title>[^<]*' "$TMP/agA.html" | head -1)" || return 1
+    # Bare keyword-arg template exprs: `<%% current agenda %%>` →
+    # current("agenda") — the nav highlights the active view.
+    step "A nav marks agenda current" 'href="agenda" class="current"' "$(grep -ao 'href="agenda" class="current"' "$TMP/agA.html" | head -1)" || return 1
     curl -s -m 30 -o "$TMP/chA.html" -w "%{http_code}" -b "$TMP/jvA.jar" "localhost:$PORT/chat" > "$TMP/r6"
     step "A chat 200" "200" "$(cat "$TMP/r6")" || return 1
     step "A chatroom is Business Stream" "Business Stream | Jade Velocity" "$(grep -ao '<title>[^<]*' "$TMP/chA.html" | head -1)" || return 1
@@ -173,6 +185,14 @@ journey_jadestudio() {
     curl -s -m 30 -o "$TMP/albums.html" -w "%{http_code}" -b "$TMP/st.jar" "localhost:$PORT/albums" > "$TMP/r4"
     step "albums page 200" "200" "$(cat "$TMP/r4")" || return 1
     step "album listed" "Holiday 2026" "$(grep -ao 'Holiday 2026' "$TMP/albums.html" | head -1)" || return 1
+    # Binary upload: PhotoSubmitRoute splits "name;path", reads the
+    # file via the File facsimile, persists the bytes through the TA
+    # (TAF assigns the guid photoByGuid keys on).
+    printf 'PHOTODATA-journey-123' > "$TMP/photo.bin"
+    curl -s -m 30 -o /dev/null -w "%{http_code}" -b "$TMP/st.jar" \
+        -X POST "localhost:$PORT/photo-submit" \
+        --data "album_name=Holiday%202026&photo_path=Sunset%20Cliff%3B$TMP/photo.bin" > "$TMP/r3b"
+    step "photo-submit" "20" "$(cat "$TMP/r3b")" || return 1
     pkill -f "zom-jizz.*--serve" 2>/dev/null; sleep 0.5
     # DURABLE session: restart the server, the cookie still works.
     serve st "$EXAMPLES/JadeStudio/root" \
@@ -184,8 +204,10 @@ journey_jadestudio() {
     pkill -f "zom-jizz.*--serve" 2>/dev/null; sleep 0.5
     "$JIZZ" "$EXAMPLES/JadeStudio/Schemas/JadeStudioOrbSchema.scm" \
         "$EXAMPLES/JadeStudio/Schemas/JadeStudioModelSchema.scm" \
-        --db "$TMP/st.db" --exec 'list Album; certify' > "$TMP/alb.log" 2>&1
+        --db "$TMP/st.db" --exec 'list Album; list Photo; certify' > "$TMP/alb.log" 2>&1
     step "album persisted" "Holiday 2026" "$(grep -ao 'Holiday 2026' "$TMP/alb.log" | head -1)" || return 1
+    step "photo persisted (binary upload)" 'photo="PHOTODATA-journey-123"' "$(grep -ao 'photo="[^"]*"' "$TMP/alb.log" | head -1)" || return 1
+    step "photo guid assigned (TAF)" 'guid="' "$(grep -ao 'guid="[^"]*"' "$TMP/alb.log" | head -1)" || return 1
     step "certifier green" "certified" "$(grep -ao 'certified: .*' "$TMP/alb.log" | head -1)" || return 1
 }
 

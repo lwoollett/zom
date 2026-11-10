@@ -1122,3 +1122,109 @@ test "interp: dangling closers fail LOUD with line context, never silently mispa
     try std.testing.expectError(error.InterpFailed, r2);
     try std.testing.expect(std.mem.indexOf(u8, interp.err orelse "", "unexpected `end`") != null);
 }
+
+test "stmt parser: comma-separated vars entries and sized types" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    const parsed = try parseOk(a,
+        \\m();
+        \\vars
+        \\    first, second : String;
+        \\    buf : Binary[8];
+        \\    n: Integer;
+        \\begin
+        \\    n := 1;
+        \\end;
+    );
+    try expectClean(parsed);
+    try std.testing.expectEqual(@as(usize, 4), parsed.vars.len);
+    try std.testing.expectEqualStrings("first", parsed.vars[0].name);
+    try std.testing.expectEqualStrings("String", parsed.vars[0].type_name);
+    try std.testing.expectEqualStrings("second", parsed.vars[1].name);
+    try std.testing.expectEqualStrings("String", parsed.vars[1].type_name);
+    try std.testing.expectEqualStrings("buf", parsed.vars[2].name);
+    try std.testing.expectEqual(@as(u32, 8), parsed.vars[2].array_size);
+    try std.testing.expectEqualStrings("Integer", parsed.vars[3].type_name);
+    try std.testing.expectEqual(@as(u32, 0), parsed.vars[3].array_size);
+    try std.testing.expectEqual(@as(usize, 1), parsed.stmts.len);
+}
+
+test "stmt parser: malformed vars entries fail loud" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    const parsed = try parseOk(a,
+        \\m();
+        \\vars
+        \\    a, : String;
+        \\begin
+        \\end;
+    );
+    try std.testing.expect(parsed.err != null);
+    try std.testing.expect(std.mem.indexOf(u8, parsed.err orelse "", "vars entry") != null);
+}
+
+fn testReadFile(path: []const u8, alloc: std.mem.Allocator) anyerror![]const u8 {
+    if (!std.mem.eql(u8, path, "t.bin")) return error.FileNotFound;
+    return alloc.dupe(u8, "DATA");
+}
+
+test "interp: framework File/JadeRegex facsimile + multi-decl vars" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var tdb = try TestDb.init();
+    defer tdb.deinit();
+    const env = try tdb.open(arena);
+    defer env.db.close();
+
+    // Host-injected framework classes (mirrors jizz main.zig).
+    const file_cid = try zom.scm.load.hostClassId(arena, "File");
+    const file_desc = zom.DynamicClassDesc{
+        .class_id = file_cid,
+        .name = "File",
+        .properties = &.{
+            .{ .class_id = file_cid, .property_id = try zom.scm.load.hostPropId(arena, "File", "fileName"), .name = "fileName", .kind = .text },
+            .{ .class_id = file_cid, .property_id = try zom.scm.load.hostPropId(arena, "File", "kind"), .name = "kind", .kind = .int_signed },
+            .{ .class_id = file_cid, .property_id = try zom.scm.load.hostPropId(arena, "File", "mode"), .name = "mode", .kind = .int_signed },
+            .{ .class_id = file_cid, .property_id = try zom.scm.load.hostPropId(arena, "File", "fileLength"), .name = "fileLength", .kind = .int_signed },
+        },
+    };
+    try env.db.registerDynamicClass(file_desc);
+    const regex_cid = try zom.scm.load.hostClassId(arena, "JadeRegexResult");
+    const regex_desc = zom.DynamicClassDesc{ .class_id = regex_cid, .name = "JadeRegexResult", .properties = &.{} };
+    try env.db.registerDynamicClass(regex_desc);
+    const host_classes = try arena.alloc(zom.DynamicClassDesc, env.classes.len + 2);
+    @memcpy(host_classes[0..env.classes.len], env.classes);
+    host_classes[env.classes.len] = file_desc;
+    host_classes[env.classes.len + 1] = regex_desc;
+
+    var session = env.db.session();
+    defer session.deinit();
+    var tx = try session.begin(.read_write);
+    defer tx.deinit();
+
+    const root_class = classIdOf(env.classes, "Root");
+    const root = try tx.createRaw(root_class, 1, "");
+    var host = try zom.scm.interp.Host.init(arena, env.db, &tx, &env.schema, host_classes);
+    host.root_serial = root.serial;
+    host.controller = "ModelController";
+    host.read_file = testReadFile;
+    var interp = zom.scm.interp.Interp{ .arena = arena, .host = &host };
+
+    // Widget@frameworkNative(path): JadeRegex@split + at(n).value,
+    // File open/readBinary/fileLength, comma vars, Binary[8] local.
+    const widget_class = classIdOf(env.classes, "Widget");
+    const widget = try tx.createRaw(widget_class, 1, "");
+    const v = try interp.runMethod("Widget", "frameworkNative", widget.serial, &.{
+        .{ .name = "path", .value = .{ .text = "t.bin" } },
+    });
+    try std.testing.expectEqualStrings("alpha-beta-DATA", v.text);
+
+    const result = try tx.commit();
+    try std.testing.expect(result == .committed);
+}

@@ -212,6 +212,10 @@ pub const Interp = struct {
     /// TEXT members of untyped seqs (StringArray locals/fields): zom
     /// collections hold serials — strings ride this side table.
     seq_texts: std.AutoArrayHashMapUnmanaged(u64, std.ArrayListUnmanaged([]const u8)) = .empty,
+    /// JadeRegex@split entries, keyed by the JadeRegexResult serial.
+    regex_splits: std.AutoHashMapUnmanaged(u64, []const []const u8) = .empty,
+    /// File.open() contents, keyed by the File serial.
+    file_data: std.AutoHashMapUnmanaged(u64, []const u8) = .empty,
     budget: u64 = 2_000_000,
 
     const Frame = struct {
@@ -224,6 +228,10 @@ pub const Interp = struct {
         /// Declared local types (`create x transient` instantiates the
         /// local's type, not a class named x).
         var_types: std.StringHashMapUnmanaged([]const u8) = .empty,
+        /// Template-expression context (<@@ @@>/<%% %%>): bare ident
+        /// tokens after a bare method call become STRING args (the
+        /// Orb nav rule: `current agenda` → current("agenda")).
+        template: bool = false,
         loop_depth: usize = 0,
         returning: bool = false,
         ret: Value = .nil,
@@ -518,20 +526,20 @@ pub const Interp = struct {
             }
             const type_name = frame.var_types.get(toks[1].text) orelse
                 return self.fail("create: {s} has no declared type", .{toks[1].text});
-            const cls = map.findClass(self.host.schema, type_name) orelse
-                return self.fail("create: {s} is not a schema class", .{type_name});
             const class_id = self.host.name_to_id.get(type_name) orelse
-                return self.fail("create: {s} is not registered", .{type_name});
+                return self.fail("create: {s} is not a schema class", .{type_name});
             const created = self.host.tx.createRaw(class_id, 1, "") catch |e| {
                 return self.fail("createRaw({s}): {any}", .{ type_name, e });
             };
-            if (self.findMethodOn(cls, "create")) |found| {
-                var call_args: std.ArrayListUnmanaged(Arg) = .empty;
-                for (found.method.params) |prm| {
-                    _ = prm;
-                    try call_args.append(self.arena, .{ .name = "", .value = Value.nil });
+            if (map.findClass(self.host.schema, type_name)) |cls| {
+                if (self.findMethodOn(cls, "create")) |found| {
+                    var call_args: std.ArrayListUnmanaged(Arg) = .empty;
+                    for (found.method.params) |prm| {
+                        _ = prm;
+                        try call_args.append(self.arena, .{ .name = "", .value = Value.nil });
+                    }
+                    _ = try self.runFrame(found.decl_class, found.method, created.serial, call_args.items);
                 }
-                _ = try self.runFrame(found.decl_class, found.method, created.serial, call_args.items);
             }
             try frame.locals.put(self.arena, toks[1].text, .{ .ref = created.serial });
             return;
@@ -544,8 +552,18 @@ pub const Interp = struct {
                 // `create <local> transient` instantiates the LOCAL's
                 // declared type; the name may also BE a class.
                 const type_name = frame.var_types.get(target) orelse target;
-                const cls = map.findClass(self.host.schema, type_name) orelse
-                    return self.fail("create {s} transient: not a class (local type {s})", .{ target, type_name });
+                const cls = map.findClass(self.host.schema, type_name) orelse {
+                    // Host-injected framework class (File,
+                    // JadeRegexResult): straight through the dynamic
+                    // registry — no IR class, no create method.
+                    const class_id = self.host.name_to_id.get(type_name) orelse
+                        return self.fail("create {s} transient: not a class (local type {s})", .{ target, type_name });
+                    const created = self.host.tx.createRaw(class_id, 1, "") catch |e| {
+                        return self.fail("createRaw({s}): {any}", .{ type_name, e });
+                    };
+                    try frame.locals.put(self.arena, target, .{ .ref = created.serial });
+                    return;
+                };
                 const role = map.roleOf(self.host.schema, cls);
                 if (role != .dict and role != .dyna_dict and role != .array) {
                     // OBJECT transient (`create parser transient`): an
@@ -1853,10 +1871,11 @@ pub const Interp = struct {
                         }
                     }
                     // `app` (the JADE application singleton), `Orb`
-                    // (the web framework), and `IOrbRoute` (imported
-                    // interface constants) are host markers.
+                    // (the web framework), `IOrbRoute` (imported
+                    // interface constants), and `JadeRegex` (the
+                    // regex framework static) are host markers.
                     if (std.mem.eql(u8, t.text, "app") or std.mem.eql(u8, t.text, "Orb") or
-                        std.mem.eql(u8, t.text, "IOrbRoute"))
+                        std.mem.eql(u8, t.text, "IOrbRoute") or std.mem.eql(u8, t.text, "JadeRegex"))
                     {
                         return .{ .text = t.text };
                     }
@@ -1872,7 +1891,18 @@ pub const Interp = struct {
                     // method on the class chain.
                     if (self.frame.self_serial) |s| {
                         if (self.interp.bareMethodOnSelf(s, t.text)) {
-                            return self.interp.callOn(.{ .ref = s }, t.text, &.{});
+                            // Orb template rule: identifier tokens
+                            // after a bare call are STRING arguments
+                            // (`current agenda` → current("agenda")).
+                            var bargs: std.ArrayListUnmanaged(Value) = .empty;
+                            if (self.frame.template) {
+                                while (self.peek()) |nt| {
+                                    if (nt.kind != .ident) break;
+                                    try bargs.append(self.interp.arena, .{ .text = nt.text });
+                                    self.pos += 1;
+                                }
+                            }
+                            return self.interp.callOn(.{ .ref = s }, t.text, bargs.items);
                         }
                     }
                     // Framework enum constants (UUID variants et al.)
@@ -1917,7 +1947,7 @@ pub const Interp = struct {
     pub fn evalTemplateExpr(self: *Interp, serial: u64, expr_src: []const u8) Error!Value {
         const toks = jtok.tokenizeLine(self.arena, std.mem.trim(u8, expr_src, " \t\r")) catch return error.OutOfMemory;
         if (toks.len == 0) return .nil;
-        var frame = Frame{ .method = null, .self_serial = serial };
+        var frame = Frame{ .method = null, .self_serial = serial, .template = true };
         return self.evalExpr(&frame, toks);
     }
 
@@ -1950,6 +1980,33 @@ pub const Interp = struct {
 
     /// True when `name` is a method on the object's IR class chain
     /// (bare-call support for template directives).
+    /// `app.viewController.get` / `app.controllerView.get()`: resolve
+    /// the per-request ViewController, then RUN the class's own get()
+    /// body when one exists — the JADE property-getter (AnyList binds
+    /// username from the session there; corpus bodies `return self`).
+    /// Falls back to the bare serial when there is no body.
+    fn vcGetDispatch(self: *Interp, serial: u64) Error!Value {
+        const cname = self.classNameOf(serial) catch return .{ .ref = serial };
+        const cls = map.findClass(self.host.schema, cname) orelse return .{ .ref = serial };
+        if (self.findMethodOn(cls, "get")) |found| {
+            if (found.method.params.len == 0 and
+                self.findSource(found.decl_class.name, found.method.name) != null)
+            {
+                return try self.runFrame(found.decl_class, found.method, serial, &.{});
+            }
+        }
+        return .{ .ref = serial };
+    }
+
+    /// Property id by name on a dynamic class (host-injected
+    /// framework classes).
+    fn dynPropId(self: *Interp, class_id: u64, prop: []const u8) ?u32 {
+        for (self.host.db.registry.dynamicPropertiesOf(class_id)) |p| {
+            if (std.mem.eql(u8, p.name, prop)) return p.property_id;
+        }
+        return null;
+    }
+
     fn bareMethodOnSelf(self: *Interp, serial: u64, name: []const u8) bool {
         const cname = self.classNameOf(serial) catch return false;
         var cname2 = cname;
@@ -2290,6 +2347,13 @@ pub const Interp = struct {
                     if (std.mem.eql(u8, name, "Success")) return .{ .int = 1 };
                     if (std.mem.eql(u8, name, "Failure")) return .{ .int = 0 };
                 }
+                // Framework File enums (getFileData-style bodies) —
+                // stored on the prop, never interpreted.
+                if (std.mem.eql(u8, cls_name, "File")) {
+                    if (std.mem.eql(u8, name, "Kind_Binary")) return .{ .int = 1 };
+                    if (std.mem.eql(u8, name, "Kind_Text")) return .{ .int = 2 };
+                    if (std.mem.eql(u8, name, "Mode_IO")) return .{ .int = 1 };
+                }
                 // `Class::attr.length` — the declared size cap
                 // (`User::username.length` = the StringUtf8[64] size).
                 if (std.mem.indexOf(u8, cls_name, "::")) |sep| {
@@ -2345,12 +2409,12 @@ pub const Interp = struct {
                     // Class constant (T::Const accessed as T.Const in bodies).
                     if (findConst(self.host.schema, cls_name, name)) |k| return try self.constToValue(k);
                 }
-                // app.controllerView.get (property form, no parens).
+                // app.viewController.get (property form, no parens).
                 if (std.mem.eql(u8, cls_name, "viewController") and std.mem.eql(u8, name, "get")) {
                     if (self.host.orb) |orb| {
                         const serial = orb.controllerView(orb.ctx) catch
                             return self.fail("controllerView unavailable", .{});
-                        return .{ .ref = serial };
+                        return self.vcGetDispatch(serial);
                     }
                 }
                 // String receivers that are NOT class markers: scalar
@@ -2358,10 +2422,14 @@ pub const Interp = struct {
                 if (std.mem.eql(u8, name, "size") or std.mem.eql(u8, name, "length")) {
                     return .{ .int = @intCast(base.text.len) };
                 }
+                // `at(n).value` — JadeRegexResult entries flow as
+                // text; `.value` is identity on them.
+                if (std.mem.eql(u8, name, "value")) return base;
                 if (std.mem.eql(u8, name, "trim") or std.mem.eql(u8, name, "trimBlanks")) {
                     return .{ .text = std.mem.trim(u8, base.text, " \t\r\n") };
                 }
                 if (std.mem.eql(u8, name, "String") or std.mem.eql(u8, name, "StringUtf8") or
+                    std.mem.eql(u8, name, "Binary") or
                     std.mem.eql(u8, name, "uuidAsString"))
                 {
                     return base;
@@ -2750,7 +2818,7 @@ pub const Interp = struct {
                         if (std.mem.eql(u8, recv.text, "controllerView")) {
                             const serial = orb.controllerView(orb.ctx) catch
                                 return self.fail("controllerView unavailable", .{});
-                            return .{ .ref = serial };
+                            return self.vcGetDispatch(serial);
                         }
                     }
                 }
@@ -2777,33 +2845,82 @@ pub const Interp = struct {
                 // app.generateUuid(variant) — a v4 UUID string
                 // (36-char, orbkit's uuidV4 shape).
                 if (recv == .text and std.mem.eql(u8, recv.text, "app") and std.mem.eql(u8, name, "generateUuid")) {
-                    var raw: [16]u8 = undefined;
-                    fill_random(&raw);
-                    raw[6] = (raw[6] & 0x0f) | 0x40; // version 4
-                    raw[8] = (raw[8] & 0x3f) | 0x80; // variant
-                    const hex = "0123456789abcdef";
-                    const out = self.arena.alloc(u8, 36) catch return error.OutOfMemory;
-                    var oi: usize = 0;
-                    for (raw, 0..) |b, i| {
-                        if (i == 4 or i == 6 or i == 8 or i == 10) {
-                            out[oi] = '-';
-                            oi += 1;
-                        }
-                        out[oi] = hex[b >> 4];
-                        out[oi + 1] = hex[b & 0xf];
-                        oi += 2;
-                    }
-                    return .{ .text = out };
+                    return .{ .text = try self.uuidV4() };
                 }
                 return self.scalarNative(recv, name, args);
             },
         }
     }
 
+    /// A v4 UUID string (36-char, hyphenated).
+    fn uuidV4(self: *Interp) Error![]const u8 {
+        var raw: [16]u8 = undefined;
+        fill_random(&raw);
+        raw[6] = (raw[6] & 0x0f) | 0x40; // version 4
+        raw[8] = (raw[8] & 0x3f) | 0x80; // variant
+        const hex = "0123456789abcdef";
+        const out = self.arena.alloc(u8, 36) catch return error.OutOfMemory;
+        var oi: usize = 0;
+        for (raw, 0..) |b, i| {
+            if (i == 4 or i == 6 or i == 8 or i == 10) {
+                out[oi] = '-';
+                oi += 1;
+            }
+            out[oi] = hex[b >> 4];
+            out[oi + 1] = hex[b & 0xf];
+            oi += 2;
+        }
+        return out;
+    }
+
     /// Virtual dispatch on an object reference (shared by callOn and
     /// predicate dispatch). `frame` is present for io-param callees.
     fn dispatchRef(self: *Interp, recv: Value, name: []const u8, args: []const Value) Error!Value {
         const serial = recv.ref;
+        // Host-injected framework classes carry interpreter-built
+        // methods (no IR dispatch).
+        const fname = self.classNameOf(serial) catch "";
+        if (std.mem.eql(u8, fname, "JadeRegexResult")) {
+            // at(i) — 1-based entry from JadeRegex@split; the corpus
+            // reads `at(1).value` (`.value` is identity on text).
+            if (std.mem.eql(u8, name, "at")) {
+                if (args.len != 1 or args[0] != .int) return self.fail("at(int)", .{});
+                const parts = self.regex_splits.get(serial) orelse return .nil;
+                if (args[0].int < 1 or args[0].int > @as(i64, @intCast(parts.len)))
+                    return self.fail("at({d}) out of range ({d} entries)", .{ args[0].int, parts.len });
+                return .{ .text = parts[@intCast(args[0].int - 1)] };
+            }
+            return self.fail("JadeRegexResult supports at()", .{});
+        }
+        if (std.mem.eql(u8, fname, "File")) {
+            if (std.mem.eql(u8, name, "open")) {
+                const rf = self.host.read_file orelse
+                    return self.fail("File.open: host has no file reader", .{});
+                const cid = self.serialClassId(serial) catch
+                    return self.fail("File: class not registered", .{});
+                const pid = self.dynPropId(cid, "fileName") orelse
+                    return self.fail("File has no fileName prop", .{});
+                const pv = self.host.tx.getDynamic(serial, pid) catch null;
+                const path: []const u8 = if (pv != null and pv.? == .text) pv.?.text else "";
+                if (path.len == 0) return self.fail("File.open: no fileName set", .{});
+                const bytes = rf(path, self.arena) catch |e|
+                    return self.fail("File.open({s}): {any}", .{ path, e });
+                try self.file_data.put(self.arena, serial, bytes);
+                if (self.dynPropId(cid, "fileLength")) |lp| {
+                    self.host.tx.setDynamic(serial, lp, .{ .int = @intCast(bytes.len) }) catch {};
+                }
+                return .nil;
+            }
+            if (std.mem.eql(u8, name, "readBinary")) {
+                const bytes = self.file_data.get(serial) orelse
+                    return self.fail("readBinary before open", .{});
+                var n: usize = bytes.len;
+                if (args.len == 1 and args[0] == .int and args[0].int >= 0)
+                    n = @min(@as(usize, @intCast(args[0].int)), bytes.len);
+                return .{ .text = bytes[0..n] };
+            }
+            return self.fail("File supports open()/readBinary()", .{});
+        }
         // Framework methods (declared on JADE Object, not in the
         // schema): host builtins before IR dispatch.
         if (std.mem.eql(u8, name, "updateObjectEdition")) {
@@ -2887,8 +3004,40 @@ pub const Interp = struct {
     /// Orb static calls (`Orb@bind`, `Orb@sessionData`, ...) — the
     /// Stage-3 web host surface.
     fn orbCall(self: *Interp, class_marker: []const u8, method: []const u8, args: []const Value, arg_toks: []const []const jtok.Tok, frame: *Frame) Error!Value {
+        if (std.mem.eql(u8, class_marker, "JadeRegex")) {
+            // JadeRegex@split(str, sep, keepEmpty, resultVar) —
+            // entries land on the JadeRegexResult transient;
+            // `at(i).value` reads them 1-based.
+            if (!std.mem.eql(u8, method, "split") or args.len != 4 or arg_toks.len != 4 or
+                args[0] != .text or args[1] != .text or args[2] != .boolean or
+                arg_toks[3].len != 1 or arg_toks[3][0].kind != .ident)
+            {
+                return self.fail("JadeRegex@split(str, sep, bool, result)", .{});
+            }
+            const rv_name = arg_toks[3][0].text;
+            var rv = frame.locals.get(rv_name) orelse Value.nil;
+            if (rv != .ref) {
+                // OUT-PARAM semantics (JadeRegex@split declares its own
+                // result): a non-object variable gets a fresh
+                // JadeRegexResult bound to it.
+                const rid = self.host.name_to_id.get("JadeRegexResult") orelse
+                    return self.fail("JadeRegex@split: JadeRegexResult not registered", .{});
+                const created = self.host.tx.createRaw(rid, 1, "") catch |e|
+                    return self.fail("createRaw(JadeRegexResult): {any}", .{e});
+                rv = .{ .ref = created.serial };
+                try frame.locals.put(self.arena, rv_name, rv);
+            }
+            var parts: std.ArrayListUnmanaged([]const u8) = .empty;
+            var it = std.mem.splitSequence(u8, args[0].text, args[1].text);
+            while (it.next()) |part| {
+                if (part.len == 0 and !args[2].boolean) continue;
+                try parts.append(self.arena, part);
+            }
+            try self.regex_splits.put(self.arena, rv.ref, parts.items);
+            return .nil;
+        }
         if (!std.mem.eql(u8, class_marker, "Orb")) {
-            return self.fail("static call {s}@{s} unsupported (only Orb)", .{ class_marker, method });
+            return self.fail("static call {s}@{s} unsupported (only Orb, JadeRegex)", .{ class_marker, method });
         }
         const orb = self.host.orb orelse
             return self.fail("Orb@{s} needs a serving host", .{method});
@@ -3036,6 +3185,16 @@ pub const Interp = struct {
                     break;
                 }
             }
+        }
+        // TAF GUID assignment: a target attr named `guid` that stayed
+        // empty gets a fresh v4 UUID — the TAF framework assigns GUIDs
+        // on persist, so guid-keyed dictionaries derive consistently.
+        for (self.host.db.registry.dynamicPropertiesOf(target_cid)) |gp| {
+            if (!std.mem.eql(u8, gp.name, "guid")) continue;
+            const cur = self.host.tx.getDynamic(target_serial, gp.property_id) catch null;
+            if (cur != null and cur.? == .text and cur.?.text.len > 0) break;
+            self.host.tx.setDynamic(target_serial, gp.property_id, .{ .text = try self.uuidV4() }) catch {};
+            break;
         }
         const ta_vt = self.host.db.registry.classFor(ta_cid) orelse return self.fail("TA vtable", .{});
         const target_vt = self.host.db.registry.classFor(target_cid) orelse return self.fail("target vtable", .{});

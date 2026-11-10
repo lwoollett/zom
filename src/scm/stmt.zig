@@ -65,6 +65,9 @@ pub const Stmt = struct {
 pub const LocalDecl = struct {
     name: []const u8,
     type_name: []const u8,
+    /// `Binary[8]`-style fixed size (0 = unsized); the base type
+    /// drives defaults and creates.
+    array_size: u32 = 0,
     const_toks: []const jtok.Tok = &.{},
 };
 
@@ -641,20 +644,52 @@ const Parser = struct {
                 });
             }
         }
-        // Locals: `name : Type;` — the exact four-token shape the
-        // line parser matched per line.
+        // Locals: `name : Type;`, comma-separated names
+        // (`a, b : String;`), and sized types (`buf : Binary[8];`).
         if (self.isKw(self.pos, "vars")) {
             self.pos += 1;
-            while (true) {
-                if (self.pos + 3 >= self.toks.len) break;
-                const n = self.toks[self.pos];
-                const colon = self.toks[self.pos + 1];
-                const ty = self.toks[self.pos + 2];
-                const semi = self.toks[self.pos + 3];
-                if (n.kind != .ident or colon.kind != .op or !std.mem.eql(u8, colon.text, ":") or
-                    ty.kind != .ident or semi.kind != .op or !std.mem.eql(u8, semi.text, ";")) break;
-                try self.vars.append(self.alloc, .{ .name = n.text, .type_name = ty.text });
-                self.pos += 4;
+            while (self.cur()) |n| {
+                if (n.kind != .ident or self.isKw(self.pos, "begin")) break;
+                var names: std.ArrayListUnmanaged([]const u8) = .empty;
+                self.pos += 1;
+                try names.append(self.alloc, n.text);
+                while (self.isOp(self.pos, ",")) {
+                    self.pos += 1;
+                    const nn = self.cur() orelse
+                        return self.fail("dangling `,` in vars entry `{s}`", .{n.text});
+                    if (nn.kind != .ident)
+                        return self.fail("expected name after `,` in vars entry `{s}`", .{n.text});
+                    try names.append(self.alloc, nn.text);
+                    self.pos += 1;
+                }
+                if (!self.isOp(self.pos, ":"))
+                    return self.fail("expected `:` in vars entry `{s}`", .{n.text});
+                self.pos += 1;
+                const ty = self.cur() orelse
+                    return self.fail("expected type in vars entry `{s}`", .{n.text});
+                if (ty.kind != .ident)
+                    return self.fail("expected type name in vars entry `{s}`", .{n.text});
+                self.pos += 1;
+                var array_size: u32 = 0;
+                if (self.isOp(self.pos, "[")) {
+                    self.pos += 1;
+                    const sz = self.cur() orelse
+                        return self.fail("unclosed `[` in vars entry `{s}`", .{n.text});
+                    if (sz.kind != .int)
+                        return self.fail("expected size in `{s}[…]`", .{ty.text});
+                    array_size = std.fmt.parseInt(u32, sz.text, 10) catch
+                        return self.fail("bad size `{s}`", .{sz.text});
+                    self.pos += 1;
+                    if (!self.isOp(self.pos, "]"))
+                        return self.fail("expected `]` in vars entry `{s}`", .{n.text});
+                    self.pos += 1;
+                }
+                if (!self.isOp(self.pos, ";") and !self.isKw(self.pos, "vars") and !self.isKw(self.pos, "begin"))
+                    return self.fail("expected `;` after vars entry `{s}`", .{n.text});
+                if (self.isOp(self.pos, ";")) self.pos += 1;
+                for (names.items) |nm| {
+                    try self.vars.append(self.alloc, .{ .name = nm, .type_name = ty.text, .array_size = array_size });
+                }
             }
         }
         if (!self.isKw(self.pos, "begin")) {
