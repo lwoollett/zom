@@ -27,6 +27,8 @@ const database_mod = @import("../runtime/database.zig");
 const transaction_mod = @import("../transaction/transaction.zig");
 const registry_mod = @import("../model/registry.zig");
 const codec = @import("../model/codec.zig");
+const wall_clock_millis = @import("../diagnostics/events.zig").wallClockMillis;
+const fill_random = @import("../runtime/entropy.zig").fillRandomBytes;
 
 const Database = database_mod.Database;
 const Transaction = transaction_mod.Transaction;
@@ -220,6 +222,8 @@ pub const Interp = struct {
         loop_depth: usize = 0,
         returning: bool = false,
         ret: Value = .nil,
+        breaking: bool = false,
+        continuing: bool = false,
     };
 
     // ------------------------------------------------------------------
@@ -282,9 +286,15 @@ pub const Interp = struct {
             if (!known) return self.fail("method: no param {s}", .{a.name});
             try frame.locals.put(self.arena, a.name, a.value);
         }
-        // Locals default: JADE primitives are ZERO-initialized
-        // (TimeStamp/Integer/Decimal → 0, Boolean → false); strings and
-        // references default null.
+        // Local constants (literals in the corpus): evaluate against
+        // self, bind as read-only-looking locals.
+        for (parsed.consts) |c| {
+            if (c.const_toks.len == 0) continue;
+            const cv = try self.evalExpr(&frame, c.const_toks);
+            try frame.locals.put(self.arena, c.name, cv);
+        }
+        // Locals default: JADE initialisation — numerics 0, strings
+        // "", Date/Time/TimeStamp now, references null.
         for (parsed.vars) |v| {
             try frame.var_types.put(self.arena, v.name, v.type_name);
             const default: Value = zeroDefault(v.type_name);
@@ -295,15 +305,30 @@ pub const Interp = struct {
     }
 
     fn zeroDefault(type_name: []const u8) Value {
+        // JADE local initialisation: numerics 0; strings ""; Date/
+        // Time/TimeStamp the CURRENT date/time.
+        if (std.mem.eql(u8, type_name, "TimeStamp") or std.mem.eql(u8, type_name, "Date") or
+            std.mem.eql(u8, type_name, "Time"))
+        {
+            return .{ .int = database_mod_wallclock_ms() };
+        }
         if (std.mem.eql(u8, type_name, "Integer") or std.mem.eql(u8, type_name, "Integer64") or
-            std.mem.eql(u8, type_name, "TimeStamp") or std.mem.eql(u8, type_name, "Date") or
-            std.mem.eql(u8, type_name, "Time") or std.mem.eql(u8, type_name, "Real") or
+            std.mem.eql(u8, type_name, "Real") or std.mem.eql(u8, type_name, "Byte") or
             std.mem.startsWith(u8, type_name, "Decimal"))
         {
             return .{ .int = 0 };
         }
         if (std.mem.eql(u8, type_name, "Boolean")) return .{ .boolean = false };
-        return .nil; // strings, references, objects
+        if (std.mem.eql(u8, type_name, "String") or std.mem.eql(u8, type_name, "StringUtf8") or
+            std.mem.eql(u8, type_name, "Character") or std.mem.eql(u8, type_name, "Binary"))
+        {
+            return .{ .text = "" };
+        }
+        return .nil; // references, objects
+    }
+
+    fn database_mod_wallclock_ms() i64 {
+        return wall_clock_millis();
     }
 
     fn findSource(self: *Interp, class_name: []const u8, method_name: []const u8) ?[]const u8 {
@@ -326,10 +351,15 @@ pub const Interp = struct {
     // Body parsing (structure only; tokens parsed per statement)
     // ------------------------------------------------------------------
 
-    const LocalDecl = struct { name: []const u8, type_name: []const u8 };
+    const LocalDecl = struct {
+        name: []const u8,
+        type_name: []const u8,
+        const_toks: []const jtok.Tok = &.{},
+    };
 
     const ParsedBody = struct {
         vars: []LocalDecl = &.{},
+        consts: []LocalDecl = &.{},
         stmts: []Stmt = &.{},
         err: ?[]const u8 = null,
     };
@@ -358,6 +388,28 @@ pub const Interp = struct {
                 !std.mem.eql(u8, lines.items[i], "begin")) : (i += 1)
             {}
         }
+        // Local constants: `constants Name [: Type] = literal; …`
+        var consts: std.ArrayListUnmanaged(LocalDecl) = .empty;
+        if (i < lines.items.len and std.mem.eql(u8, lines.items[i], "constants")) {
+            i += 1;
+            while (i < lines.items.len) : (i += 1) {
+                const ctoks = try jtok.tokenizeLine(alloc, lines.items[i]);
+                // `Name : Type = value;` or `Name = value;`
+                var name: []const u8 = "";
+                var val_toks: []const jtok.Tok = &.{};
+                var ok = false;
+                for (ctoks, 0..) |t, ti| {
+                    if (t.kind == .op and std.mem.eql(u8, t.text, "=") and ti >= 1) {
+                        name = ctoks[0].text;
+                        val_toks = ctoks[ti + 1 ..];
+                        ok = true;
+                        break;
+                    }
+                }
+                if (!ok) break;
+                try consts.append(alloc, .{ .name = name, .type_name = "", .const_toks = val_toks });
+            }
+        }
         var vars: std.ArrayListUnmanaged(LocalDecl) = .empty;
         if (i < lines.items.len and std.mem.eql(u8, lines.items[i], "vars")) {
             i += 1;
@@ -385,7 +437,7 @@ pub const Interp = struct {
         }
         var pos: usize = 0;
         const stmts = try parseStmts(alloc, rest, &pos, 0);
-        return .{ .vars = try vars.toOwnedSlice(alloc), .stmts = stmts };
+        return .{ .vars = try vars.toOwnedSlice(alloc), .consts = try consts.toOwnedSlice(alloc), .stmts = stmts };
     }
 
     /// Parse statements until depth-closing keyword (endif/endwhile/
@@ -651,6 +703,11 @@ pub const Interp = struct {
                 while (try self.evalCond(frame, s.toks)) {
                     try self.execStmts(frame, s.children);
                     if (frame.returning) return;
+                    if (frame.breaking) {
+                        frame.breaking = false;
+                        return;
+                    }
+                    frame.continuing = false;
                     guard += 1;
                     if (guard > 1_000_000) return self.fail("while loop exceeded 1e6 iterations", .{});
                 }
@@ -676,6 +733,38 @@ pub const Interp = struct {
         const t0 = toks[0];
         if (t0.kind != .ident) return self.fail("statement starts with {s}", .{t0.text});
 
+        if (std.mem.eql(u8, t0.text, "write")) {
+            // JADE console output: routed to the host log.
+            const v = try self.evalExpr(frame, toks[1..]);
+            const text: []const u8 = switch (v) {
+                .text => |t| t,
+                .int => |i| std.fmt.allocPrint(self.arena, "{d}", .{i}) catch "",
+                .boolean => |b| if (b) "true" else "false",
+                .nil => "null",
+                else => "(value)",
+            };
+            std.debug.print("[jade write] {s}\n", .{text});
+            return;
+        }
+        if (std.mem.eql(u8, t0.text, "raise")) {
+            const v = try self.evalExpr(frame, toks[1..]);
+            // Raised exception objects carry a message field when they
+            // are Error-shaped; abort loudly either way.
+            if (v == .ref) {
+                if (self.readField(v.ref, "message") catch null) |m| {
+                    if (m == .text) return self.fail("raised exception: {s}", .{m.text});
+                }
+            }
+            return self.fail("raised exception", .{});
+        }
+        if (std.mem.eql(u8, t0.text, "break")) {
+            frame.breaking = true;
+            return;
+        }
+        if (std.mem.eql(u8, t0.text, "continue")) {
+            frame.continuing = true;
+            return;
+        }
         if (std.mem.eql(u8, t0.text, "return")) {
             if (toks.len == 1) {
                 frame.ret = .nil;
@@ -855,11 +944,28 @@ pub const Interp = struct {
 
         if (range_at) |at| {
             const lo = try self.evalExpr(frame, domain[0..at]);
-            const hi = try self.evalExpr(frame, domain[at + 1 ..]);
-            if (lo != .int or hi != .int) return self.fail("foreach range bounds must be integers", .{});
+            // Optional `step <expr>` after the hi bound.
+            var hi_toks = domain[at + 1 ..];
+            var step: i64 = if (down) -1 else 1;
+            var hi_parsed = false;
+            var hi: i64 = 0;
+            var hi_val: Value = .nil;
+            for (hi_toks, 0..) |t, ti| {
+                if (t.kind == .ident and std.mem.eql(u8, t.text, "step")) {
+                    hi_val = try self.evalExpr(frame, hi_toks[0..ti]);
+                    const sv = try self.evalExpr(frame, hi_toks[ti + 1 ..]);
+                    if (sv != .int or sv.int == 0) return self.fail("foreach step must be a non-zero integer", .{});
+                    step = sv.int;
+                    hi_toks = hi_toks[0..0];
+                    hi_parsed = true;
+                    break;
+                }
+            }
+            if (!hi_parsed) hi_val = try self.evalExpr(frame, hi_toks);
+            if (lo != .int or hi_val != .int) return self.fail("foreach range bounds must be integers", .{});
+            hi = hi_val.int;
             var i = lo.int;
-            const stop = hi.int;
-            const step: i64 = if (down) -1 else 1;
+            const stop = hi;
             var guard: usize = 0;
             while (true) {
                 if (down and i < stop) break;
@@ -876,6 +982,11 @@ pub const Interp = struct {
                 }
                 try self.execStmts(frame, s.children);
                 if (frame.returning) return;
+                if (frame.breaking) {
+                    frame.breaking = false;
+                    return;
+                }
+                frame.continuing = false;
                 i += step;
             }
             return;
@@ -893,6 +1004,11 @@ pub const Interp = struct {
                     }
                     try self.execStmts(frame, s.children);
                     if (frame.returning) return;
+                    if (frame.breaking) {
+                        frame.breaking = false;
+                        return;
+                    }
+                    frame.continuing = false;
                 }
             },
             .extent => |cls_name| {
@@ -945,6 +1061,11 @@ pub const Interp = struct {
                     }
                     try self.execStmts(frame, s.children);
                     if (frame.returning) return;
+                    if (frame.breaking) {
+                        frame.breaking = false;
+                        return;
+                    }
+                    frame.continuing = false;
                     i += step;
                 }
             },
@@ -1007,12 +1128,7 @@ pub const Interp = struct {
             std.mem.eql(u8, lhs[1].text, "."))
         {
             const serial = frame.self_serial orelse return self.fail("self is null", .{});
-            var value = try self.evalRhsCreate(frame, rhs);
-            if (compound) |op| {
-                const old = try self.readField(serial, lhs[2].text);
-                value = try self.applyCompound(op, old, value);
-            }
-            try self.writeField(serial, lhs[2].text, value);
+            try self.assignChain(frame, serial, lhs[2..], rhs, compound);
             return;
         }
         if (lhs.len == 1 and lhs[0].kind == .ident) {
@@ -1046,6 +1162,34 @@ pub const Interp = struct {
             return;
         }
         return self.fail("unsupported assignment target", .{});
+    }
+
+    /// `a.b.c := v` — resolve a.b as a reference, write c. `rest`
+    /// alternates name / "." / name…; the last name is the target.
+    fn assignChain(self: *Interp, frame: *Frame, base_serial: u64, rest: []const jtok.Tok, rhs: []const jtok.Tok, compound: ?u8) Error!void {
+        var serial = base_serial;
+        var i: usize = 0;
+        while (i + 2 < rest.len) : (i += 2) {
+            if (!(rest[i].kind == .ident) or !(rest[i + 1].kind == .op and std.mem.eql(u8, rest[i + 1].text, "."))) {
+                return self.fail("unsupported assignment target", .{});
+            }
+            const next = try self.readField(serial, rest[i].text);
+            serial = switch (next) {
+                .ref => |s| s,
+                .nil => return self.fail("null deref writing .{s}", .{rest[i].text}),
+                else => return self.fail("chained write through non-reference", .{}),
+            };
+        }
+        if (i >= rest.len or rest[i].kind != .ident) {
+            return self.fail("unsupported assignment target", .{});
+        }
+        const field = rest[i].text;
+        var value = try self.evalRhsCreate(frame, rhs);
+        if (compound) |op| {
+            const old = try self.readField(serial, field);
+            value = try self.applyCompound(op, old, value);
+        }
+        try self.writeField(serial, field, value);
     }
 
     fn applyCompound(self: *Interp, op: u8, old: Value, delta: Value) Error!Value {
@@ -1434,18 +1578,36 @@ pub const Interp = struct {
         fn mulExpr(self: *ExprParser) Error!Value {
             var left = try self.unary();
             while (self.peek()) |t| {
-                if (t.kind != .op) break;
-                if (!std.mem.eql(u8, t.text, "*") and !std.mem.eql(u8, t.text, "/")) break;
-                const op = t.text;
+                var op: []const u8 = "";
+                if (t.kind == .op and (std.mem.eql(u8, t.text, "*") or std.mem.eql(u8, t.text, "/") or std.mem.eql(u8, t.text, "^"))) {
+                    op = t.text;
+                } else if (t.kind == .ident and (std.mem.eql(u8, t.text, "mod") or std.mem.eql(u8, t.text, "div"))) {
+                    op = t.text;
+                } else break;
                 self.pos += 1;
                 const right = try self.unary();
-                if (left != .int or right != .int) return self.interp.fail("*/ on non-integers", .{});
-                if (op[0] == '/') {
-                    if (right.int == 0) return self.interp.fail("division by zero", .{});
-                    left = .{ .int = @divTrunc(left.int, right.int) };
-                } else {
-                    left = .{ .int = left.int * right.int };
-                }
+                if (left != .int or right != .int) return self.interp.fail("{s} on non-integers", .{op});
+                left = switch (op[0]) {
+                    '*' => .{ .int = left.int * right.int },
+                    '/' => blk: {
+                        if (right.int == 0) return self.interp.fail("division by zero", .{});
+                        break :blk Value{ .int = @divTrunc(left.int, right.int) };
+                    },
+                    '^' => blk: {
+                        if (right.int < 0) return self.interp.fail("negative exponent", .{});
+                        const p = std.math.powi(i64, left.int, right.int) catch return self.interp.fail("exponent overflow", .{});
+                        break :blk Value{ .int = p };
+                    },
+                    'm' => blk: {
+                        if (right.int == 0) return self.interp.fail("mod by zero", .{});
+                        break :blk Value{ .int = @rem(left.int, right.int) };
+                    },
+                    'd' => blk: {
+                        if (right.int == 0) return self.interp.fail("div by zero", .{});
+                        break :blk Value{ .int = @divTrunc(left.int, right.int) };
+                    },
+                    else => unreachable,
+                };
             }
             return left;
         }
@@ -1652,6 +1814,11 @@ pub const Interp = struct {
                         map.findClass(self.interp.host.schema, t.text) != null)
                     {
                         return .{ .text = t.text }; // marker; readOn interprets
+                    }
+                    // Framework enum constants (UUID variants et al.)
+                    // live outside the scm — bare markers.
+                    if (std.mem.startsWith(u8, t.text, "Variant")) {
+                        return .{ .text = t.text };
                     }
                     // JADE builtin exception classes (FatalError et
                     // al.) live outside the scm: an unknown identifier
@@ -1998,7 +2165,7 @@ pub const Interp = struct {
                                 for (cc.attrs) |at| {
                                     if (std.mem.eql(u8, at.name, aname)) {
                                         if (at.size > 0) {
-                                                    return .{ .int = @intCast(at.size) };
+                                            return .{ .int = @intCast(at.size) };
                                         }
                                         return self.fail("attribute {s}.{s} is unsized", .{ cname, aname });
                                     }
@@ -2040,12 +2207,22 @@ pub const Interp = struct {
                     if (findConst(self.host.schema, cls_name, name)) |k| return constToValue(k);
                 }
                 // String receivers that are NOT class markers: scalar
-                // natives (size/length/trim).
+                // natives (size/length/trim) and type casts.
                 if (std.mem.eql(u8, name, "size") or std.mem.eql(u8, name, "length")) {
                     return .{ .int = @intCast(base.text.len) };
                 }
                 if (std.mem.eql(u8, name, "trim")) {
                     return .{ .text = std.mem.trim(u8, base.text, " \t\r\n") };
+                }
+                if (std.mem.eql(u8, name, "String") or std.mem.eql(u8, name, "StringUtf8") or
+                    std.mem.eql(u8, name, "uuidAsString"))
+                {
+                    return base;
+                }
+                if (std.mem.eql(u8, name, "Integer") or std.mem.eql(u8, name, "Integer64")) {
+                    const n = std.fmt.parseInt(i64, std.mem.trim(u8, base.text, " \t"), 10) catch
+                        return self.fail("cannot convert \"{s}\" to Integer", .{base.text});
+                    return .{ .int = n };
                 }
                 return self.fail("no member {s} on string", .{name});
             },
@@ -2225,6 +2402,27 @@ pub const Interp = struct {
                 // (ModelController.firstInstance()).
                 if (recv == .text and (std.mem.eql(u8, name, "firstInstance") or std.mem.eql(u8, name, "lastInstance"))) {
                     return self.readOn(recv, name);
+                }
+                // app.generateUuid(variant) — a v4 UUID string
+                // (36-char, orbkit's uuidV4 shape).
+                if (recv == .text and std.mem.eql(u8, recv.text, "app") and std.mem.eql(u8, name, "generateUuid")) {
+                    var raw: [16]u8 = undefined;
+                    fill_random(&raw);
+                    raw[6] = (raw[6] & 0x0f) | 0x40; // version 4
+                    raw[8] = (raw[8] & 0x3f) | 0x80; // variant
+                    const hex = "0123456789abcdef";
+                    const out = self.arena.alloc(u8, 36) catch return error.OutOfMemory;
+                    var oi: usize = 0;
+                    for (raw, 0..) |b, i| {
+                        if (i == 4 or i == 6 or i == 8 or i == 10) {
+                            out[oi] = '-';
+                            oi += 1;
+                        }
+                        out[oi] = hex[b >> 4];
+                        out[oi + 1] = hex[b & 0xf];
+                        oi += 2;
+                    }
+                    return .{ .text = out };
                 }
                 return self.scalarNative(recv, name, args);
             },
@@ -2434,6 +2632,27 @@ pub const Interp = struct {
             }
             if (std.mem.eql(u8, name, "trim")) {
                 return .{ .text = std.mem.trim(u8, recv.text, " \t\r\n") };
+            }
+            if (std.mem.eql(u8, name, "base64Decode")) {
+                const dec = std.base64.standard.Decoder;
+                const out = self.arena.alloc(u8, dec.calcSizeForSlice(recv.text) catch return self.fail("base64Decode size", .{})) catch return error.OutOfMemory;
+                dec.decode(out, recv.text) catch return self.fail("base64Decode data", .{});
+                return .{ .text = out };
+            }
+            if (std.mem.eql(u8, name, "uuidAsString") or std.mem.eql(u8, name, "StringUtf8") or
+                std.mem.eql(u8, name, "String"))
+            {
+                return recv;
+            }
+            if (std.mem.eql(u8, name, "toLower")) {
+                const out = self.arena.dupe(u8, recv.text) catch return error.OutOfMemory;
+                for (out) |*ch| ch.* = std.ascii.toLower(ch.*);
+                return .{ .text = out };
+            }
+            if (std.mem.eql(u8, name, "toUpper")) {
+                const out = self.arena.dupe(u8, recv.text) catch return error.OutOfMemory;
+                for (out) |*ch| ch.* = std.ascii.toUpper(ch.*);
+                return .{ .text = out };
             }
             if (std.mem.eql(u8, name, "toInteger")) {
                 const v = std.fmt.parseInt(i64, recv.text, 10) catch
