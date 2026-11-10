@@ -2384,6 +2384,9 @@ pub const Transaction = struct {
         const r = try staging.resolveSerial(self, serial);
         const desc = self.db.registry.dynamicPropertyFor(r.class_id, property_id) orelse return error.NotFound;
         const view = (try codec.readProperty(r.payload, property_id)) orelse return null;
+        // An explicit .null splice (interpreter-cleared reference) is
+        // an absent value, not corruption.
+        if (view.tag == .null) return null;
         return try decodeDynamicValue(desc.kind, view, self.arena());
     }
 

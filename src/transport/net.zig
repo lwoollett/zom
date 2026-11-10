@@ -189,6 +189,14 @@ pub const Conn = struct {
         }
     }
 
+    /// Receive whatever is available (one recv call) into `buf`;
+    /// 0 means the peer closed.
+    pub fn recvPart(self: Conn, buf: []u8) Error!usize {
+        const n = c.recv(self.fd, buf.ptr, buf.len, 0);
+        if (n <= 0) return error.Closed;
+        return @intCast(n);
+    }
+
     /// Receive exactly `buf.len` bytes.
     pub fn recvAll(self: Conn, buf: []u8) Error!void {
         var got: usize = 0;

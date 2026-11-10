@@ -18,6 +18,7 @@
 const std = @import("std");
 const Io = std.Io;
 const zom = @import("zom");
+const serve_mod = @import("serve.zig");
 
 const usage =
     \\usage: zom-jizz <schema.scm> [--db <path>] [--exec "cmd; cmd; ..."]
@@ -87,6 +88,8 @@ pub fn main(init: std.process.Init) !void {
     const scm_path = args[0];
     var db_path: []const u8 = "jizz.db";
     var exec_script: ?[]const u8 = null;
+    var serve_dir: ?[]const u8 = null;
+    var serve_port: u16 = 8123;
     var i: usize = 1;
     while (i < nargs) : (i += 1) {
         if (std.mem.eql(u8, args[i], "--db") and i + 1 < nargs) {
@@ -95,17 +98,23 @@ pub fn main(init: std.process.Init) !void {
         } else if (std.mem.eql(u8, args[i], "--exec") and i + 1 < nargs) {
             i += 1;
             exec_script = args[i];
+        } else if (std.mem.eql(u8, args[i], "--serve") and i + 1 < nargs) {
+            i += 1;
+            serve_dir = args[i];
+        } else if (std.mem.eql(u8, args[i], "--port") and i + 1 < nargs) {
+            i += 1;
+            serve_port = std.fmt.parseInt(u16, args[i], 10) catch 8123;
         }
     }
 
-    // Parse + load the schema.
+    // Parse + load the schema (serve mode registers the web layer).
     const src = try std.Io.Dir.cwd().readFileAlloc(io, scm_path, arena, Io.Limit.limited(64 << 20));
     const schema = zom.scm.parse.parse(arena, scm_path, src) catch {
         try err_out.print("jizz: parse failed: {s}\n", .{zom.scm.parse.last_error});
         try err_out.flush();
         return error.ParseFailed;
     };
-    const loaded = try zom.scm.load.load(arena, &schema);
+    const loaded = try zom.scm.load.loadOptions(arena, &schema, .{ .include_web = serve_dir != null });
 
     const db_path_z = try std.fmt.allocPrintSentinel(arena, "{s}", .{db_path}, 0);
     const db = zom.Database.open(init.gpa, db_path_z, .{}) catch |e| {
@@ -149,6 +158,42 @@ pub fn main(init: std.process.Init) !void {
             shell.root_serial = existing[0];
             try out.print("root serial={d}\n", .{shell.root_serial});
         }
+    }
+
+    if (serve_dir) |dir| {
+        // Stage 3: serve the app over HTTP (routes from the scm IR,
+        // templates from the app dir, sessions via cookie).
+        var server = try serve_mod.Server.open(init.gpa, io, db, &schema, loaded.classes, loaded.controller, schema.routes, dir, serve_port);
+        if (server.by_name.get("Root")) |rc| {
+            const vt = db.registry.classFor(rc).?;
+            std.debug.print("jizz serve: Root class {d}: {d} props, {d} colls, {d} rels\n", .{ rc, db.registry.dynamicPropertiesOf(rc).len, vt.collection_props.len, vt.rels.len });
+        }
+        // Pre-create the Root so firstInstance resolves.
+        var session0 = db.session();
+        defer session0.deinit();
+        {
+            var tx0 = try session0.begin(.read_write);
+            defer tx0.deinit();
+            if (server.by_name.get("Root")) |root_class| {
+                const existing = try tx0.allInstancesRaw(root_class, arena);
+                if (existing.len == 0) {
+                    _ = try tx0.createRaw(root_class, 1, "");
+                }
+            }
+            const result = try tx0.commit();
+            if (result != .committed) return error.RootCommitFailed;
+        }
+        // Cache the root serial for template evaluation.
+        {
+            var tx1 = try session0.begin(.read_only);
+            defer tx1.deinit();
+            if (server.by_name.get("Root")) |root_class| {
+                const existing = try tx1.allInstancesRaw(root_class, arena);
+                if (existing.len > 0) server.cached_root = existing[0];
+            }
+        }
+        try server.run();
+        return;
     }
 
     if (exec_script) |script| {
@@ -263,6 +308,7 @@ fn runCommand(sh: *Shell, cmd: []const u8) !bool {
             .extent => |v| try out.print("<instances {s}>", .{v}),
             .range => |v| try out.print("<range {d}..{d}>", .{ v.lo, v.hi }),
             .seq => |v| try out.print("<seq {s}>", .{v.prop_name}),
+            .iterator => try out.print("<iterator>", .{}),
         }
         try out.print("\n", .{});
         return false;
