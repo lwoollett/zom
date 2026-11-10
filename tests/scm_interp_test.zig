@@ -471,3 +471,654 @@ test "ir merge: stub from first schema loses to full definition in second" {
     const c = try zom.scm.parse.parse(arena, "b.scm", b_src);
     try std.testing.expectError(error.DomainClassCollision, zom.scm.ir.merge(arena, c, c));
 }
+
+// ---------------------------------------------------------------------
+// Stage 5C — token-stream statement parser (src/scm/stmt.zig).
+//
+// Parser-level tests pin the statement tree and the loud closer
+// errors; execution-level tests drive the closer-family shapes through
+// runMethod against a real schema (the elseif-chain else-body bug
+// family the line-oriented parser could never fully kill).
+// ---------------------------------------------------------------------
+
+fn parseOk(arena: std.mem.Allocator, body: []const u8) !zom.scm.interp.ParsedBody {
+    return zom.scm.interp.parseBody(arena, body);
+}
+
+fn expectClean(parsed: zom.scm.interp.ParsedBody) !void {
+    try std.testing.expectEqualStrings("", parsed.err orelse "");
+}
+
+fn lastTokText(stmt: anytype) []const u8 {
+    return stmt.toks[stmt.toks.len - 1].text;
+}
+
+// The body-grammar fixture: exercises the closer family through the
+// REAL execution path (parseBody runs per runMethod call).
+const stmt_fixture_src =
+    \\jadeVersionNumber "25.0.01";
+    \\schemaDefinition
+    \\StmtSchema subschemaOf RootSchema completeDefinition;
+    \\localeDefinitions
+    \\    5129 "English (New Zealand)" schemaDefaultLocale;
+    \\typeHeaders
+    \\    StmtSchema subclassOf RootSchemaApp transient, sharedTransientAllowed, transientAllowed, subclassTransientAllowed, subclassSharedTransientAllowed;
+    \\    Bricks subclassOf Object;
+    \\    Brick subclassOf Bricks;
+    \\typeDefinitions
+    \\    RootSchemaApp completeDefinition
+    \\    (
+    \\    )
+    \\    StmtSchema completeDefinition
+    \\    (
+    \\    )
+    \\    Bricks completeDefinition
+    \\    (
+    \\    )
+    \\    Brick completeDefinition
+    \\    (
+    \\    attributeDefinitions
+    \\        label:                          StringUtf8;
+    \\        score:                          Integer;
+    \\    jadeMethodDefinitions
+    \\        classify2(
+    \\            n: Integer): StringUtf8;
+    \\        chainElse(
+    \\            n: Integer): StringUtf8;
+    \\        multiLine(
+    \\            a: Integer; b: Integer): Boolean;
+    \\        sharedLine(): Integer;
+    \\        inlineDefault(
+    \\            k: Integer): StringUtf8;
+    \\    )
+    \\typeSources
+    \\    Brick (
+    \\jadeMethodSources
+    \\classify2
+    \\{
+    \\classify2(n: Integer): StringUtf8;
+    \\
+    \\vars
+    \\    out: StringUtf8;
+    \\
+    \\begin
+    \\    if n < 0 then
+    \\        out := "neg";
+    \\    elseif n = 0 then
+    \\        out := "zero";
+    \\    else
+    \\        if n < 10 then
+    \\            out := "small";
+    \\        else
+    \\            out := "large";
+    \\        endif;
+    \\    endif;
+    \\    return out;
+    \\end;
+    \\}
+    \\chainElse
+    \\{
+    \\chainElse(n: Integer): StringUtf8;
+    \\
+    \\begin
+    \\    if n = 1 then
+    \\        return "one";
+    \\    elseif n = 2 then
+    \\        return "two";
+    \\    else
+    \\        if n = 3 then
+    \\            return "three-nested";
+    \\        else
+    \\            return "other-nested";
+    \\        endif;
+    \\    endif;
+    \\end;
+    \\}
+    \\multiLine
+    \\{
+    \\multiLine(a: Integer; b: Integer): Boolean;
+    \\
+    \\vars
+    \\
+    \\begin
+    \\    if a > 0
+    \\    and b > 0
+    \\    then
+    \\        return true;
+    \\    endif;
+    \\    return false;
+    \\end;
+    \\}
+    \\sharedLine
+    \\{
+    \\sharedLine(): Integer;
+    \\
+    \\vars
+    \\    x: Integer;
+    \\    y: Integer;
+    \\
+    \\begin
+    \\    x := 1; y := 2;
+    \\    x += y; y += x;
+    \\    return x + y;
+    \\end;
+    \\}
+    \\inlineDefault
+    \\{
+    \\inlineDefault(k: Integer): StringUtf8;
+    \\
+    \\begin
+    \\    switch k do
+    \\        case 1: return "first";
+    \\        case 2:
+    \\            return "second";
+    \\        default: return "dflt";
+    \\    endswitch;
+    \\end;
+    \\}
+    \\)
+;
+
+// Bodies that must FAIL LOUD at parse time (dangling / mismatched
+// closers) — loadable (body structure is checked per runMethod), then
+// loud InterpFailed with `line N:` context.
+const stmt_broken_src =
+    \\jadeVersionNumber "25.0.01";
+    \\schemaDefinition
+    \\StmtSchema subschemaOf RootSchema completeDefinition;
+    \\localeDefinitions
+    \\    5129 "English (New Zealand)" schemaDefaultLocale;
+    \\typeHeaders
+    \\    StmtSchema subclassOf RootSchemaApp transient, sharedTransientAllowed, transientAllowed, subclassSharedTransientAllowed, subclassTransientAllowed;
+    \\    Bricks subclassOf Object;
+    \\    Brick subclassOf Bricks;
+    \\typeDefinitions
+    \\    RootSchemaApp completeDefinition
+    \\    (
+    \\    )
+    \\    StmtSchema completeDefinition
+    \\    (
+    \\    )
+    \\    Bricks completeDefinition
+    \\    (
+    \\    )
+    \\    Brick completeDefinition
+    \\    (
+    \\    jadeMethodDefinitions
+    \\        wrongCloser(): Integer;
+    \\        missingCloser(): Integer;
+    \\    )
+    \\typeSources
+    \\    Brick (
+    \\jadeMethodSources
+    \\wrongCloser
+    \\{
+    \\wrongCloser(): Integer;
+    \\
+    \\vars
+    \\    x: Integer;
+    \\
+    \\begin
+    \\    while true do
+    \\        x := 1;
+    \\    endif;
+    \\end;
+    \\}
+    \\missingCloser
+    \\{
+    \\missingCloser(): Integer;
+    \\
+    \\vars
+    \\    x: Integer;
+    \\
+    \\begin
+    \\    if true then
+    \\        x := 1;
+    \\end;
+    \\}
+    \\)
+;
+
+fn openStmtSchema(
+    arena: std.mem.Allocator,
+    tdb: *TestDb,
+    src: []const u8,
+) !struct { db: *zom.Database, classes: []zom.DynamicClassDesc, schema: zom.scm.ir.Schema } {
+    var schema = try zom.scm.parse.parse(arena, "stmt.scm", src);
+    const loaded = try zom.scm.load.load(arena, &schema);
+    const db = try zom.Database.open(std.testing.allocator, tdb.path, .{ .event_log = .off });
+    errdefer db.close();
+    for (loaded.classes) |desc| {
+        try db.registerDynamicClass(desc);
+    }
+    return .{ .db = db, .classes = loaded.classes, .schema = schema };
+}
+
+fn brickSerial(tx: *zom.Transaction, classes: []const zom.DynamicClassDesc) !u64 {
+    var brick_class: u64 = 0;
+    for (classes) |c| {
+        if (std.mem.eql(u8, c.name, "Brick")) brick_class = c.class_id;
+    }
+    const created = try tx.createRaw(brick_class, 1, "");
+    return created.serial;
+}
+
+test "stmt parser: `;`-separated statements and statements sharing a line" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    const parsed = try parseOk(a,
+        \\m();
+        \\vars
+        \\    x: Integer;
+        \\    y: Integer;
+        \\begin
+        \\    x := 1; y := 2;
+        \\    x += y ;
+        \\end;
+    );
+    try expectClean(parsed);
+    try std.testing.expectEqual(@as(usize, 2), parsed.vars.len);
+    try std.testing.expectEqual(@as(usize, 3), parsed.stmts.len);
+    try std.testing.expect(parsed.stmts[0].kind == .plain);
+    // `x := 1; y := 2;` — the first statement stops at its own `;`.
+    try std.testing.expectEqualStrings("x", parsed.stmts[0].toks[0].text);
+    try std.testing.expectEqualStrings(";", lastTokText(parsed.stmts[0]));
+    try std.testing.expectEqualStrings("y", parsed.stmts[1].toks[0].text);
+    // `x += y ;` — the third statement, one per `;`.
+    try std.testing.expectEqualStrings("x", parsed.stmts[2].toks[0].text);
+    try std.testing.expectEqualStrings("+=", parsed.stmts[2].toks[1].text);
+}
+
+test "stmt parser: elseif chain nests; else body stays attached" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    const parsed = try parseOk(a,
+        \\m();
+        \\begin
+        \\    if a = 1 then
+        \\        x := 1;
+        \\    elseif a = 2 then
+        \\        x := 2;
+        \\    elseif a = 3 then
+        \\        x := 3;
+        \\    else
+        \\        x := 4;
+        \\    endif;
+        \\    y := 9;
+        \\end;
+    );
+    try expectClean(parsed);
+    try std.testing.expectEqual(@as(usize, 2), parsed.stmts.len);
+    const top = parsed.stmts[0];
+    try std.testing.expect(top.kind == .if_blk);
+    try std.testing.expectEqual(@as(usize, 1), top.children.len);
+    // Two elseif levels nest into else_children; the else body lands
+    // on the LAST chain node and nothing eats it.
+    const lvl1 = top.else_children[0];
+    const lvl2 = lvl1.else_children[0];
+    try std.testing.expectEqualStrings("2", lvl1.toks[3].text);
+    try std.testing.expectEqualStrings("3", lvl2.toks[3].text);
+    try std.testing.expectEqual(@as(usize, 1), lvl2.else_children.len);
+    try std.testing.expectEqualStrings("x", lvl2.else_children[0].toks[0].text);
+    try std.testing.expectEqualStrings("4", lvl2.else_children[0].toks[2].text);
+    try std.testing.expectEqual(@as(usize, 0), lvl2.else_children[0].else_children.len);
+    // Post-chain statement survives the chain.
+    try std.testing.expectEqualStrings("y", parsed.stmts[1].toks[0].text);
+    try std.testing.expectEqualStrings("9", parsed.stmts[1].toks[2].text);
+}
+
+test "stmt parser: multi-line conditions and inline-then" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    const parsed = try parseOk(a,
+        \\m();
+        \\begin
+        \\    if self.a.type = Content.TypeMovie
+        \\    and self.status <> self.StatusFinished
+        \\    then
+        \\        x := 1;
+        \\    endif;
+        \\    if b then return 7; endif;
+        \\end;
+    );
+    try expectClean(parsed);
+    try std.testing.expectEqual(@as(usize, 2), parsed.stmts.len);
+    // Condition spans three lines: tokens run to `then` regardless.
+    const cond = parsed.stmts[0].toks;
+    try std.testing.expectEqualStrings("then", cond[cond.len - 1].text);
+    try std.testing.expectEqualStrings("self", cond[1].text);
+    try std.testing.expectEqual(@as(usize, 1), parsed.stmts[0].children.len);
+    // Inline statement after `then`, `endif;` on the same line.
+    try std.testing.expectEqualStrings("return", parsed.stmts[1].children[0].toks[0].text);
+}
+
+test "stmt parser: switch with inline statements and inline default" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    const parsed = try parseOk(a,
+        \\m();
+        \\begin
+        \\    switch self.rank do
+        \\        case 1:  f := "A";
+        \\        case (Clubs):
+        \\            f := "black";
+        \\        default: return "";
+        \\    endswitch;
+        \\end;
+    );
+    try expectClean(parsed);
+    const sw = parsed.stmts[0];
+    try std.testing.expect(sw.kind == .switch_blk);
+    try std.testing.expectEqual(@as(usize, 3), sw.cases.len);
+    try std.testing.expect(!sw.cases[0].is_default);
+    try std.testing.expectEqualStrings("1", sw.cases[0].label[0].text);
+    try std.testing.expect(sw.cases[0].inline_stmt != null);
+    try std.testing.expectEqualStrings("f", sw.cases[0].inline_stmt.?.toks[0].text);
+    try std.testing.expectEqual(@as(usize, 1), sw.cases[1].body.len);
+    try std.testing.expect(sw.cases[1].inline_stmt == null);
+    try std.testing.expect(sw.cases[2].is_default);
+    try std.testing.expectEqualStrings("return", sw.cases[2].inline_stmt.?.toks[0].text);
+}
+
+test "stmt parser: dangling closers fail loud with line context" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    // endif where endwhile belongs.
+    const w = try parseOk(a,
+        \\m();
+        \\begin
+        \\    while c do
+        \\        x := 1;
+        \\    endif;
+        \\end;
+    );
+    try std.testing.expect(w.err != null);
+    try std.testing.expect(std.mem.indexOf(u8, w.err.?, "line 5") != null);
+
+    // `end` trying to eat an if closer.
+    const g = try parseOk(a,
+        \\m();
+        \\begin
+        \\    if c then
+        \\        x := 1;
+        \\    end;
+        \\end;
+    );
+    try std.testing.expect(g.err != null);
+    try std.testing.expect(std.mem.indexOf(u8, g.err.?, "line 5") != null);
+
+    // elseif after else.
+    const e = try parseOk(a,
+        \\m();
+        \\begin
+        \\    if c then
+        \\        x := 1;
+        \\    else
+        \\        x := 2;
+        \\    elseif d then
+        \\        x := 3;
+        \\    endif;
+        \\end;
+    );
+    try std.testing.expect(e.err != null);
+
+    // Unterminated if body: the stray `end` is reported as a closer
+    // mismatch (typed closers — never silently eaten).
+    const u = try parseOk(a,
+        \\m();
+        \\begin
+        \\    if c then
+        \\        x := 1;
+        \\end;
+    );
+    try std.testing.expect(u.err != null);
+    try std.testing.expect(std.mem.indexOf(u8, u.err.?, "unexpected `end`") != null);
+    try std.testing.expect(std.mem.indexOf(u8, u.err.?, "line 5") != null);
+
+    // Statements after the method's final end are loud now (the line
+    // parser silently dropped them).
+    const t = try parseOk(a,
+        \\m();
+        \\begin
+        \\    x := 1;
+        \\end;
+        \\    y := 2;
+    );
+    try std.testing.expect(t.err != null);
+    try std.testing.expect(std.mem.indexOf(u8, t.err.?, "final `end`") != null);
+
+    // Stray closer at top level.
+    const s = try parseOk(a,
+        \\m();
+        \\begin
+        \\    x := 1;
+        \\end;
+        \\endif;
+    );
+    try std.testing.expect(s.err != null);
+}
+
+test "stmt parser: epilog/prolog markers keep following statements" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    const parsed = try parseOk(a,
+        \\m();
+        \\vars
+        \\    t: Integer;
+        \\begin
+        \\    t := 1;
+        \\epilog
+        \\    delete t;
+        \\end;
+    );
+    try expectClean(parsed);
+    // t := 1 | epilog marker | delete t
+    try std.testing.expectEqual(@as(usize, 3), parsed.stmts.len);
+    try std.testing.expectEqualStrings("epilog", parsed.stmts[1].toks[0].text);
+    try std.testing.expectEqualStrings("delete", parsed.stmts[2].toks[0].text);
+}
+
+test "stmt parser: header sections — signature, constants, vars, epilog skip" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    const parsed = try parseOk(a,
+        \\init(
+        \\    setId: StringUtf8;
+        \\    setScore: Integer) updating;
+        \\epilog
+        \\    Orb@neverExecuted(1);
+        \\constants
+        \\    Root = "C:\\dir\\";
+        \\    BandLow: Integer = 10;
+        \\vars
+        \\    i: Integer;
+        \\begin
+        \\    i := BandLow;
+        \\end;
+    );
+    try expectClean(parsed);
+    try std.testing.expectEqual(@as(usize, 2), parsed.consts.len);
+    try std.testing.expectEqualStrings("Root", parsed.consts[0].name);
+    try std.testing.expectEqualStrings("BandLow", parsed.consts[1].name);
+    try std.testing.expectEqual(@as(usize, 1), parsed.consts[1].const_toks.len);
+    try std.testing.expectEqualStrings("10", parsed.consts[1].const_toks[0].text);
+    try std.testing.expectEqual(@as(usize, 1), parsed.vars.len);
+    try std.testing.expectEqualStrings("Integer", parsed.vars[0].type_name);
+    try std.testing.expectEqual(@as(usize, 1), parsed.stmts.len);
+}
+
+test "stmt parser: block comments, trailing line comments, odd whitespace" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    const parsed = try parseOk(a,
+        \\m();
+        \\begin
+        \\    /* section comment
+        \\       spanning lines */
+        \\    x := 1; // trailing comment
+        \\    if  self.a = b   then
+        \\        x := 2;
+        \\    endif;
+        \\end;
+    );
+    try expectClean(parsed);
+    try std.testing.expectEqual(@as(usize, 2), parsed.stmts.len);
+    try std.testing.expectEqualStrings("x", parsed.stmts[0].toks[0].text);
+}
+
+test "stmt parser: missing semicolons before closers still parse" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    const parsed = try parseOk(a,
+        \\m();
+        \\begin
+        \\    if c then
+        \\        x := 1
+        \\    endif;
+        \\    while d do
+        \\        y := 2
+        \\    endwhile
+        \\end;
+    );
+    try expectClean(parsed);
+    try std.testing.expectEqual(@as(usize, 2), parsed.stmts.len);
+}
+
+test "stmt parser: `on Exception do … global;` stays one plain statement" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    const parsed = try parseOk(a,
+        \\m();
+        \\begin
+        \\    on Exception do exHandler(exception) global;
+        \\    x := 1;
+        \\end;
+    );
+    try expectClean(parsed);
+    try std.testing.expectEqual(@as(usize, 2), parsed.stmts.len);
+    try std.testing.expectEqualStrings("on", parsed.stmts[0].toks[0].text);
+    try std.testing.expectEqualStrings("global", parsed.stmts[0].toks[parsed.stmts[0].toks.len - 2].text);
+    try std.testing.expectEqualStrings("x", parsed.stmts[1].toks[0].text);
+}
+
+test "interp: closer-family bodies execute — nested if in else, chain, shared lines, inline default" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var tdb = try TestDb.init();
+    defer tdb.deinit();
+    const env = try openStmtSchema(arena, &tdb, stmt_fixture_src);
+    defer env.db.close();
+
+    var session = env.db.session();
+    defer session.deinit();
+    var tx = try session.begin(.read_write);
+    defer tx.deinit();
+
+    var host = try zom.scm.interp.Host.init(arena, env.db, &tx, &env.schema, env.classes);
+    var interp = zom.scm.interp.Interp{ .arena = arena, .host = &host };
+    const serial = try brickSerial(&tx, env.classes);
+
+    // Four-branch chain whose ELSE body holds a whole nested if/endif.
+    const cases = [_]struct { n: i64, want: []const u8 }{
+        .{ .n = -5, .want = "neg" },
+        .{ .n = 0, .want = "zero" },
+        .{ .n = 5, .want = "small" },
+        .{ .n = 500, .want = "large" },
+    };
+    for (cases) |c| {
+        const v = try interp.runMethod("Brick", "classify2", serial, &.{.{ .name = "n", .value = .{ .int = c.n } }});
+        try std.testing.expectEqualStrings(c.want, v.text);
+    }
+
+    // Chain whose else body RETURNS from the nested branches.
+    const nested = [_]struct { n: i64, want: []const u8 }{
+        .{ .n = 1, .want = "one" },
+        .{ .n = 2, .want = "two" },
+        .{ .n = 3, .want = "three-nested" },
+        .{ .n = 7, .want = "other-nested" },
+    };
+    for (nested) |c| {
+        const v = try interp.runMethod("Brick", "chainElse", serial, &.{.{ .name = "n", .value = .{ .int = c.n } }});
+        try std.testing.expectEqualStrings(c.want, v.text);
+    }
+
+    // Multi-line condition (and-continuation across three lines).
+    const v = try interp.runMethod("Brick", "multiLine", serial, &.{
+        .{ .name = "a", .value = .{ .int = 2 } },
+        .{ .name = "b", .value = .{ .int = 3 } },
+    });
+    try std.testing.expectEqual(true, v.boolean);
+    const v2 = try interp.runMethod("Brick", "multiLine", serial, &.{
+        .{ .name = "a", .value = .{ .int = -1 } },
+        .{ .name = "b", .value = .{ .int = 3 } },
+    });
+    try std.testing.expectEqual(false, v2.boolean);
+
+    // Two statements per line, compound ops included: 1+2=3, then 2+3=5,
+    // return 3+5=8.
+    const v3 = try interp.runMethod("Brick", "sharedLine", serial, &.{});
+    try std.testing.expectEqual(@as(i64, 8), v3.int);
+
+    // Inline statements on case/default lines.
+    try std.testing.expectEqualStrings("first", (try interp.runMethod("Brick", "inlineDefault", serial, &.{.{ .name = "k", .value = .{ .int = 1 } }})).text);
+    try std.testing.expectEqualStrings("second", (try interp.runMethod("Brick", "inlineDefault", serial, &.{.{ .name = "k", .value = .{ .int = 2 } }})).text);
+    try std.testing.expectEqualStrings("dflt", (try interp.runMethod("Brick", "inlineDefault", serial, &.{.{ .name = "k", .value = .{ .int = 9 } }})).text);
+
+    const result = try tx.commit();
+    try std.testing.expect(result == .committed);
+}
+
+test "interp: dangling closers fail LOUD with line context, never silently misparse" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var tdb = try TestDb.init();
+    defer tdb.deinit();
+    const env = try openStmtSchema(arena, &tdb, stmt_broken_src);
+    defer env.db.close();
+
+    var session = env.db.session();
+    defer session.deinit();
+    var tx = try session.begin(.read_write);
+    defer tx.deinit();
+
+    var host = try zom.scm.interp.Host.init(arena, env.db, &tx, &env.schema, env.classes);
+    var interp = zom.scm.interp.Interp{ .arena = arena, .host = &host };
+    const serial = try brickSerial(&tx, env.classes);
+
+    // while body closed by endif — the error carries the closer's line
+    // (body-relative; the parser-level suite pins exact numbers).
+    const r1 = interp.runMethod("Brick", "wrongCloser", serial, &.{});
+    try std.testing.expectError(error.InterpFailed, r1);
+    try std.testing.expect(std.mem.indexOf(u8, interp.err orelse "", "endif") != null);
+    try std.testing.expect(std.mem.indexOf(u8, interp.err orelse "", "line ") != null);
+
+    // if body runs into the method's `end` without endif — a closer
+    // mismatch, reported loud (the line parser ate it silently).
+    const r2 = interp.runMethod("Brick", "missingCloser", serial, &.{});
+    try std.testing.expectError(error.InterpFailed, r2);
+    try std.testing.expect(std.mem.indexOf(u8, interp.err orelse "", "unexpected `end`") != null);
+}
