@@ -108,12 +108,28 @@ pub fn main(init: std.process.Init) !void {
     }
 
     // Parse + load the schema (serve mode registers the web layer).
+    // Multiple .scm positional paths MERGE (the converter's emit rule:
+    // the first schema dominates on clashes).
     const src = try std.Io.Dir.cwd().readFileAlloc(io, scm_path, arena, Io.Limit.limited(64 << 20));
-    const schema = zom.scm.parse.parse(arena, scm_path, src) catch {
+    var schema = zom.scm.parse.parse(arena, scm_path, src) catch {
         try err_out.print("jizz: parse failed: {s}\n", .{zom.scm.parse.last_error});
         try err_out.flush();
         return error.ParseFailed;
     };
+    {
+        var mi: usize = 1;
+        while (mi < nargs) : (mi += 1) {
+            if (std.mem.endsWith(u8, args[mi], ".scm")) {
+                const msrc = std.Io.Dir.cwd().readFileAlloc(io, args[mi], arena, Io.Limit.limited(64 << 20)) catch continue;
+                const more = zom.scm.parse.parse(arena, args[mi], msrc) catch {
+                    try err_out.print("jizz: parse failed: {s}\n", .{zom.scm.parse.last_error});
+                    try err_out.flush();
+                    return error.ParseFailed;
+                };
+                schema = try zom.scm.ir.merge(arena, schema, more);
+            }
+        }
+    }
     const loaded = try zom.scm.load.loadOptions(arena, &schema, .{ .include_web = serve_dir != null });
 
     const db_path_z = try std.fmt.allocPrintSentinel(arena, "{s}", .{db_path}, 0);

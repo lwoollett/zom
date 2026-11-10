@@ -1145,6 +1145,14 @@ pub const Interp = struct {
                 try frame.locals.put(self.arena, name, value);
                 return;
             }
+            // Implicit self: JADE allows assigning this class's own
+            // fields without the `self.` qualifier.
+            if (frame.self_serial) |s| {
+                if (self.selfHasField(s, name)) {
+                    try self.assignChain(frame, s, lhs, rhs, compound);
+                    return;
+                }
+            }
             return self.fail("assignment to undeclared variable {s}", .{name});
         }
         if (lhs.len == 3 and lhs[1].kind == .op and std.mem.eql(u8, lhs[1].text, ".")) {
@@ -1306,6 +1314,11 @@ pub const Interp = struct {
             const view = (codec.readProperty(raw.payload, rel.property_id) catch null) orelse return .nil;
             if (view.tag != .reference or view.value.len != 24) return .nil;
             return .{ .ref = std.mem.readInt(u64, view.value[16..24], .little) };
+        }
+        // JADE runtime type check: `x.class` = the class NAME (subtype
+        // checks use .isKindOf in JADE; the corpus compares markers).
+        if (std.mem.eql(u8, name, "class")) {
+            return .{ .text = self.host.id_to_name.get(cid) orelse "?" };
         }
         // Orb object identity: the serial as text (stable across
         // renders — the SSE diff key).
@@ -1921,6 +1934,20 @@ pub const Interp = struct {
         return v;
     }
 
+    /// True when ANY class in the schema declares a reference named
+    /// `name` whose target is the controller class (app-singleton
+    /// member resolution).
+    fn namesControllerRef(self: *Interp, name: []const u8) bool {
+        for (self.host.schema.classes) |*c| {
+            for (c.refs) |r| {
+                if (std.mem.eql(u8, r.name, name) and std.mem.eql(u8, r.target, self.host.controller)) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
     /// True when `name` is a method on the object's IR class chain
     /// (bare-call support for template directives).
     fn bareMethodOnSelf(self: *Interp, serial: u64, name: []const u8) bool {
@@ -2204,8 +2231,11 @@ pub const Interp = struct {
                 // Root (the controller singleton); other members pass
                 // through as markers for host dispatch (controllerView).
                 if (std.mem.eql(u8, cls_name, "app")) {
-                    if ((std.mem.eql(u8, name, "modelController") or std.mem.eql(u8, name, "controller") or
-                        std.mem.eql(u8, name, "myController")) and self.host.root_serial != 0)
+                    // Any app member that REFERENCES the controller
+                    // class (modelController, jadeStudioRootObj, …)
+                    // resolves to the Root singleton.
+                    if (self.host.root_serial != 0 and self.host.controller.len > 0 and
+                        self.namesControllerRef(name))
                     {
                         return .{ .ref = self.host.root_serial };
                     }
@@ -2608,7 +2638,21 @@ pub const Interp = struct {
         }
         if (std.mem.eql(u8, method, "view")) {
             if (args.len != 1 or args[0] != .ref) return self.fail("Orb@view(vc)", .{});
-            return self.readField(args[0].ref, "view");
+            // AnyList-shaped VCs carry `view`; JVSummit-shaped VCs use
+            // orbContent()/content with an orbFull() full-page method.
+            if (self.readField(args[0].ref, "view") catch null) |v| {
+                if (v != .nil) return v;
+            }
+            // The probe above failed loudly into `err` — clear it so a
+            // REAL later failure reports itself, not the probe.
+            self.err = null;
+            const cname = self.classNameOf(args[0].ref) catch "";
+            if (map.findClass(self.host.schema, cname)) |cls| {
+                if (self.findMethodOn(cls, "orbFull") != null) {
+                    return self.callOn(args[0], "orbFull", &.{});
+                }
+            }
+            return self.readField(args[0].ref, "content");
         }
         if (std.mem.eql(u8, method, "redirect")) {
             if (args.len != 1 or args[0] != .text) return self.fail("Orb@redirect(url)", .{});

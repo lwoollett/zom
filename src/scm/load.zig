@@ -472,12 +472,14 @@ fn webClassDesc(alloc: std.mem.Allocator, a: *map.Analysis, c: *const ir.Class, 
                 .key_kind = .sequence,
             });
             try a.decisions.add(alloc, c.name, "owned seq (web)", try std.fmt.allocPrint(alloc, "{s}.{s} → untyped collection property", .{ c.name, r.name }));
-        } else if (role == .domain or role == .transient) {
-            // Peer reference to a domain or registered transient class
-            // (route → user, route → error holder).
+        } else if (role == .domain or role == .transient or role == .route or
+            role == .web or (role == .controller and !std.mem.eql(u8, r.target, a.controller)))
+        {
+            // Peer reference to any registered class (route → user,
+            // route → error holder, viewcontroller → current route).
             try props.append(alloc, .{
                 .class_id = cid,
-                .property_id = try propIdOf(alloc, c.name, r.name),
+                .property_id = try propIdOf(alloc, effective_name, r.name),
                 .name = r.name,
                 .kind = .reference,
                 .optional = true,

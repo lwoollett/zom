@@ -83,6 +83,30 @@ pub const Server = struct {
             const text = std.Io.Dir.cwd().readFileAlloc(io, path, alloc, .limited(4 << 20)) catch continue;
             try self.templates.put(alloc, stem, text);
         }
+
+        // The schema's addHtmlTemplate table is AUTHORITATIVE for
+        // names (bind targets use `album-list-page`, not file stems).
+        // `Root & "forms\\login.html"` → <dir>/forms/login.html.
+        for (self.schema.templates) |t| {
+            var rel: ?[]const u8 = null;
+            var rest = t.path;
+            if (std.mem.indexOf(u8, rest, "\"")) |q0| {
+                const after = rest[q0 + 1 ..];
+                if (std.mem.indexOf(u8, after, "\"")) |q1| rel = after[0..q1];
+            }
+            const r = rel orelse continue;
+            var norm_buf: [512]u8 = undefined;
+            if (r.len > norm_buf.len) continue;
+            var rn: usize = 0;
+            for (r) |ch| {
+                norm_buf[rn] = if (ch == '\\') '/' else ch;
+                rn += 1;
+            }
+            const norm = norm_buf[0..rn];
+            const path = std.fmt.allocPrintSentinel(alloc, "{s}/{s}", .{ dir_path, norm }, 0) catch continue;
+            const text = std.Io.Dir.cwd().readFileAlloc(io, path, alloc, .limited(4 << 20)) catch continue;
+            try self.templates.put(alloc, t.name, text);
+        }
     }
 
     pub fn run(self: *Server) !void {
