@@ -164,7 +164,9 @@ pub fn main(init: std.process.Init) !void {
     }
     // Host session class: cookie tokens PERSIST in the db (a restart
     // keeps logged-in users logged in — real JADE stores WebSession
-    // objects the same way).
+    // objects the same way). `vc` links the row to the session's OWN
+    // ViewController instance (app.viewController is per-WebSession
+    // in JADE — view state outlives requests and restarts).
     const session_class_id = zom.scm.load.hostClassId(arena, "JizzSession") catch return error.OutOfMemory;
     db.registerDynamicClass(.{
         .class_id = session_class_id,
@@ -172,6 +174,7 @@ pub fn main(init: std.process.Init) !void {
         .properties = &.{
             .{ .class_id = session_class_id, .property_id = try zom.scm.load.hostPropId(arena, "JizzSession", "token"), .name = "token", .kind = .text },
             .{ .class_id = session_class_id, .property_id = try zom.scm.load.hostPropId(arena, "JizzSession", "user"), .name = "user", .kind = .reference },
+            .{ .class_id = session_class_id, .property_id = try zom.scm.load.hostPropId(arena, "JizzSession", "vc"), .name = "vc", .kind = .reference },
         },
     }) catch |e| {
         try err_out.print("jizz: registerDynamicClass(JizzSession) failed: {any}\n", .{e});
