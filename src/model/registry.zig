@@ -466,7 +466,7 @@ pub const Registry = struct {
         }
         try self.dynamic_classes.append(self.alloc, owned);
 
- // Properties: own plus the parent chain's descriptor-backed props
+        // Properties: own plus the parent chain's descriptor-backed props
         // re-registered under this class id (getDynamic/setDynamic and
         // preserveDynamicProps resolve by exact class id; typed parents
         // contribute only properties added via defineDynamicProperty).
@@ -963,6 +963,10 @@ fn dynamicKeyOf(vt: *const ClassVTable, payload: []const u8, property_ids: []con
     var out: std.ArrayListUnmanaged(u8) = .empty;
     for (property_ids) |pid| {
         const view = (try codec.readProperty(payload, pid)) orelse return null;
+        // An explicitly-null key component (a parent ref cleared by
+        // JADE `dict.remove`, which orphans the member) means "not a
+        // member", exactly like an absent property.
+        if (view.tag == .null) return null;
         switch (view.tag) {
             .int_signed => {
                 if (view.value.len != 8) return error.CorruptionDetected;
