@@ -285,3 +285,82 @@ fn interpWriteField(
     var interp = zom.scm.interp.Interp{ .arena = arena, .host = host };
     try interp.writeField(serial, name, value);
 }
+
+
+test "interp: owned collections (JADE Array refs) + exceptions (slice 3)" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var tdb = try TestDb.init();
+    defer tdb.deinit();
+    const env = try tdb.open(arena);
+    defer env.db.close();
+
+    var session = env.db.session();
+    defer session.deinit();
+    var tx = try session.begin(.read_write);
+    defer tx.deinit();
+
+    const root_class = classIdOf(env.classes, "Root");
+    const root = try tx.createRaw(root_class, 1, "");
+    var host = try zom.scm.interp.Host.init(arena, env.db, &tx, &env.schema, env.classes);
+    host.root_serial = root.serial;
+    host.controller = "ModelController";
+    var interp = zom.scm.interp.Interp{ .arena = arena, .host = &host };
+
+    const widget_class = classIdOf(env.classes, "Widget");
+    const gadget_class = classIdOf(env.classes, "Gadget");
+    const widget = try tx.createRaw(widget_class, 1, "");
+    _ = try interp.runMethod("Widget", "init", widget.serial, &.{
+        .{ .name = "setId", .value = .{ .text = "w1" } },
+        .{ .name = "setKind", .value = .{ .text = "a" } },
+        .{ .name = "setScore", .value = .{ .int = 0 } },
+    });
+    var serials: [3]u64 = undefined;
+    const labels = [_][]const u8{ "aa", "bb", "cc" };
+    const actives = [_]bool{ true, false, true };
+    for (labels, actives, 0..) |lbl, active, i| {
+        const created = try tx.createRaw(gadget_class, 1, "");
+        serials[i] = created.serial;
+        try interpWriteField(arena, &host, created.serial, "label", .{ .text = lbl });
+        try interpWriteField(arena, &host, created.serial, "active", .{ .boolean = active });
+    }
+
+    // Lazy collection: size 0 before anything is added.
+    var v = try interp.runMethod("Widget", "partCount", widget.serial, &.{});
+    try std.testing.expectEqual(@as(i64, 0), v.int);
+    // add + size + first + indexed + includes + where-foreach.
+    for (serials) |s| {
+        _ = try interp.runMethod("Widget", "addPart", widget.serial, &.{.{ .name = "g", .value = .{ .ref = s } }});
+    }
+    v = try interp.runMethod("Widget", "partCount", widget.serial, &.{});
+    try std.testing.expectEqual(@as(i64, 3), v.int);
+    v = try interp.runMethod("Widget", "firstPartLabel", widget.serial, &.{});
+    try std.testing.expectEqualStrings("aaaa", v.text);
+    v = try interp.runMethod("Widget", "partAt", widget.serial, &.{.{ .name = "i", .value = .{ .int = 1 } }});
+    try std.testing.expectEqualStrings("bb", v.text);
+    v = try interp.runMethod("Widget", "hasPart", widget.serial, &.{.{ .name = "g", .value = .{ .ref = serials[2] } }});
+    try std.testing.expectEqual(true, v.boolean);
+    v = try interp.runMethod("Widget", "countActiveParts", widget.serial, &.{});
+    try std.testing.expectEqual(@as(i64, 2), v.int);
+
+    // The exception path: a 4th part raises FatalError(1) LOUDLY.
+    const extra = try tx.createRaw(gadget_class, 1, "");
+    const raised = interp.runMethod("Widget", "addPart", widget.serial, &.{.{ .name = "g", .value = .{ .ref = extra.serial } }});
+    try std.testing.expectError(error.InterpFailed, raised);
+    const msg = interp.err orelse return error.TestExpectedError;
+    try std.testing.expect(std.mem.indexOf(u8, msg, "FatalError 1: too many parts") != null);
+
+    // clear empties the collection.
+    _ = try interp.runMethod("Widget", "clearParts", widget.serial, &.{});
+    v = try interp.runMethod("Widget", "partCount", widget.serial, &.{});
+    try std.testing.expectEqual(@as(i64, 0), v.int);
+
+    const result = try tx.commit();
+    try std.testing.expect(result == .committed);
+    var report = try env.db.certify(std.testing.allocator);
+    defer report.deinit();
+    try std.testing.expect(report.ok());
+}
+

@@ -262,6 +262,7 @@ fn runCommand(sh: *Shell, cmd: []const u8) !bool {
             .coll => |v| try out.print("<dict {s}>", .{v.ref_name}),
             .extent => |v| try out.print("<instances {s}>", .{v}),
             .range => |v| try out.print("<range {d}..{d}>", .{ v.lo, v.hi }),
+            .seq => |v| try out.print("<seq {s}>", .{v.prop_name}),
         }
         try out.print("\n", .{});
         return false;

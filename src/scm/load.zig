@@ -192,6 +192,7 @@ fn classDesc(
     var props: std.ArrayListUnmanaged(registry.DynamicPropertyDesc) = .empty;
     var rels: std.ArrayListUnmanaged(registry.RelationshipDesc) = .empty;
     var autos: std.ArrayListUnmanaged(registry.AutoPropDesc) = .empty;
+    var colls: std.ArrayListUnmanaged(registry.CollectionPropDesc) = .empty;
 
     const cid = try classIdOf(alloc, c.name);
 
@@ -237,10 +238,26 @@ fn classDesc(
     for (c.refs) |r| {
         const target = a.classByName(r.target) orelse continue;
         const target_role = a.roleOf(target);
-        if (target_role != .domain) {
-            if (target_role == .array or target_role == .dyna_dict) {
-                try a.decisions.add(alloc, c.name, "skipped ref", try std.fmt.allocPrint(alloc, "{s}: owned collections deferred (Stage 1)", .{r.name}));
+        // Owned collections (JADE Array subclasses and duplicates-
+        // allowed dictionaries — the set/ordered-set idiom): the ref
+        // becomes a collection-valued property holding the owned
+        // seq's serial. Where-filtered and controller-owned dicts are
+        // navigation/member-key shapes, NOT owned collections.
+        if (target_role == .array or (target_role == .dict and target.duplicates_allowed)) {
+            if (r.where_pred.len > 0 or target.elem_class.len == 0) {
+                try a.decisions.add(alloc, c.name, "skipped ref", try std.fmt.allocPrint(alloc, "{s}: filtered/unkeyed collection ref not mapped", .{r.name}));
+                continue;
             }
+            const elem_id = try classIdOf(alloc, target.elem_class);
+            try colls.append(alloc, .{
+                .property_id = try propIdOf(alloc, c.name, r.name),
+                .element_class_id = elem_id,
+                .key_kind = .sequence,
+            });
+            try a.decisions.add(alloc, r.target, "owned seq", try std.fmt.allocPrint(alloc, "{s}.{s} → collection property over {s}", .{ c.name, r.name, target.elem_class }));
+            continue;
+        }
+        if (target_role != .domain) {
             continue;
         }
         if (std.mem.eql(u8, r.target, a.controller)) continue; // root shape, handled above
@@ -348,6 +365,7 @@ fn classDesc(
         .properties = try props.toOwnedSlice(alloc),
         .relationships = try rels.toOwnedSlice(alloc),
         .auto_props = try autos.toOwnedSlice(alloc),
+        .collection_props = try colls.toOwnedSlice(alloc),
     };
 }
 
