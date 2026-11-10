@@ -87,8 +87,12 @@ journey_jvsummit() {
     curl -s -m 30 -o "$TMP/ag.html" -w "%{http_code}" -b "$TMP/jv.jar" "localhost:$PORT/agenda" > "$TMP/r3"
     step "agenda 200" "200" "$(cat "$TMP/r3")" || return 1
     curl -s -m 30 -o /dev/null -w "%{http_code}" -b "$TMP/jv.jar" \
-        -X POST "localhost:$PORT/chatsend" --data "roomid=1&message=Hello%20from%20the%20journey" > "$TMP/r4"
+        -X POST "localhost:$PORT/chatsend" --data "roomid=2&message=Hello%20from%20the%20journey" > "$TMP/r4"
     step "chatsend 204" "204" "$(cat "$TMP/r4")" || return 1
+    curl -s -m 30 -o "$TMP/chat.html" -w "%{http_code}" -b "$TMP/jv.jar" "localhost:$PORT/chat" > "$TMP/r5"
+    step "chat 200" "200" "$(cat "$TMP/r5")" || return 1
+    step "chat messages render" "Welcome to the Jade Velocity Summit" "$(grep -ao 'Welcome to the Jade Velocity Summit 2025!' "$TMP/chat.html" | head -1)" || return 1
+    step "posted message renders" "Hello from the journey" "$(grep -ao 'Hello from the journey' "$TMP/chat.html" | head -1)" || return 1
     pkill -f "zom-jizz.*--serve" 2>/dev/null; sleep 0.5
     "$JIZZ" "$EXAMPLES/JVSummitApp/JvsCutSchema.scm" --db "$TMP/jv.db" \
         --exec 'list ChatMessage' > "$TMP/msg.log" 2>&1
@@ -114,6 +118,17 @@ journey_jadestudio() {
         -X POST "localhost:$PORT/album-submit" \
         --data "album_name=Holiday%202026&description=Trip%20pics" > "$TMP/r3"
     step "album-submit" "20" "$(cat "$TMP/r3")" || return 1
+    curl -s -m 30 -o "$TMP/albums.html" -w "%{http_code}" -b "$TMP/st.jar" "localhost:$PORT/albums" > "$TMP/r4"
+    step "albums page 200" "200" "$(cat "$TMP/r4")" || return 1
+    step "album listed" "Holiday 2026" "$(grep -ao 'Holiday 2026' "$TMP/albums.html" | head -1)" || return 1
+    pkill -f "zom-jizz.*--serve" 2>/dev/null; sleep 0.5
+    # DURABLE session: restart the server, the cookie still works.
+    serve st "$EXAMPLES/JadeStudio/root" \
+        "$EXAMPLES/JadeStudio/Schemas/JadeStudioOrbSchema.scm" \
+        "$EXAMPLES/JadeStudio/Schemas/JadeStudioModelSchema.scm"
+    curl -s -m 30 -o "$TMP/albums2.html" -w "%{http_code}" -b "$TMP/st.jar" "localhost:$PORT/albums" > "$TMP/r5"
+    step "session survives restart (200, not redirect)" "200" "$(cat "$TMP/r5")" || return 1
+    step "album listed after restart" "Holiday 2026" "$(grep -ao 'Holiday 2026' "$TMP/albums2.html" | head -1)" || return 1
     pkill -f "zom-jizz.*--serve" 2>/dev/null; sleep 0.5
     "$JIZZ" "$EXAMPLES/JadeStudio/Schemas/JadeStudioOrbSchema.scm" \
         "$EXAMPLES/JadeStudio/Schemas/JadeStudioModelSchema.scm" \

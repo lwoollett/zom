@@ -1338,7 +1338,7 @@ pub const Interp = struct {
         return raw.class_id;
     }
 
-    fn classNameOf(self: *Interp, serial: u64) Error![]const u8 {
+    pub fn classNameOf(self: *Interp, serial: u64) Error![]const u8 {
         const cid = try self.serialClassId(serial);
         return self.host.id_to_name.get(cid) orelse self.fail("serial {d}: class {d} not registered by the loader", .{ serial, cid });
     }
@@ -1435,13 +1435,18 @@ pub const Interp = struct {
         if (self.host.id_to_name.get(cid)) |cname| {
             if (findConst(self.host.schema, cname, name)) |k| return try self.constToValue(k);
         }
-        // Owned-collection reference (JADE Array / duplicates dict):
-        // the payload property holds the seq's serial; absent = empty.
+        // Dictionary-typed reference FIRST when a peerOf/parentOf
+        // inverse pairs it (allMessages of Chatroom ← myChatroom):
+        // membership derives from the back-ref, NOT an owned seq —
+        // the seq storage stays for refs with no inverse pairing.
         if (self.host.id_to_name.get(cid)) |cname| {
+            if (try self.resolveDictRef(cname, name, serial)) |v| {
+                if (v == .coll) return v;
+            }
+            // Owned-collection reference (JADE Array / duplicates dict):
+            // the payload property holds the seq's serial; absent = empty.
             if (try self.resolveSeqRef(cid, cname, name, serial)) |v| return v;
         }
-        // Dictionary-typed reference (allContentState): resolves to the
-        // inverse of the elem's parent ref, optionally where-filtered.
         if (self.host.id_to_name.get(cid)) |cname| {
             if (try self.resolveDictRef(cname, name, serial)) |v| return v;
         }
@@ -1490,6 +1495,17 @@ pub const Interp = struct {
                 const cleared = codec.replaceProperty(self.arena, raw0.payload, p.property_id, .null, "") catch return error.OutOfMemory;
                 self.host.tx.updateRaw(serial, cid, raw0.layout_version, cleared) catch |e| {
                     return self.fail("updateRaw({s}): {any}", .{ name, e });
+                };
+                return;
+            }
+            // Peer REFERENCE props (Album.myUser — id-0 validated
+            // edges) take object refs.
+            if (p.kind == .reference and value == .ref) {
+                const dv_ref: Transaction.DynamicValue = .{
+                    .reference = .{ .database_id = self.host.db.db_id, .serial = value.ref },
+                };
+                self.host.tx.setDynamic(serial, p.property_id, dv_ref) catch |e| {
+                    return self.fail("setDynamic({s}): {any}", .{ name, e });
                 };
                 return;
             }
@@ -3345,18 +3361,44 @@ pub const Interp = struct {
         }
         const ta_vt = self.host.db.registry.classFor(ta_cid) orelse return self.fail("TA vtable", .{});
         const target_vt = self.host.db.registry.classFor(target_cid) orelse return self.fail("target vtable", .{});
+        _ = target_vt;
+        // REF copy: TA refs live as rels OR dynamic reference props
+        // (peer refs); each lands on the target's IR ref with a
+        // matching declared type (albumTA.user → Album.myUser: User).
         for (ta_vt.rels) |trel| {
-            const ref_val = self.readField(ta_serial, trel.name) catch continue;
-            if (ref_val != .ref) continue;
-            for (target_vt.rels) |grel| {
-                if (grel.target_class_id != trel.target_class_id) continue;
-                if (std.mem.eql(u8, grel.name, trel.name)) continue;
-                _ = self.writeField(target_serial, grel.name, ref_val) catch continue;
-                break;
-            }
+            const ref_val0 = self.readField(ta_serial, trel.name) catch continue;
+            if (ref_val0 != .ref) continue;
+            self.taCopyRef(target_serial, ref_val0);
+        }
+        for (self.host.db.registry.dynamicPropertiesOf(ta_cid)) |tp| {
+            if (tp.kind != .reference) continue;
+            const ref_val0 = self.readField(ta_serial, tp.name) catch continue;
+            if (ref_val0 != .ref) continue;
+            self.taCopyRef(target_serial, ref_val0);
         }
         _ = args;
         return .{ .boolean = true };
+    }
+
+    /// Copy one TA ref onto the persistent target: the IR ref on the
+    /// target's class chain whose declared target type matches the
+    /// referenced object's class.
+    fn taCopyRef(self: *Interp, target_serial: u64, ref_val: Value) void {
+        const tcname = self.classNameOf(target_serial) catch return;
+        const want = self.host.id_to_name.get(self.serialClassId(ref_val.ref) catch return) orelse return;
+        var cur = map.findClass(self.host.schema, tcname);
+        var hops: usize = 0;
+        while (cur) |cc| : (hops += 1) {
+            if (hops > 128) break;
+            for (cc.refs) |r| {
+                if (std.mem.eql(u8, r.target, want)) {
+                    _ = self.writeField(target_serial, r.name, ref_val) catch {};
+                    return;
+                }
+            }
+            if (cc.parent.len == 0 or std.mem.eql(u8, cc.parent, "?")) break;
+            cur = map.findClass(self.host.schema, cc.parent);
+        }
     }
 
     /// Normalize a script path (`<scm dir>\..\\data\\x.xml` style):

@@ -162,6 +162,22 @@ pub fn main(init: std.process.Init) !void {
         };
         try by_name.put(arena, desc.name, desc.class_id);
     }
+    // Host session class: cookie tokens PERSIST in the db (a restart
+    // keeps logged-in users logged in — real JADE stores WebSession
+    // objects the same way).
+    const session_class_id = zom.scm.load.hostClassId(arena, "JizzSession") catch return error.OutOfMemory;
+    db.registerDynamicClass(.{
+        .class_id = session_class_id,
+        .name = "JizzSession",
+        .properties = &.{
+            .{ .class_id = session_class_id, .property_id = try zom.scm.load.hostPropId(arena, "JizzSession", "token"), .name = "token", .kind = .text },
+            .{ .class_id = session_class_id, .property_id = try zom.scm.load.hostPropId(arena, "JizzSession", "user"), .name = "user", .kind = .reference },
+        },
+    }) catch |e| {
+        try err_out.print("jizz: registerDynamicClass(JizzSession) failed: {any}\n", .{e});
+        try err_out.flush();
+        return e;
+    };
     // The .scm's directory (script-rooted data files, addHtmlTemplate
     // fallbacks).
     const scm_dir = if (std.mem.lastIndexOfScalar(u8, scm_path, '/')) |p| scm_path[0..p] else ".";
@@ -197,7 +213,7 @@ pub fn main(init: std.process.Init) !void {
     if (serve_dir) |dir| {
         // Stage 3: serve the app over HTTP (routes from the scm IR,
         // templates from the app dir, sessions via cookie).
-        var server = try serve_mod.Server.open(init.gpa, io, db, &schema, loaded.classes, loaded.controller, schema.routes, dir, serve_port);
+        var server = try serve_mod.Server.open(init.gpa, io, db, &schema, loaded.classes, loaded.controller, schema.routes, dir, serve_port, session_class_id);
         if (server.by_name.get("Root")) |rc| {
             const vt = db.registry.classFor(rc).?;
             std.debug.print("jizz serve: Root class {d}: {d} props, {d} colls, {d} rels\n", .{ rc, db.registry.dynamicPropertiesOf(rc).len, vt.collection_props.len, vt.rels.len });
