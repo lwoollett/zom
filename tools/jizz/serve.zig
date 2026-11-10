@@ -41,6 +41,7 @@ pub const Server = struct {
         templates_dir: []const u8,
         port: u16,
     ) !*Server {
+        const tdir = try std.fmt.allocPrintSentinel(alloc, "{s}", .{templates_dir}, 0);
         const self = try alloc.create(Server);
         self.* = .{
             .alloc = alloc,
@@ -55,12 +56,22 @@ pub const Server = struct {
         for (classes) |c| {
             try self.by_name.put(alloc, c.name, c.class_id);
         }
-        // Templates: every *.html under the app dir, keyed by stem
-        // (Orb@bind("homeLoggedOut", …) → homeLoggedOut.html).
-        var dir = std.Io.Dir.cwd().openDir(io, templates_dir, .{ .iterate = true }) catch |e| {
-            std.debug.print("jizz serve: cannot open template dir {s}: {any}\n", .{ templates_dir, e });
-            return e;
-        };
+        // Templates: every *.html under the app dir AND its `new/`
+        // subdirectory (the JADE export layout), keyed by stem
+        // (Orb@bind("homeLoggedOut", …) → homeLoggedOut.html). The
+        // `new/` export takes precedence on name clashes.
+        try self.loadTemplates(io, alloc, tdir);
+        const new_dir = try std.fmt.allocPrintSentinel(alloc, "{s}/new", .{tdir}, 0);
+        try self.loadTemplates(io, alloc, new_dir);
+        // JVSummit-style built-output layout keeps templates in dist/.
+        const dist_dir = try std.fmt.allocPrintSentinel(alloc, "{s}/dist", .{tdir}, 0);
+        try self.loadTemplates(io, alloc, dist_dir);
+        self.listener = try net.Listener.open(port);
+        return self;
+    }
+
+    fn loadTemplates(self: *Server, io: std.Io, alloc: std.mem.Allocator, dir_path: [:0]const u8) !void {
+        var dir = std.Io.Dir.cwd().openDir(io, dir_path, .{ .iterate = true }) catch return;
         defer dir.close(io);
         var it = dir.iterate();
         while (it.next(io) catch null) |entry| {
@@ -68,12 +79,10 @@ pub const Server = struct {
             if (!std.mem.endsWith(u8, entry.name, ".html")) continue;
             // entry.name borrows the iterator buffer — dupe the stem.
             const stem = try alloc.dupe(u8, entry.name[0 .. entry.name.len - 5]);
-            const path = try std.fmt.allocPrintSentinel(alloc, "{s}/{s}", .{ templates_dir, entry.name }, 0);
+            const path = try std.fmt.allocPrintSentinel(alloc, "{s}/{s}", .{ dir_path, entry.name }, 0);
             const text = std.Io.Dir.cwd().readFileAlloc(io, path, alloc, .limited(4 << 20)) catch continue;
             try self.templates.put(alloc, stem, text);
         }
-        self.listener = try net.Listener.open(port);
-        return self;
     }
 
     pub fn run(self: *Server) !void {
@@ -881,8 +890,12 @@ pub const Server = struct {
         const rel = path["/assets/".len..];
         if (std.mem.indexOf(u8, rel, "..") != null) return respond(conn, 404, "text/plain", "nope", null);
         const full = std.fmt.allocPrintSentinel(self.alloc, "{s}/assets/{s}", .{ self.assets_dir, rel }, 0) catch return;
-        const data = std.Io.Dir.cwd().readFileAlloc(self.io, full, self.alloc, .limited(16 << 20)) catch {
-            return respond(conn, 404, "text/plain", "not found", null);
+        const data: []const u8 = std.Io.Dir.cwd().readFileAlloc(self.io, full, self.alloc, .limited(16 << 20)) catch blk: {
+            // The JADE export layout keeps assets under new/assets.
+            const alt = std.fmt.allocPrintSentinel(self.alloc, "{s}/new/assets/{s}", .{ self.assets_dir, rel }, 0) catch return respond(conn, 404, "text/plain", "not found", null);
+            break :blk std.Io.Dir.cwd().readFileAlloc(self.io, alt, self.alloc, .limited(16 << 20)) catch {
+                return respond(conn, 404, "text/plain", "not found", null);
+            };
         };
         const ctype: []const u8 = if (std.mem.endsWith(u8, rel, ".css"))
             "text/css"

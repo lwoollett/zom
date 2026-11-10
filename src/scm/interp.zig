@@ -2200,9 +2200,15 @@ pub const Interp = struct {
         switch (base) {
             .ref => |serial| return self.readField(serial, name),
             .text => |cls_name| {
-                // app.<member> markers (controllerView) pass through as
-                // markers so `.get()` can dispatch to the host.
+                // app.<member>: controller references resolve to the
+                // Root (the controller singleton); other members pass
+                // through as markers for host dispatch (controllerView).
                 if (std.mem.eql(u8, cls_name, "app")) {
+                    if ((std.mem.eql(u8, name, "modelController") or std.mem.eql(u8, name, "controller") or
+                        std.mem.eql(u8, name, "myController")) and self.host.root_serial != 0)
+                    {
+                        return .{ .ref = self.host.root_serial };
+                    }
                     return .{ .text = name };
                 }
                 // Imported interface constants (IOrbRoute.Success …).
@@ -2264,6 +2270,14 @@ pub const Interp = struct {
                     }
                     // Class constant (T::Const accessed as T.Const in bodies).
                     if (findConst(self.host.schema, cls_name, name)) |k| return constToValue(k);
+                }
+                // app.controllerView.get (property form, no parens).
+                if (std.mem.eql(u8, cls_name, "viewController") and std.mem.eql(u8, name, "get")) {
+                    if (self.host.orb) |orb| {
+                        const serial = orb.controllerView(orb.ctx) catch
+                            return self.fail("controllerView unavailable", .{});
+                        return .{ .ref = serial };
+                    }
                 }
                 // String receivers that are NOT class markers: scalar
                 // natives (size/length/trim) and type casts.
@@ -2625,11 +2639,19 @@ pub const Interp = struct {
         if (std.mem.eql(u8, method, "liveUpdate")) {
             // Initial channel fragment: the template rendered per
             // collection member (each carries data-orb-id for the
-            // client's diffing).
+            // client's diffing). A single OBJECT reference is a
+            // one-member channel (the felt).
             if (args.len != 2 or args[1] != .text) {
                 return self.fail("Orb@liveUpdate(collection, template)", .{});
             }
-            const members = try self.collectionMembers(args[0]);
+            var members: []u64 = &.{};
+            if (args[0] == .ref) {
+                const one = self.arena.alloc(u64, 1) catch return error.OutOfMemory;
+                one[0] = args[0].ref;
+                members = one;
+            } else {
+                members = try self.collectionMembers(args[0]);
+            }
             var frag: std.ArrayListUnmanaged(u8) = .empty;
             for (members) |m| {
                 const html = orb.bind(orb.ctx, args[1].text, m) catch |e| {
@@ -2647,6 +2669,12 @@ pub const Interp = struct {
         }
         if (std.mem.eql(u8, method, "sessionEnd")) {
             orb.sessionEnd(orb.ctx);
+            return .nil;
+        }
+        if (std.mem.eql(u8, method, "setTitle") or std.mem.eql(u8, method, "addHeader") or
+            std.mem.eql(u8, method, "getDescription") or std.mem.eql(u8, method, "setDebug"))
+        {
+            // Page chrome — the host renders it from templates.
             return .nil;
         }
         if (std.mem.eql(u8, method, "init") or std.mem.eql(u8, method, "addView") or
