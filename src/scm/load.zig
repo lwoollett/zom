@@ -177,10 +177,13 @@ pub fn loadOptions(alloc: std.mem.Allocator, s: *const ir.Schema, opts: Options)
         for (s.classes) |*c| {
             const role = a.roleOf(c);
             if (a.controller.len > 0 and std.mem.eql(u8, c.name, a.controller)) {
-                // The controller: folded into the Root descriptor —
-                // property ids hash under the EFFECTIVE class name so
-                // interpreter name lookups match.
-                controller_desc_override = try webClassDesc(alloc, &a, c, s, "Root");
+                // The controller folds into the Root descriptor (ids
+                // hash under "Root"). UNIQUE attr-keyed dict refs
+                // (userByUsername, contentByID) are member-key dicts
+                // maintained by the elems' root rels — NOT sequences —
+                // so they are excluded from collection properties and
+                // the interpreter resolves them as keyed dictionaries.
+                controller_desc_override = try webClassDesc(alloc, &a, c, s, "Root", true);
                 continue;
             }
             const is_web = role == .route or role == .web or
@@ -213,7 +216,7 @@ pub fn loadOptions(alloc: std.mem.Allocator, s: *const ir.Schema, opts: Options)
         try classes.append(alloc, try classDesc(alloc, &a, c, s, order, controller_dicts.items, root_struct));
     }
     for (web_classes.items) |c| {
-        try classes.append(alloc, try webClassDesc(alloc, &a, c, s, c.name));
+        try classes.append(alloc, try webClassDesc(alloc, &a, c, s, c.name, false));
     }
     return .{
         .classes = try classes.toOwnedSlice(alloc),
@@ -423,7 +426,7 @@ fn classDesc(
 /// become collection properties (the per-request transient shapes);
 /// references to registered domain classes become peer dynamic
 /// reference properties; everything else (framework bases) is skipped.
-fn webClassDesc(alloc: std.mem.Allocator, a: *map.Analysis, c: *const ir.Class, s: *const ir.Schema, effective_name: []const u8) !registry.DynamicClassDesc {
+fn webClassDesc(alloc: std.mem.Allocator, a: *map.Analysis, c: *const ir.Class, s: *const ir.Schema, effective_name: []const u8, exclude_keyed_dicts: bool) !registry.DynamicClassDesc {
     var props: std.ArrayListUnmanaged(registry.DynamicPropertyDesc) = .empty;
     var colls: std.ArrayListUnmanaged(registry.CollectionPropDesc) = .empty;
     const cid = try classIdOf(alloc, effective_name);
@@ -443,6 +446,14 @@ fn webClassDesc(alloc: std.mem.Allocator, a: *map.Analysis, c: *const ir.Class, 
         const role = a.roleOf(target);
         if (role == .dict or role == .dyna_dict or role == .array) {
             if (target.elem_class.len == 0) continue;
+            // Unique attr-keyed member dictionaries stay DICTS (root-rel
+            // membership) when the caller excludes them.
+            if (exclude_keyed_dicts and role == .dict and !target.duplicates_allowed and
+                target.member_key_fields.len == 1)
+            {
+                try a.decisions.add(alloc, r.target, "keyed dict (web)", try std.fmt.allocPrint(alloc, "{s}.{s} → member-key dictionary via the root rel", .{ c.name, r.name }));
+                continue;
+            }
             try colls.append(alloc, .{
                 .property_id = try propIdOf(alloc, effective_name, r.name),
                 .element_class_id = try classIdOf(alloc, target.elem_class),
@@ -461,8 +472,9 @@ fn webClassDesc(alloc: std.mem.Allocator, a: *map.Analysis, c: *const ir.Class, 
                 .key_kind = .sequence,
             });
             try a.decisions.add(alloc, c.name, "owned seq (web)", try std.fmt.allocPrint(alloc, "{s}.{s} → untyped collection property", .{ c.name, r.name }));
-        } else if (role == .domain) {
-            // Peer reference to a domain class (route → user etc.).
+        } else if (role == .domain or role == .transient) {
+            // Peer reference to a domain or registered transient class
+            // (route → user, route → error holder).
             try props.append(alloc, .{
                 .class_id = cid,
                 .property_id = try propIdOf(alloc, c.name, r.name),

@@ -364,3 +364,52 @@ test "interp: owned collections (JADE Array refs) + exceptions (slice 3)" {
     try std.testing.expect(report.ok());
 }
 
+
+
+test "interp: four-branch elseif chain classifies every branch" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var tdb = try TestDb.init();
+    defer tdb.deinit();
+    const env = try tdb.open(arena);
+    defer env.db.close();
+
+    var session = env.db.session();
+    defer session.deinit();
+    var tx = try session.begin(.read_write);
+    defer tx.deinit();
+
+    const root_class = classIdOf(env.classes, "Root");
+    const root = try tx.createRaw(root_class, 1, "");
+    var host = try zom.scm.interp.Host.init(arena, env.db, &tx, &env.schema, env.classes);
+    host.root_serial = root.serial;
+    host.controller = "ModelController";
+    var interp = zom.scm.interp.Interp{ .arena = arena, .host = &host };
+
+    const widget_class = classIdOf(env.classes, "Widget");
+    const widget = try tx.createRaw(widget_class, 1, "");
+    zom.scm.interp.debug_parse = true;
+    const v0 = try interp.runMethod("Widget", "classify", widget.serial, &.{
+        .{ .name = "n", .value = .{ .int = 55 } },
+    });
+    zom.scm.interp.debug_parse = false;
+    std.debug.print("classify(55) = {s}\n", .{v0.text});
+    const cases = [_]struct { n: i64, want: []const u8 }{
+        .{ .n = -5, .want = "neg" },
+        .{ .n = 0, .want = "zero" },
+        .{ .n = 7, .want = "small" },
+        .{ .n = 55, .want = "medium" },
+        .{ .n = 500, .want = "large" },
+    };
+    for (cases) |c| {
+        const v = try interp.runMethod("Widget", "classify", widget.serial, &.{
+            .{ .name = "n", .value = .{ .int = c.n } },
+        });
+        if (!std.mem.eql(u8, v.text, c.want)) {
+            std.debug.print("classify({d}) = \"{s}\", want \"{s}\"\n", .{ c.n, v.text, c.want });
+            return error.TestUnexpectedResult;
+        }
+    }
+}
