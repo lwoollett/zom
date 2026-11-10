@@ -1,0 +1,540 @@
+//! JIZZ serve mode (Stage 3): the Orb web host — an HTTP server that
+//! routes requests to JADE route classes and executes their methods
+//! through the interpreter, with templates bound by evaluating the
+//! scm's own expressions. Per request: a transaction owns the route,
+//! view-controller, and transient objects; GETs roll back (JADE
+//! transient semantics), POSTs delete the route object and commit
+//! (domain writes persist, request scaffolding does not).
+
+const std = @import("std");
+const zom = @import("zom");
+const net = zom.net;
+
+pub const Server = struct {
+    alloc: std.mem.Allocator,
+    io: std.Io,
+    db: *zom.Database,
+    schema: *const zom.scm.ir.Schema,
+    classes: []const zom.DynamicClassDesc,
+    by_name: std.StringHashMapUnmanaged(u64) = .empty,
+    controller: []const u8,
+    routes: []const zom.scm.ir.Route,
+    templates: std.StringHashMapUnmanaged([]const u8) = .empty,
+    assets_dir: []const u8,
+    /// session token → user serial (cookie "orbsid").
+    sessions: std.StringHashMapUnmanaged(u64) = .empty,
+    mutex: zom.Mutex = .{},
+    listener: net.Listener = undefined,
+    cached_root: u64 = 0,
+
+    pub fn open(
+        alloc: std.mem.Allocator,
+        io: std.Io,
+        db: *zom.Database,
+        schema: *const zom.scm.ir.Schema,
+        classes: []const zom.DynamicClassDesc,
+        controller: []const u8,
+        routes: []const zom.scm.ir.Route,
+        templates_dir: []const u8,
+        port: u16,
+    ) !*Server {
+        const self = try alloc.create(Server);
+        self.* = .{
+            .alloc = alloc,
+            .io = io,
+            .db = db,
+            .schema = schema,
+            .classes = classes,
+            .controller = controller,
+            .routes = routes,
+            .assets_dir = templates_dir,
+        };
+        for (classes) |c| {
+            try self.by_name.put(alloc, c.name, c.class_id);
+        }
+        // Templates: every *.html under the app dir, keyed by stem
+        // (Orb@bind("homeLoggedOut", …) → homeLoggedOut.html).
+        var dir = std.Io.Dir.cwd().openDir(io, templates_dir, .{ .iterate = true }) catch |e| {
+            std.debug.print("jizz serve: cannot open template dir {s}: {any}\n", .{ templates_dir, e });
+            return e;
+        };
+        defer dir.close(io);
+        var it = dir.iterate();
+        while (it.next(io) catch null) |entry| {
+            if (entry.kind != .file) continue;
+            if (!std.mem.endsWith(u8, entry.name, ".html")) continue;
+            // entry.name borrows the iterator buffer — dupe the stem.
+            const stem = try alloc.dupe(u8, entry.name[0 .. entry.name.len - 5]);
+            const path = try std.fmt.allocPrintSentinel(alloc, "{s}/{s}", .{ templates_dir, entry.name }, 0);
+            const text = std.Io.Dir.cwd().readFileAlloc(io, path, alloc, .limited(4 << 20)) catch continue;
+            try self.templates.put(alloc, stem, text);
+        }
+        self.listener = try net.Listener.open(port);
+        return self;
+    }
+
+    pub fn run(self: *Server) !void {
+        std.debug.print("jizz serve: http://127.0.0.1:{d}/ ({d} routes, {d} templates)\n", .{
+            self.listener.port, self.routes.len, self.templates.count(),
+        });
+        while (true) {
+            const conn = self.listener.accept() catch continue;
+            const th = std.Thread.spawn(.{ .stack_size = 4 << 20 }, connThread, .{ self, conn }) catch {
+                conn.close();
+                continue;
+            };
+            th.detach();
+        }
+    }
+
+    fn connThread(self: *Server, conn: net.Conn) void {
+        defer conn.close();
+        self.handleConn(conn) catch {};
+    }
+
+    // ------------------------------------------------------------------
+    // HTTP plumbing (minimal request parse / response write)
+    // ------------------------------------------------------------------
+
+    fn handleConn(self: *Server, conn: net.Conn) !void {
+        var buf: [64 << 10]u8 = undefined;
+        var len: usize = 0;
+        // Read until end of headers.
+        var header_end: usize = 0;
+        while (len < buf.len) {
+            const n = conn.recvPart(buf[len..]) catch return;
+            if (n == 0) return;
+            len += n;
+            if (std.mem.indexOf(u8, buf[0..len], "\r\n\r\n")) |he| {
+                header_end = he;
+                break;
+            }
+        }
+        if (header_end == 0) return;
+        const head = buf[0..header_end];
+        var lines = std.mem.splitSequence(u8, head, "\r\n");
+        const req_line = lines.next() orelse return;
+        var parts = std.mem.tokenizeScalar(u8, req_line, ' ');
+        const method = parts.next() orelse return;
+        const target = parts.next() orelse return;
+        var cookie: []const u8 = "";
+        var content_length: usize = 0;
+        while (lines.next()) |line| {
+            const colon = std.mem.indexOfScalar(u8, line, ':') orelse continue;
+            const k = std.mem.trim(u8, line[0..colon], " ");
+            const v = std.mem.trim(u8, line[colon + 1 ..], " ");
+            if (std.ascii.eqlIgnoreCase(k, "cookie")) cookie = v;
+            if (std.ascii.eqlIgnoreCase(k, "content-length")) {
+                content_length = std.fmt.parseInt(usize, v, 10) catch 0;
+            }
+        }
+        // Body.
+        var body: []const u8 = "";
+        if (content_length > 0 and content_length < buf.len) {
+            while (len < header_end + 4 + content_length and len < buf.len) {
+                const n = conn.recvPart(buf[len..]) catch break;
+                if (n == 0) break;
+                len += n;
+            }
+            const have = len - (header_end + 4);
+            body = buf[header_end + 4 .. @min(len, header_end + 4 + content_length)];
+            if (have < content_length) body = buf[header_end + 4 .. len];
+        }
+        // Path / query split.
+        var path = target;
+        var query: []const u8 = "";
+        if (std.mem.indexOfScalar(u8, target, '?')) |q| {
+            path = target[0..q];
+            query = target[q + 1 ..];
+        }
+        self.handleRequest(conn, method, path, query, body, cookie) catch |e| {
+            const msg = std.fmt.allocPrintSentinel(self.alloc, "jizz serve: {any}\n", .{e}, 0) catch return;
+            respond(conn, 500, "text/plain", msg, null) catch {};
+        };
+    }
+
+    fn queryValue(query: []const u8, key: []const u8) ?[]const u8 {
+        var it = std.mem.splitScalar(u8, query, '&');
+        while (it.next()) |pair| {
+            const eq = std.mem.indexOfScalar(u8, pair, '=') orelse continue;
+            if (std.mem.eql(u8, pair[0..eq], key)) return pair[eq + 1 ..];
+        }
+        return null;
+    }
+
+    fn respond(conn: net.Conn, status: u16, ctype: []const u8, body: []const u8, set_cookie: ?[]const u8) !void {
+        return respondLoc(conn, status, ctype, body, set_cookie, null);
+    }
+
+    fn respondLoc(conn: net.Conn, status: u16, ctype: []const u8, body: []const u8, set_cookie: ?[]const u8, location: ?[]const u8) !void {
+        var head_buf: [2048]u8 = undefined;
+        var fbs = std.Io.Writer.fixed(&head_buf);
+        const w = &fbs;
+        try w.print("HTTP/1.1 {d} {s}\r\nContent-Type: {s}\r\nContent-Length: {d}\r\nConnection: close\r\n", .{
+            status, statusText(status), ctype, body.len,
+        });
+        if (set_cookie) |c| {
+            try w.print("Set-Cookie: {s}\r\n", .{c});
+        }
+        if (location) |loc| {
+            try w.print("Location: {s}\r\n", .{loc});
+        }
+        try w.print("\r\n", .{});
+        try conn.sendAll(fbs.buffered());
+        try conn.sendAll(body);
+    }
+
+    fn statusText(code: u16) []const u8 {
+        return switch (code) {
+            200 => "OK",
+            204 => "No Content",
+            302 => "Found",
+            404 => "Not Found",
+            500 => "Internal Server Error",
+            else => "Status",
+        };
+    }
+
+    // ------------------------------------------------------------------
+    // Request handling: route match → interpreter → response
+    // ------------------------------------------------------------------
+
+    const ReqCtx = struct {
+        server: *Server,
+        route_serial: u64 = 0,
+        vc_serial: u64 = 0,
+        redirect_url: ?[]const u8 = null,
+        session_user: ?u64 = null,
+        new_session: ?u64 = null, // sessionStart wants a cookie set
+        session_end: bool = false,
+    };
+
+    fn orbBind(ctx_ptr: *anyopaque, name: []const u8, serial: u64) anyerror![]const u8 {
+        const ctx: *ReqCtx = @ptrCast(@alignCast(ctx_ptr));
+        return renderTemplate(ctx.server, name, serial);
+    }
+
+    fn orbSessionUser(ctx_ptr: *anyopaque) ?u64 {
+        const ctx: *ReqCtx = @ptrCast(@alignCast(ctx_ptr));
+        return ctx.session_user;
+    }
+
+    fn orbRedirect(ctx_ptr: *anyopaque, url: []const u8) void {
+        const ctx: *ReqCtx = @ptrCast(@alignCast(ctx_ptr));
+        if (ctx.redirect_url == null) ctx.redirect_url = url;
+    }
+
+    fn orbControllerView(ctx_ptr: *anyopaque) anyerror!u64 {
+        const ctx: *ReqCtx = @ptrCast(@alignCast(ctx_ptr));
+        return ctx.vc_serial;
+    }
+
+    fn orbSessionStart(ctx_ptr: *anyopaque, user_serial: u64) void {
+        const ctx: *ReqCtx = @ptrCast(@alignCast(ctx_ptr));
+        ctx.new_session = user_serial;
+    }
+
+    fn orbSessionEnd(ctx_ptr: *anyopaque) void {
+        const ctx: *ReqCtx = @ptrCast(@alignCast(ctx_ptr));
+        ctx.session_end = true;
+    }
+
+    const orb_host = zom.scm.interp.OrbHost{
+        .ctx = undefined, // patched per request (ReqCtx pointer)
+        .bind = orbBind,
+        .sessionUser = orbSessionUser,
+        .redirect = orbRedirect,
+        .controllerView = orbControllerView,
+        .sessionStart = orbSessionStart,
+        .sessionEnd = orbSessionEnd,
+    };
+
+    fn handleRequest(
+        self: *Server,
+        conn: net.Conn,
+        method: []const u8,
+        path: []const u8,
+        query: []const u8,
+        body: []const u8,
+        cookie: []const u8,
+    ) !void {
+        // Static assets.
+        if (std.mem.startsWith(u8, path, "/assets/")) {
+            return self.serveAsset(conn, path);
+        }
+        // Route match: JADE "VIEW" ≙ GET; params bind from the query.
+        const is_post = std.mem.eql(u8, method, "POST");
+        var matched: ?*const zom.scm.ir.Route = null;
+        for (self.routes) |*r| {
+            const verb_ok = if (is_post)
+                std.mem.eql(u8, r.verb, "POST")
+            else
+                std.mem.eql(u8, r.verb, "VIEW") or std.mem.eql(u8, r.verb, "GET");
+            if (!verb_ok) continue;
+            if (!std.mem.eql(u8, r.pattern, path)) continue;
+            matched = r;
+            break;
+        }
+        const route = matched orelse {
+            return respond(conn, 404, "text/plain", "not found", null);
+        };
+
+        // Whole-request lock: the interpreter + one writer tx.
+        self.mutex.lock();
+        defer self.mutex.unlock();
+
+        // Session cookie → user.
+        var session_token: []const u8 = "";
+        {
+            var it = std.mem.splitScalar(u8, cookie, ';');
+            while (it.next()) |pair| {
+                const p = std.mem.trim(u8, pair, " ");
+                const eq = std.mem.indexOfScalar(u8, p, '=') orelse continue;
+                if (std.mem.eql(u8, p[0..eq], "orbsid")) session_token = p[eq + 1 ..];
+            }
+        }
+
+        var arena_state = std.heap.ArenaAllocator.init(self.alloc);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+
+        const handler_class = route.handler_class;
+        const class_id = self.by_name.get(handler_class) orelse {
+            return respond(conn, 500, "text/plain", "route class not registered", null);
+        };
+
+        var session = self.db.session();
+        defer session.deinit();
+        var tx = try session.begin(.read_write);
+        defer tx.deinit();
+
+        var req_ctx = ReqCtx{ .server = self };
+        if (session_token.len > 0) {
+            req_ctx.session_user = self.sessions.get(session_token);
+        }
+        // The route object and its ViewController live in this tx.
+        const route_obj = try tx.createRaw(class_id, 1, "");
+        req_ctx.route_serial = route_obj.serial;
+        const vc_class = self.by_name.get("ViewController") orelse 0;
+        if (vc_class != 0) {
+            req_ctx.vc_serial = (try tx.createRaw(vc_class, 1, "")).serial;
+        }
+
+        var host = try zom.scm.interp.Host.init(arena, self.db, &tx, self.schema, self.classes);
+        host.controller = self.controller;
+        host.root_serial = blk: {
+            const root_class = self.by_name.get("Root") orelse break :blk 0;
+            const existing = try tx.allInstancesRaw(root_class, arena);
+            if (existing.len > 0) break :blk existing[0];
+            break :blk (try tx.createRaw(root_class, 1, "")).serial;
+        };
+        var orb = orb_host;
+        orb.ctx = &req_ctx;
+        host.orb = &orb;
+
+        var interp = zom.scm.interp.Interp{ .arena = arena, .host = &host };
+
+        // Route params (query for GET, form body for POST) bind to the
+        // route object's attributes by name.
+        const param_source = if (is_post) body else query;
+        for (route.params) |p| {
+            const v = queryValue(param_source, p) orelse continue;
+            interp.writeField(route_obj.serial, p, .{ .text = v }) catch {};
+        }
+
+        var result: zom.scm.interp.Value = .nil;
+        if (is_post) {
+            // POST routes run execute() first (IOrbRoute semantics);
+            // its result feeds render(executeResult).
+            const ex = interp.runMethod(handler_class, "execute", route_obj.serial, &.{}) catch
+                zom.scm.interp.Value{ .int = 0 };
+            result = interp.runMethod(handler_class, "render", route_obj.serial, &.{
+                .{ .name = "executeResult", .value = ex },
+            }) catch |e| {
+                return self.fail(conn, e, interp.err);
+            };
+        } else {
+            result = interp.runMethod(handler_class, "render", route_obj.serial, &.{
+                .{ .name = "executeResult", .value = .{ .int = 1 } },
+            }) catch |e| {
+                return self.fail(conn, e, interp.err);
+            };
+        }
+
+        // Response: redirect > body; session cookie changes.
+        if (req_ctx.redirect_url) |url| {
+            try self.finishTx(is_post, &tx, route_obj.serial);
+            return respondLoc(conn, 302, "text/plain", "", null, url);
+        }
+        var set_cookie: ?[]const u8 = null;
+        if (req_ctx.new_session) |user_serial| {
+            var token_buf: [16]u8 = undefined;
+            zom.fillRandomBytes(&token_buf);
+            const token = std.fmt.allocPrint(arena, "{x}", .{&token_buf}) catch "";
+            if (token.len > 0) {
+                try self.sessions.put(self.alloc, try self.alloc.dupe(u8, token), user_serial);
+                set_cookie = std.fmt.allocPrint(arena, "orbsid={s}; Path=/; HttpOnly", .{token}) catch null;
+            }
+        } else if (req_ctx.session_end and session_token.len > 0) {
+            _ = self.sessions.remove(session_token);
+            set_cookie = "orbsid=; Path=/; Max-Age=0";
+        }
+
+        try self.finishTx(is_post, &tx, route_obj.serial);
+
+        switch (result) {
+            .text => |html| try respond(conn, 200, "text/html; charset=utf-8", html, set_cookie),
+            .nil => try respond(conn, 204, "text/html", "", set_cookie),
+            else => try respond(conn, 200, "text/html; charset=utf-8", "(non-html render result)", set_cookie),
+        }
+    }
+
+    /// Transient discipline: GETs need nothing — the armed
+    /// `defer tx.deinit()` aborts (rolls back) the request tx
+    /// (route/view/transient objects vanish). POSTs delete the route
+    /// object (cascading its collections) and COMMIT; the defer's
+    /// deinit on a committed tx is the documented-safe pattern.
+    /// NEVER deinit manually here — the defer is armed.
+    fn finishTx(self: *Server, is_post: bool, tx: *zom.Transaction, route_serial: u64) !void {
+        _ = self;
+        if (!is_post) return;
+        tx.deleteBySerial(route_serial) catch {};
+        const result = try tx.commit();
+        _ = result;
+    }
+
+    fn fail(self: *Server, conn: net.Conn, e: anyerror, msg: ?[]const u8) !void {
+        _ = self;
+        std.debug.print("jizz serve: {any}: {s}\n", .{ e, msg orelse "?" });
+        const text = std.fmt.allocPrintSentinel(std.heap.page_allocator, "jizz: {any}: {s}", .{ e, msg orelse "?" }, 0) catch "error";
+        return respond(conn, 500, "text/plain", text, null);
+    }
+
+    // ------------------------------------------------------------------
+    // Templates + assets
+    // ------------------------------------------------------------------
+
+    /// Orb binder: `<$$ include $$>` → `<%% method %%>` (raw) →
+    /// `<@@ expr @@>` (escaped), each evaluated against `serial` by
+    /// the interpreter itself.
+    pub fn renderTemplate(self: *Server, name: []const u8, serial: u64) ![]const u8 {
+        const tmpl = self.templates.get(name) orelse {
+            return std.fmt.allocPrint(self.alloc, "<!-- jizz: no template {s} -->", .{name});
+        };
+        var out: std.ArrayListUnmanaged(u8) = .empty;
+        try self.substitute(tmpl, serial, &out);
+        return out.items;
+    }
+
+    fn substitute(self: *Server, tmpl: []const u8, serial: u64, out: *std.ArrayListUnmanaged(u8)) !void {
+        var rest = tmpl;
+        while (rest.len > 0) {
+            const lt = std.mem.indexOf(u8, rest, "<") orelse {
+                try out.appendSlice(self.alloc, rest);
+                return;
+            };
+            try out.appendSlice(self.alloc, rest[0..lt]);
+            const tail = rest[lt..];
+            if (std.mem.startsWith(u8, tail, "<$$")) {
+                const close = std.mem.indexOf(u8, tail, "$$>") orelse {
+                    try out.appendSlice(self.alloc, tail);
+                    return;
+                };
+                const inner = std.mem.trim(u8, tail[3..close], " \t\r\n");
+                if (self.templates.get(inner)) |sub| {
+                    try self.substitute(sub, serial, out);
+                } else {
+                    try out.appendSlice(self.alloc, "<!-- include missing -->");
+                }
+                rest = tail[close + 3 ..];
+                continue;
+            }
+            if (std.mem.startsWith(u8, tail, "<%%")) {
+                const close = std.mem.indexOf(u8, tail, "%%>") orelse {
+                    try out.appendSlice(self.alloc, tail);
+                    return;
+                };
+                const inner = std.mem.trim(u8, tail[3..close], " \t\r\n");
+                try self.evalInto(inner, serial, out, false);
+                rest = tail[close + 3 ..];
+                continue;
+            }
+            if (std.mem.startsWith(u8, tail, "<@@")) {
+                const close = std.mem.indexOf(u8, tail, "@@>") orelse {
+                    try out.appendSlice(self.alloc, tail);
+                    return;
+                };
+                const inner = std.mem.trim(u8, tail[3..close], " \t\r\n");
+                try self.evalInto(inner, serial, out, true);
+                rest = tail[close + 3 ..];
+                continue;
+            }
+            try out.appendSlice(self.alloc, "<");
+            rest = tail[1..];
+        }
+    }
+
+    fn evalInto(self: *Server, expr: []const u8, serial: u64, out: *std.ArrayListUnmanaged(u8), escape: bool) !void {
+        var arena_state = std.heap.ArenaAllocator.init(self.alloc);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        var session = self.db.session();
+        defer session.deinit();
+        var tx = try session.begin(.read_only);
+        defer tx.deinit();
+        var host = try zom.scm.interp.Host.init(arena, self.db, &tx, self.schema, self.classes);
+        host.controller = self.controller;
+        host.root_serial = self.rootSerialLocked();
+        var interp = zom.scm.interp.Interp{ .arena = arena, .host = &host };
+        const v = interp.evalTemplateExpr(serial, expr) catch {
+            try out.appendSlice(self.alloc, "<!-- jizz expr failed -->");
+            return;
+        };
+        const text: []const u8 = switch (v) {
+            .text => |t| try self.alloc.dupe(u8, t),
+            .int => |i| try std.fmt.allocPrint(self.alloc, "{d}", .{i}),
+            .boolean => |b| if (b) "true" else "false",
+            .nil => "",
+            else => "",
+        };
+        if (escape) {
+            for (text) |ch| {
+                switch (ch) {
+                    '<' => try out.appendSlice(self.alloc, "&lt;"),
+                    '>' => try out.appendSlice(self.alloc, "&gt;"),
+                    '&' => try out.appendSlice(self.alloc, "&amp;"),
+                    '"' => try out.appendSlice(self.alloc, "&quot;"),
+                    else => try out.append(self.alloc, ch),
+                }
+            }
+        } else {
+            try out.appendSlice(self.alloc, text);
+        }
+    }
+
+    fn rootSerialLocked(self: *Server) u64 {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        return self.cached_root;
+    }
+
+    fn serveAsset(self: *Server, conn: net.Conn, path: []const u8) !void {
+        const rel = path["/assets/".len..];
+        if (std.mem.indexOf(u8, rel, "..") != null) return respond(conn, 404, "text/plain", "nope", null);
+        const full = std.fmt.allocPrintSentinel(self.alloc, "{s}/assets/{s}", .{ self.assets_dir, rel }, 0) catch return;
+        const data = std.Io.Dir.cwd().readFileAlloc(self.io, full, self.alloc, .limited(16 << 20)) catch {
+            return respond(conn, 404, "text/plain", "not found", null);
+        };
+        const ctype: []const u8 = if (std.mem.endsWith(u8, rel, ".css"))
+            "text/css"
+        else if (std.mem.endsWith(u8, rel, ".js"))
+            "text/javascript"
+        else if (std.mem.endsWith(u8, rel, ".svg"))
+            "image/svg+xml"
+        else if (std.mem.endsWith(u8, rel, ".png"))
+            "image/png"
+        else
+            "application/octet-stream";
+        return respond(conn, 200, ctype, data, null);
+    }
+};

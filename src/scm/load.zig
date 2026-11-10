@@ -104,7 +104,20 @@ fn keyFieldDeep(a: *const map.Analysis, c: *const ir.Class, name: []const u8) ?D
     return null;
 }
 
+pub const Options = struct {
+    /// Serve mode (Stage 3): ALSO register the web layer — route
+    /// classes, view controllers, and the controller itself — so the
+    /// interpreter can execute route/render methods. Dict-typed refs
+    /// on those classes become collection properties (transient
+    /// dictionary shapes); refs to dropped targets are skipped.
+    include_web: bool = false,
+};
+
 pub fn load(alloc: std.mem.Allocator, s: *const ir.Schema) !LoadResult {
+    return loadOptions(alloc, s, .{});
+}
+
+pub fn loadOptions(alloc: std.mem.Allocator, s: *const ir.Schema, opts: Options) !LoadResult {
     var a = try map.analyze(alloc, s);
 
     // Controller-owned attr-keyed dictionaries (emit's
@@ -154,17 +167,53 @@ pub fn load(alloc: std.mem.Allocator, s: *const ir.Schema) !LoadResult {
         deferred = remaining;
     }
 
+    // Serve mode: the web layer (routes, view controllers) joins the
+    // registered set; the controller singleton's dictionaries become
+    // COLLECTIONS ON THE SYNTHETIC ROOT (ModelController.firstInstance
+    // subsumed into it — its methods dispatch through host.controller).
+    var web_classes: std.ArrayListUnmanaged(*const ir.Class) = .empty;
+    var controller_desc_override: ?registry.DynamicClassDesc = null;
+    if (opts.include_web) {
+        for (s.classes) |*c| {
+            const role = a.roleOf(c);
+            if (a.controller.len > 0 and std.mem.eql(u8, c.name, a.controller)) {
+                // The controller: folded into the Root descriptor —
+                // property ids hash under the EFFECTIVE class name so
+                // interpreter name lookups match.
+                controller_desc_override = try webClassDesc(alloc, &a, c, s, "Root");
+                continue;
+            }
+            const is_web = role == .route or role == .web or
+                (role == .controller and !std.mem.eql(u8, c.name, a.controller)) or
+                (role == .transient and c.attrs.len > 0);
+            if (!is_web) continue;
+            // Route classes instantiate even when empty (methods
+            // only); skip only empty non-route chrome.
+            if (c.attrs.len == 0 and c.refs.len == 0 and role != .route) continue;
+            try web_classes.append(alloc, c);
+            try a.decisions.add(alloc, c.name, "registered (web)", "serve mode: route/view class registered for interpreter dispatch");
+        }
+    }
+
     var classes: std.ArrayListUnmanaged(registry.DynamicClassDesc) = .empty;
     const root_struct = a.root_struct and controller_dicts.items.len > 0;
     if (root_struct) {
-        try classes.append(alloc, .{
-            .class_id = try classIdOf(alloc, "Root"),
-            .name = "Root",
-        });
-        try a.decisions.add(alloc, "(root)", "registered", "synthetic Root for controller-owned keyed dictionaries");
+        if (controller_desc_override) |d| {
+            try classes.append(alloc, d);
+            try a.decisions.add(alloc, "(root)", "registered", "synthetic Root carries the controller's dictionaries as collections (serve mode)");
+        } else {
+            try classes.append(alloc, .{
+                .class_id = try classIdOf(alloc, "Root"),
+                .name = "Root",
+            });
+            try a.decisions.add(alloc, "(root)", "registered", "synthetic Root for controller-owned keyed dictionaries");
+        }
     }
     for (sorted.items) |c| {
         try classes.append(alloc, try classDesc(alloc, &a, c, s, order, controller_dicts.items, root_struct));
+    }
+    for (web_classes.items) |c| {
+        try classes.append(alloc, try webClassDesc(alloc, &a, c, s, c.name));
     }
     return .{
         .classes = try classes.toOwnedSlice(alloc),
@@ -365,6 +414,71 @@ fn classDesc(
         .properties = try props.toOwnedSlice(alloc),
         .relationships = try rels.toOwnedSlice(alloc),
         .auto_props = try autos.toOwnedSlice(alloc),
+        .collection_props = try colls.toOwnedSlice(alloc),
+    };
+}
+
+/// Serve-mode descriptor for a web-layer class (route/view/controller):
+/// scalar attrs become dynamic properties; dictionary/array-typed refs
+/// become collection properties (the per-request transient shapes);
+/// references to registered domain classes become peer dynamic
+/// reference properties; everything else (framework bases) is skipped.
+fn webClassDesc(alloc: std.mem.Allocator, a: *map.Analysis, c: *const ir.Class, s: *const ir.Schema, effective_name: []const u8) !registry.DynamicClassDesc {
+    var props: std.ArrayListUnmanaged(registry.DynamicPropertyDesc) = .empty;
+    var colls: std.ArrayListUnmanaged(registry.CollectionPropDesc) = .empty;
+    const cid = try classIdOf(alloc, effective_name);
+
+    for (c.attrs) |at| {
+        if (jadeTypeToKind(at.jade_type)) |kind| {
+            try props.append(alloc, .{
+                .class_id = cid,
+                .property_id = try propIdOf(alloc, effective_name, at.name),
+                .name = at.name,
+                .kind = kind,
+            });
+        }
+    }
+    for (c.refs) |r| {
+        const target = a.classByName(r.target) orelse continue;
+        const role = a.roleOf(target);
+        if (role == .dict or role == .dyna_dict or role == .array) {
+            if (target.elem_class.len == 0) continue;
+            try colls.append(alloc, .{
+                .property_id = try propIdOf(alloc, effective_name, r.name),
+                .element_class_id = try classIdOf(alloc, target.elem_class),
+                .key_kind = .sequence,
+            });
+            try a.decisions.add(alloc, r.target, "owned seq (web)", try std.fmt.allocPrint(alloc, "{s}.{s} → collection property over {s}", .{ c.name, r.name, target.elem_class }));
+        } else if (role == .framework and (std.mem.eql(u8, r.target, "DynaDictionary") or
+            std.mem.eql(u8, r.target, "Dictionary") or std.mem.eql(u8, r.target, "Array")))
+        {
+            // Untyped dictionary base ref (`x: DynaDictionary`): a
+            // collection property with no fixed element class — the
+            // assigned value determines it.
+            try colls.append(alloc, .{
+                .property_id = try propIdOf(alloc, effective_name, r.name),
+                .element_class_id = 0,
+                .key_kind = .sequence,
+            });
+            try a.decisions.add(alloc, c.name, "owned seq (web)", try std.fmt.allocPrint(alloc, "{s}.{s} → untyped collection property", .{ c.name, r.name }));
+        } else if (role == .domain) {
+            // Peer reference to a domain class (route → user etc.).
+            try props.append(alloc, .{
+                .class_id = cid,
+                .property_id = try propIdOf(alloc, c.name, r.name),
+                .name = r.name,
+                .kind = .reference,
+                .optional = true,
+            });
+        }
+        // Controller/framework targets: skipped (the Root subsumes
+        // them; framework refs are host state).
+    }
+    _ = s;
+    return .{
+        .class_id = cid,
+        .name = effective_name,
+        .properties = try props.toOwnedSlice(alloc),
         .collection_props = try colls.toOwnedSlice(alloc),
     };
 }

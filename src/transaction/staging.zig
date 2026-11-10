@@ -139,6 +139,8 @@ pub fn dynamicRefEdges(tx: *Transaction, staged: StagedObject) Error![]const reg
     for (tx.db.registry.dynamicPropertiesOf(staged.class_id)) |desc| {
         if (desc.kind != .reference) continue;
         const view = (try codec.readProperty(staged.payload, desc.property_id)) orelse continue;
+        // Explicit .null = cleared reference: no edge.
+        if (view.tag != .reference) continue;
         if (view.value.len != 24) return error.CorruptionDetected;
         try out.append(a, .{
             .property_id = desc.property_id,
