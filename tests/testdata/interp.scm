@@ -12,9 +12,11 @@ typeHeaders
 	Gadget subclassOf Items;
 	ContentByID subclassOf MemberKeyDictionary loadFactor = 66;
 	Gadgets subclassOf MemberKeyDictionary loadFactor = 66;
+	Parts subclassOf Array;
 membershipDefinitions
 	ContentByID of Widget;
 	Gadgets of Gadget;
+	Parts of Gadget;
 typeDefinitions
 	RootSchemaApp completeDefinition
 	(
@@ -45,6 +47,7 @@ typeDefinitions
 		myController:                  ModelController   explicitEmbeddedInverse, protected;
 		allGadgets:                    Gadgets   explicitInverse;
 		allActive:                     Gadgets  where Gadget::isActive explicitInverse;
+		parts:                         Parts;
 	jadeMethodDefinitions
 		init(
 			setId: StringUtf8;
@@ -63,6 +66,16 @@ typeDefinitions
 			lbl: StringUtf8): StringUtf8;
 		switchKind(): StringUtf8;
 		rangeSum(): Integer;
+		addPart(
+			g: Gadget) updating;
+		partCount(): Integer;
+		firstPartLabel(): StringUtf8;
+		partAt(
+			i: Integer): StringUtf8;
+		hasPart(
+			g: Gadget): Boolean;
+		clearParts() updating;
+		countActiveParts(): Integer;
 	)
 	Gadget completeDefinition
 	(
@@ -244,6 +257,94 @@ begin
 		sum += i;
 	endforeach;
 	return sum;
+end;
+}
+addPart
+{
+addPart(g: Gadget) updating;
+
+vars
+
+begin
+	if self.parts.size() >= 3 then
+		FatalError.raise_(1, "too many parts");
+	endif;
+	self.parts.add(g);
+end;
+}
+partCount
+{
+partCount(): Integer;
+
+vars
+
+begin
+	return self.parts.size();
+end;
+}
+firstPartLabel
+{
+firstPartLabel(): StringUtf8;
+
+vars
+	g: Gadget;
+
+begin
+	g := self.parts.first;
+	if g = null then
+		return "empty";
+	endif;
+	return g.labelTwice();
+end;
+}
+partAt
+{
+partAt(i: Integer): StringUtf8;
+
+vars
+	g: Gadget;
+
+begin
+	g := self.parts[i];
+	if g = null then
+		return "none";
+	endif;
+	return g.label;
+end;
+}
+hasPart
+{
+hasPart(g: Gadget): Boolean;
+
+vars
+
+begin
+	return self.parts.includes(g);
+end;
+}
+clearParts
+{
+clearParts() updating;
+
+vars
+
+begin
+	self.parts.clear;
+end;
+}
+countActiveParts
+{
+countActiveParts(): Integer;
+
+vars
+	g: Gadget;
+	count: Integer;
+
+begin
+	foreach g in self.parts where g.active = true do
+		count += 1;
+	endforeach;
+	return count;
 end;
 }
 	)

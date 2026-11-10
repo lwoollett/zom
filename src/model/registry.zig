@@ -180,6 +180,11 @@ pub const DynamicClassDesc = struct {
     /// OWN auto-increment properties (inherited counters merge from
     /// the parent chain; the declaring ancestor owns the identity).
     auto_props: []const AutoPropDesc = &.{},
+    /// OWN collection-valued properties (JADE Array / duplicates-
+    /// allowed dict references): the payload property holds the owned
+    /// collection's serial (24-byte reference encoding); S4.1
+    /// ownership validation checks element class + key kind.
+    collection_props: []const CollectionPropDesc = &.{},
 };
 
 /// Registry-owned storage backing a dynamic class's vtable (deep
@@ -189,6 +194,7 @@ const DynamicClassOwned = struct {
     name: []const u8 = "",
     rels: []RelationshipDesc = &.{},
     auto_props: []AutoPropDesc = &.{},
+    collection_props: []CollectionPropDesc = &.{},
 
     fn deinit(self: *DynamicClassOwned, alloc: std.mem.Allocator) void {
         if (self.name.len > 0) alloc.free(self.name);
@@ -205,6 +211,7 @@ const DynamicClassOwned = struct {
             if (ap.scope_field) |sf| alloc.free(sf);
         }
         if (self.auto_props.len > 0) alloc.free(self.auto_props);
+        if (self.collection_props.len > 0) alloc.free(self.collection_props);
         self.* = .{};
     }
 };
@@ -441,6 +448,13 @@ pub const Registry = struct {
         owned.auto_props = self.alloc.alloc(AutoPropDesc, parent_autos.len + desc.auto_props.len) catch return error.OutOfMemory;
         for (parent_autos, 0..) |ap, i| owned.auto_props[i] = try self.dupeAutoPropDesc(ap);
         for (desc.auto_props, parent_autos.len..) |ap, i| owned.auto_props[i] = try self.dupeAutoPropDesc(ap);
+        const parent_colls: []const CollectionPropDesc = if (desc.parent_class_id != 0)
+            self.by_class.get(desc.parent_class_id).?.collection_props
+        else
+            &.{};
+        owned.collection_props = self.alloc.alloc(CollectionPropDesc, parent_colls.len + desc.collection_props.len) catch return error.OutOfMemory;
+        for (parent_colls, 0..) |cp, i| owned.collection_props[i] = cp;
+        for (desc.collection_props, parent_colls.len..) |cp, i| owned.collection_props[i] = cp;
 
         const stored = self.alloc.create(ClassVTable) catch return error.OutOfMemory;
         errdefer self.alloc.destroy(stored);
@@ -450,6 +464,7 @@ pub const Registry = struct {
             .parent_class_id = desc.parent_class_id,
             .rels = owned.rels,
             .auto_props = owned.auto_props,
+            .collection_props = owned.collection_props,
             .edges_of = dynamicEdgesOf,
             .null_edge = dynamicNullEdge,
             .key_of = dynamicKeyOf,

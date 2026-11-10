@@ -38,6 +38,13 @@ pub const Error = error{
     OutOfMemory,
 };
 
+/// The loader's dynamic property-id derivation (jade.<class>.<field>)
+/// — mirrored here for name→property matching on collection props.
+fn jadePropId(alloc: std.mem.Allocator, class_name: []const u8, field: []const u8) !u32 {
+    const s = try std.fmt.allocPrint(alloc, "jade.{s}.{s}", .{ class_name, field });
+    return @import("../model/auto_id.zig").hash32(s);
+}
+
 pub const Value = union(enum) {
     nil,
     int: i64,
@@ -53,6 +60,9 @@ pub const Value = union(enum) {
     extent: []const u8,
     /// A numeric range (`foreach i in a to b`).
     range: Range,
+    /// An owned ordered collection (JADE Array reference): lazy — the
+    /// backing seq is created on first mutation.
+    seq: *SeqVal,
 
     pub fn isNil(self: Value) bool {
         return self == .nil;
@@ -75,6 +85,15 @@ pub const Range = struct {
     lo: i64,
     hi: i64,
     down: bool = false,
+};
+
+pub const SeqVal = struct {
+    owner_serial: u64,
+    prop_name: []const u8,
+    prop_id: u32,
+    elem_class: []const u8,
+    /// null until the backing collection exists (created on first add).
+    coll_serial: ?u64 = null,
 };
 
 /// Host bindings: the database, the loaded schema, and the class-name
@@ -171,6 +190,10 @@ pub const Interp = struct {
         self_serial: ?u64,
         args: []const Arg,
     ) Error!Value {
+        // Each top-level call gets fresh diagnostics (a second failure
+        // on a reused Interp must not report the first call's error).
+        self.err = null;
+        self.cur_line = "";
         const cls = map.findClass(self.host.schema, class_name) orelse
             return self.fail("no class {s} in schema", .{class_name});
         const found = self.findMethodOn(cls, method_name) orelse
@@ -764,6 +787,21 @@ pub const Interp = struct {
                     if (frame.returning) return;
                 }
             },
+            .seq => |seq| {
+                const cs = seq.coll_serial orelse return;
+                const members = self.host.tx.seqMembersRaw(cs, self.arena) catch |e| {
+                    return self.fail("seqMembers: {any}", .{e});
+                };
+                for (members) |serial| {
+                    try frame.locals.put(self.arena, var_name, .{ .ref = serial });
+                    if (where_toks.len > 0) {
+                        const keep = try self.evalExpr(frame, where_toks);
+                        if (!(keep == .boolean and keep.boolean)) continue;
+                    }
+                    try self.execStmts(frame, s.children);
+                    if (frame.returning) return;
+                }
+            },
             .range => |r| {
                 var i = r.lo;
                 const step: i64 = if (r.down) -1 else 1;
@@ -982,6 +1020,11 @@ pub const Interp = struct {
         if (self.host.id_to_name.get(cid)) |cname| {
             if (findConst(self.host.schema, cname, name)) |k| return constToValue(k);
         }
+        // Owned-collection reference (JADE Array / duplicates dict):
+        // the payload property holds the seq's serial; absent = empty.
+        if (self.host.id_to_name.get(cid)) |cname| {
+            if (try self.resolveSeqRef(cid, cname, name, serial)) |v| return v;
+        }
         // Dictionary-typed reference (allContentState): resolves to the
         // inverse of the elem's parent ref, optionally where-filtered.
         if (self.host.id_to_name.get(cid)) |cname| {
@@ -1002,6 +1045,33 @@ pub const Interp = struct {
                 return self.fail("setDynamic({s}): {any}", .{ name, e });
             };
             return;
+        }
+        // Collection-valued property: splice the collection serial as
+        // a 24-byte reference (or clear it with .null). Matched by the
+        // loader's property-id hash (jade.<class>.<ref>).
+        if (self.host.id_to_name.get(cid)) |owner_name| {
+            const want_pid = jadePropId(self.arena, owner_name, name) catch return error.OutOfMemory;
+            for (vt.collection_props) |cp2| {
+                if (cp2.property_id != want_pid) continue;
+            const raw = self.host.tx.readRaw(serial) catch |e|
+                return self.fail("readRaw: {any}", .{e});
+            const a = self.arena;
+            var bytes: []u8 = &.{};
+            var tag2: codec.Tag = .null;
+            if (value == .ref) {
+                tag2 = .reference;
+                bytes = try a.alloc(u8, 24);
+                @memcpy(bytes[0..16], &self.host.db.db_id);
+                std.mem.writeInt(u64, bytes[16..24], value.ref, .little);
+            } else if (value != .nil) {
+                return self.fail("collection property {s} assigned non-reference", .{name});
+            }
+            const new_payload2 = codec.replaceProperty(a, raw.payload, cp2.property_id, tag2, bytes) catch return error.OutOfMemory;
+                self.host.tx.updateRaw(serial, cid, raw.layout_version, new_payload2) catch |e| {
+                    return self.fail("updateRaw({s}): {any}", .{ name, e });
+                };
+                return;
+            }
         }
         for (vt.rels) |rel| {
             if (!std.mem.eql(u8, rel.name, name)) continue;
@@ -1054,7 +1124,7 @@ pub const Interp = struct {
             .boolean => |b| .{ .boolean = b },
             .ref => |s| .{ .reference = .{ .database_id = self.host.db.db_id, .serial = s } },
             .nil => .{ .text = "" }, // dynamic null: text "" is the closest MVP mapping
-            .coll, .extent, .range => return self.fail("collection value into a {s} property", .{@tagName(kind)}),
+            .coll, .extent, .range, .seq => return self.fail("collection value into a {s} property", .{@tagName(kind)}),
         };
     }
 
@@ -1332,6 +1402,17 @@ pub const Interp = struct {
                     {
                         return .{ .text = t.text }; // marker; readOn interprets
                     }
+                    // JADE builtin exception classes (FatalError et
+                    // al.) live outside the scm: an unknown identifier
+                    // followed by `.raise_` becomes an exception-class
+                    // marker so callOn can abort with the message.
+                    if (self.pos + 2 <= self.toks.len and
+                        self.toks[self.pos].kind == .op and std.mem.eql(u8, self.toks[self.pos].text, ".") and
+                        self.pos + 1 < self.toks.len and self.toks[self.pos + 1].kind == .ident and
+                        std.mem.eql(u8, self.toks[self.pos + 1].text, "raise_"))
+                    {
+                        return .{ .text = t.text };
+                    }
                     return self.interp.fail("unknown identifier {s}", .{t.text});
                 },
                 .op => {
@@ -1382,6 +1463,64 @@ pub const Interp = struct {
             .int => |v| .{ .int = v },
             .char => |c| .{ .text = &[_]u8{c} },
         };
+    }
+
+    /// Resolve an owned-collection IR ref (Array subclass or
+    /// duplicates-allowed dict) into a lazy seq value. Returns null
+    /// when `name` is not a collection ref of the receiver's class.
+    fn resolveSeqRef(self: *Interp, cid: u64, owner_class: []const u8, ref_name: []const u8, owner_serial: u64) Error!?Value {
+        // Registered collection props are authoritative (the loader
+        // maps exactly the array/duplicates-dict refs).
+        const vt = self.host.db.registry.classFor(cid) orelse return null;
+        for (vt.collection_props) |cp| {
+            // Match the REF NAME through the loader's property-id hash.
+            const want_pid = jadePropId(self.arena, owner_class, ref_name) catch return error.OutOfMemory;
+            if (cp.property_id != want_pid) continue;
+            const elem_name = self.host.id_to_name.get(cp.element_class_id) orelse
+                return self.fail("collection element class {d} not registered", .{cp.element_class_id});
+            const sv = self.arena.create(SeqVal) catch return error.OutOfMemory;
+            sv.* = .{
+                .owner_serial = owner_serial,
+                .prop_name = ref_name,
+                .prop_id = cp.property_id,
+                .elem_class = elem_name,
+                .coll_serial = null,
+            };
+            // Existing collection serial from the payload, if any.
+            const raw = self.host.tx.readRaw(owner_serial) catch return null;
+            if (codec.readProperty(raw.payload, cp.property_id) catch null) |view| {
+                if (view.tag == .reference and view.value.len == 24) {
+                    sv.coll_serial = std.mem.readInt(u64, view.value[16..24], .little);
+                }
+            }
+            return .{ .seq = sv };
+        }
+        return null;
+    }
+
+    /// The seq's backing serial, creating the collection and splicing
+    /// it into the owner's payload on first use.
+    fn ensureSeq(self: *Interp, seq: *SeqVal) Error!u64 {
+        if (seq.coll_serial) |cs| return cs;
+        const elem_id = self.host.name_to_id.get(seq.elem_class) orelse
+            return self.fail("seq element class {s} not registered", .{seq.elem_class});
+        const cs = self.host.tx.createSeqRaw(elem_id) catch |e| {
+            return self.fail("createSeqRaw({s}): {any}", .{ seq.elem_class, e });
+        };
+        // Store the collection serial in the owner's payload property
+        // (24-byte reference encoding, same as typed SeqRef fields).
+        const raw = self.host.tx.readRaw(seq.owner_serial) catch |e|
+            return self.fail("readRaw: {any}", .{e});
+        const a = self.arena;
+        const buf = try a.alloc(u8, 24);
+        @memcpy(buf[0..16], &self.host.db.db_id);
+        std.mem.writeInt(u64, buf[16..24], cs, .little);
+        const new_payload = codec.replaceProperty(a, raw.payload, seq.prop_id, .reference, buf) catch return error.OutOfMemory;
+        self.host.tx.updateRaw(seq.owner_serial, raw.class_id, raw.layout_version, new_payload) catch |e| {
+            return self.fail("updateRaw({s}): {any}", .{ seq.prop_name, e });
+        };
+        seq.coll_serial = cs;
+        return cs;
     }
 
     /// Resolve a dict-typed IR ref into a runtime collection value by
@@ -1455,6 +1594,15 @@ pub const Interp = struct {
     /// member-key field (the back-ref relationship's first key
     /// property) equals `key`. Nil when absent (JADE dict indexing).
     fn indexColl(self: *Interp, base: Value, key: Value) Error!Value {
+        if (base == .seq) {
+            if (key != .int) return self.fail("seq index must be an integer", .{});
+            const cs = base.seq.coll_serial orelse return .nil;
+            const members = self.host.tx.seqMembersRaw(cs, self.arena) catch |e| {
+                return self.fail("seqMembers: {any}", .{e});
+            };
+            if (key.int < 0 or key.int >= members.len) return .nil;
+            return .{ .ref = members[@intCast(key.int)] };
+        }
         if (base != .coll) return self.fail("indexed access needs a dictionary", .{});
         const coll = base.coll;
         const members = try self.collMembers(coll);
@@ -1519,6 +1667,39 @@ pub const Interp = struct {
                 }
                 return self.fail("no member {s} on string", .{name});
             },
+            .seq => |seq| {
+                // Niladic collection operations in property form
+                // (`self.playersCalled.clear;` — JADE omits parens).
+                if (std.mem.eql(u8, name, "clear")) {
+                    const cs = seq.coll_serial orelse return .nil;
+                    self.host.tx.seqClearRaw(cs) catch |e| {
+                        return self.fail("seqClear: {any}", .{e});
+                    };
+                    return .nil;
+                }
+                if (std.mem.eql(u8, name, "size")) {
+                    const cs = seq.coll_serial orelse return .{ .int = 0 };
+                    const members = self.host.tx.seqMembersRaw(cs, self.arena) catch |e| {
+                        return self.fail("seqMembers: {any}", .{e});
+                    };
+                    return .{ .int = @intCast(members.len) };
+                }
+                const cs = seq.coll_serial orelse return .nil;
+                const members = self.host.tx.seqMembersRaw(cs, self.arena) catch |e| {
+                    return self.fail("seqMembers: {any}", .{e});
+                };
+                if (members.len == 0) return .nil;
+                if (std.mem.eql(u8, name, "first")) return .{ .ref = members[0] };
+                if (std.mem.eql(u8, name, "last")) return .{ .ref = members[members.len - 1] };
+                return self.fail("unsupported collection member {s}", .{name});
+            },
+            .coll => |coll| {
+                if (std.mem.eql(u8, name, "size")) {
+                    const members = try self.collMembers(coll);
+                    return .{ .int = @intCast(members.len) };
+                }
+                return self.fail("unsupported dictionary member {s}", .{name});
+            },
             .nil => return self.fail("null deref reading .{s}", .{name}),
             else => return self.fail("no member {s} on {s}", .{ name, @tagName(base) }),
         }
@@ -1554,6 +1735,41 @@ pub const Interp = struct {
             }
             return self.fail("unsupported dictionary method {s}", .{name});
         }
+        if (recv == .seq) {
+            const seq = recv.seq;
+            if (std.mem.eql(u8, name, "add") or std.mem.eql(u8, name, "append")) {
+                if (args.len != 1 or args[0] != .ref) return self.fail("{s}(ref)", .{name});
+                const cs = try self.ensureSeq(seq);
+                self.host.tx.seqAppendRaw(cs, args[0].ref) catch |e| {
+                    return self.fail("seqAdd: {any}", .{e});
+                };
+                return .nil;
+            }
+            if (std.mem.eql(u8, name, "size")) {
+                const cs = seq.coll_serial orelse return .{ .int = 0 };
+                const members = self.host.tx.seqMembersRaw(cs, self.arena) catch |e| {
+                    return self.fail("seqMembers: {any}", .{e});
+                };
+                return .{ .int = @intCast(members.len) };
+            }
+            if (std.mem.eql(u8, name, "includes")) {
+                if (args.len != 1 or args[0] != .ref) return self.fail("includes(ref)", .{});
+                const cs = seq.coll_serial orelse return .{ .boolean = false };
+                const members = self.host.tx.seqMembersRaw(cs, self.arena) catch return error.InterpFailed;
+                for (members) |m| {
+                    if (m == args[0].ref) return .{ .boolean = true };
+                }
+                return .{ .boolean = false };
+            }
+            if (std.mem.eql(u8, name, "clear")) {
+                const cs = seq.coll_serial orelse return .nil;
+                self.host.tx.seqClearRaw(cs) catch |e| {
+                    return self.fail("seqClear: {any}", .{e});
+                };
+                return .nil;
+            }
+            return self.fail("unsupported collection method {s}", .{name});
+        }
         if (recv == .extent) {
             if (std.mem.eql(u8, name, "size")) {
                 const cid = self.host.name_to_id.get(recv.extent) orelse
@@ -1565,9 +1781,31 @@ pub const Interp = struct {
             }
             return self.fail("unsupported extent method {s}", .{name});
         }
+        // JADE exceptions: `<ExceptionClass>.raise_(code, "message")`
+        // aborts the method loudly (no catch blocks in the corpus).
+        // The receiver is a class-name marker (text).
+        if (recv == .text and std.mem.eql(u8, name, "raise_")) {
+            var code: i64 = 0;
+            var msg: []const u8 = "";
+            if (args.len >= 1 and args[0] == .int) code = args[0].int;
+            if (args.len >= 2 and args[1] == .text) msg = args[1].text;
+            return self.fail("exception {s} {d}: {s}", .{ recv.text, code, msg });
+        }
         switch (recv) {
-            .coll, .extent, .range => return self.fail("only dictionary operations are supported on collections", .{}),
+            .coll, .extent, .range, .seq => return self.fail("only collection operations are supported on collections", .{}),
             .ref => |serial| {
+                // Framework methods (declared on JADE Object, not in the
+                // schema): host builtins before IR dispatch.
+                if (std.mem.eql(u8, name, "updateObjectEdition")) {
+                    // Orb live-update poke — the host push surface
+                    // (Stage 3); a no-op here.
+                    return .nil;
+                }
+                if (std.mem.eql(u8, name, "beginTimer") or std.mem.eql(u8, name, "endTimer")) {
+                    // Timers are the app host's job (Stage 3); accepted
+                    // as no-ops so engine methods run.
+                    return .nil;
+                }
                 // Virtual dispatch through the runtime class chain.
                 const cname = try self.classNameOf(serial);
                 const cls = map.findClass(self.host.schema, cname) orelse
@@ -1622,6 +1860,12 @@ pub const Interp = struct {
             }
             if (std.mem.eql(u8, name, "String") or std.mem.eql(u8, name, "StringUtf8")) {
                 return .{ .text = try std.fmt.allocPrint(self.arena, "{d}", .{recv.int}) };
+            }
+            if (std.mem.eql(u8, name, "Decimal")) {
+                // Integer → Decimal units at the corpus's fixed scale:
+                // carried as int (division stays integer — documented
+                // divergence).
+                return recv;
             }
         }
         // String methods.
@@ -1690,7 +1934,7 @@ pub const Interp = struct {
             .boolean => |b| if (b) "true" else "false",
             .nil => "",
             .ref => return self.fail("object reference in string concatenation", .{}),
-            .coll, .extent, .range => return self.fail("collection value in string concatenation", .{}),
+            .coll, .extent, .range, .seq => return self.fail("collection value in string concatenation", .{}),
         };
     }
 };

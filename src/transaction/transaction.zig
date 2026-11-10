@@ -2587,6 +2587,65 @@ pub const Transaction = struct {
         return serial;
     }
 
+    /// Raw seq append (dynamic/owned-collection face): resolve the
+    /// member (read dependency + existence) and append at the next
+    /// position — the same bytes seqAppend stages for typed handles.
+    pub fn seqAppendRaw(self: *Transaction, coll_serial: u64, member_serial: u64) Error!void {
+        try self.requireActive();
+        try self.requireWrite();
+        _ = try staging.resolveSerial(self, member_serial);
+        const meta = try self.checkCollection(.sequence, coll_serial);
+        const d = try self.collectionDelta(coll_serial, meta);
+        const a = self.arena();
+        const entries = try self.seqOverlay(coll_serial, d);
+        const next: u64 = if (entries.items.len == 0)
+            0
+        else
+            std.mem.readInt(u64, entries.items[entries.items.len - 1].key[0..8], .big) + 1;
+        var kb: [8]u8 = undefined;
+        const key = try a.dupe(u8, posToKey(next, &kb));
+        try entries.append(a, .{ .key = key, .member = member_serial });
+    }
+
+    /// Raw seq members in position order (dynamic face).
+    pub fn seqMembersRaw(self: *Transaction, coll_serial: u64, alloc: std.mem.Allocator) Error![]u64 {
+        try self.requireActive();
+        _ = try self.checkCollection(.sequence, coll_serial);
+        const entries = try self.finalEntries(coll_serial, self.arena());
+        const out = alloc.alloc(u64, entries.items.len) catch return error.OutOfMemory;
+        for (entries.items, 0..) |e, i| out[i] = e.member;
+        return out;
+    }
+
+    /// Raw seq remove-at (index semantics, tail shifts left — the
+    /// typed seqRemoveAt rules).
+    pub fn seqRemoveAtRaw(self: *Transaction, coll_serial: u64, position: u64) Error!void {
+        try self.requireActive();
+        try self.requireWrite();
+        const meta = try self.checkCollection(.sequence, coll_serial);
+        const d = try self.collectionDelta(coll_serial, meta);
+        const a = self.arena();
+        const entries = try self.seqOverlay(coll_serial, d);
+        if (position >= entries.items.len) return error.NotFound;
+        _ = entries.orderedRemove(@intCast(position));
+        var i: usize = @intCast(position);
+        while (i < entries.items.len) : (i += 1) {
+            const pos = std.mem.readInt(u64, entries.items[i].key[0..8], .big);
+            var kb: [8]u8 = undefined;
+            entries.items[i].key = try a.dupe(u8, posToKey(pos - 1, &kb));
+        }
+    }
+
+    /// Raw seq clear: drop every entry (JADE Array.clear).
+    pub fn seqClearRaw(self: *Transaction, coll_serial: u64) Error!void {
+        try self.requireActive();
+        try self.requireWrite();
+        const meta = try self.checkCollection(.sequence, coll_serial);
+        const d = try self.collectionDelta(coll_serial, meta);
+        const entries = try self.seqOverlay(coll_serial, d);
+        entries.clearRetainingCapacity();
+    }
+
     pub fn deleteCollectionRaw(self: *Transaction, coll_serial: u64) Error!void {
         return self.deleteCollection(.{ .oid = .{ .database_id = self.db.db_id, .serial = coll_serial } });
     }
