@@ -10,6 +10,17 @@ const std = @import("std");
 const zom = @import("zom");
 const net = zom.net;
 
+/// Host file reader IO: read_file is a bare fn pointer (no context
+/// param), so the handle rides module-level storage set at
+/// Server.open (the File facsimile reads binary uploads).
+var read_io: ?*std.Io = null;
+var read_io_storage: std.Io = undefined;
+
+fn readFileIo(path: []const u8, alloc: std.mem.Allocator) anyerror![]const u8 {
+    const io = read_io orelse return error.NoIo;
+    return std.Io.Dir.cwd().readFileAlloc(io.*, path, alloc, .limited(16 << 20));
+}
+
 pub const Server = struct {
     alloc: std.mem.Allocator,
     io: std.Io,
@@ -70,6 +81,8 @@ pub const Server = struct {
         for (classes) |c| {
             try self.by_name.put(alloc, c.name, c.class_id);
         }
+        read_io_storage = io;
+        read_io = &read_io_storage;
         // Boot: reload DURABLE sessions (restart keeps cookies valid)
         // and their session-owned ViewControllers.
         if (session_class_id != 0) {
@@ -533,6 +546,7 @@ pub const Server = struct {
 
         var host = try zom.scm.interp.Host.init(arena, self.db, &tx, self.schema, self.classes);
         host.controller = self.controller;
+        host.read_file = readFileIo;
         host.root_serial = blk: {
             const root_class = self.by_name.get("Root") orelse break :blk 0;
             const existing = try tx.allInstancesRaw(root_class, arena);
@@ -846,6 +860,7 @@ pub const Server = struct {
         }
         var host = try zom.scm.interp.Host.init(arena, self.db, &tx, self.schema, self.classes);
         host.controller = self.controller;
+        host.read_file = readFileIo;
         host.root_serial = self.cached_root;
         var orb = orb_host;
         orb.ctx = &req_ctx;
@@ -1206,6 +1221,7 @@ pub const Server = struct {
         defer tx.deinit();
         var host = try zom.scm.interp.Host.init(arena, self.db, &tx, self.schema, self.classes);
         host.controller = self.controller;
+        host.read_file = readFileIo;
         host.root_serial = self.rootSerialLocked();
         var interp = zom.scm.interp.Interp{ .arena = arena, .host = &host };
         const v2 = interp.evalTemplateExpr(serial, expr) catch {

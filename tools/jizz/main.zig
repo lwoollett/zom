@@ -181,6 +181,44 @@ pub fn main(init: std.process.Init) !void {
         try err_out.flush();
         return e;
     };
+    // Framework facsimile classes with interpreter-implemented
+    // methods: `File` — binary reads for getFileData-style bodies
+    // (fileName/kind/mode/fileLength props; open()/readBinary());
+    // `JadeRegexResult` — JadeRegex@split out-param rows.
+    const file_class_id = zom.scm.load.hostClassId(arena, "File") catch return error.OutOfMemory;
+    const file_desc = zom.DynamicClassDesc{
+        .class_id = file_class_id,
+        .name = "File",
+        .properties = &.{
+            .{ .class_id = file_class_id, .property_id = try zom.scm.load.hostPropId(arena, "File", "fileName"), .name = "fileName", .kind = .text },
+            .{ .class_id = file_class_id, .property_id = try zom.scm.load.hostPropId(arena, "File", "kind"), .name = "kind", .kind = .int_signed },
+            .{ .class_id = file_class_id, .property_id = try zom.scm.load.hostPropId(arena, "File", "mode"), .name = "mode", .kind = .int_signed },
+            .{ .class_id = file_class_id, .property_id = try zom.scm.load.hostPropId(arena, "File", "fileLength"), .name = "fileLength", .kind = .int_signed },
+        },
+    };
+    db.registerDynamicClass(file_desc) catch |e| {
+        try err_out.print("jizz: registerDynamicClass(File) failed: {any}\n", .{e});
+        try err_out.flush();
+        return e;
+    };
+    const regex_class_id = zom.scm.load.hostClassId(arena, "JadeRegexResult") catch return error.OutOfMemory;
+    const regex_desc = zom.DynamicClassDesc{
+        .class_id = regex_class_id,
+        .name = "JadeRegexResult",
+        .properties = &.{},
+    };
+    db.registerDynamicClass(regex_desc) catch |e| {
+        try err_out.print("jizz: registerDynamicClass(JadeRegexResult) failed: {any}\n", .{e});
+        try err_out.flush();
+        return e;
+    };
+    // The interpreter's class list: scm classes + the injected
+    // framework classes, so `create x transient` and bare class
+    // markers resolve them like schema classes.
+    const host_classes = try arena.alloc(zom.DynamicClassDesc, loaded.classes.len + 2);
+    @memcpy(host_classes[0..loaded.classes.len], loaded.classes);
+    host_classes[loaded.classes.len] = file_desc;
+    host_classes[loaded.classes.len + 1] = regex_desc;
     // The .scm's directory (script-rooted data files, addHtmlTemplate
     // fallbacks).
     const scm_dir = if (std.mem.lastIndexOfScalar(u8, scm_path, '/')) |p| scm_path[0..p] else ".";
@@ -192,7 +230,7 @@ pub fn main(init: std.process.Init) !void {
         .by_name = by_name,
         .decisions = loaded.decisions,
         .schema = &schema,
-        .classes = loaded.classes,
+        .classes = host_classes,
         .controller = loaded.controller,
         .scm_dir = scm_dir,
     };
@@ -216,7 +254,7 @@ pub fn main(init: std.process.Init) !void {
     if (serve_dir) |dir| {
         // Stage 3: serve the app over HTTP (routes from the scm IR,
         // templates from the app dir, sessions via cookie).
-        var server = try serve_mod.Server.open(init.gpa, io, db, &schema, loaded.classes, loaded.controller, schema.routes, dir, serve_port, session_class_id);
+        var server = try serve_mod.Server.open(init.gpa, io, db, &schema, host_classes, loaded.controller, schema.routes, dir, serve_port, session_class_id);
         if (server.by_name.get("Root")) |rc| {
             const vt = db.registry.classFor(rc).?;
             std.debug.print("jizz serve: Root class {d}: {d} props, {d} colls, {d} rels\n", .{ rc, db.registry.dynamicPropertiesOf(rc).len, vt.collection_props.len, vt.rels.len });

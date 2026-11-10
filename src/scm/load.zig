@@ -275,6 +275,45 @@ fn classDesc(
         }
     }
 
+    // UNREGISTERED ancestors (filtered bases like TAFPersistent):
+    // their attrs never arrive via the registry parent chain —
+    // re-register them here under this class. Property ids hash
+    // under the DECLARING ancestor, the same scheme the keyed-dict
+    // relationships use (keyAttrDeep/mkPids), so member keys on
+    // inherited fields (photoByGuid ← TAFPersistent.guid) derive.
+    // Stops at the first REGISTERED ancestor (its props arrive via
+    // the parent chain); nearest declaration wins (shadowing).
+    {
+        var seen: std.ArrayListUnmanaged([]const u8) = .empty;
+        for (c.attrs) |at| try seen.append(alloc, at.name);
+        var cur_name = c.parent;
+        var hops: usize = 0;
+        while (cur_name.len > 0 and !std.mem.eql(u8, cur_name, "?") and hops < 128) : (hops += 1) {
+            if (containsClass(domain, cur_name)) break;
+            const anc = a.classByName(cur_name) orelse break;
+            for (anc.attrs) |*at| {
+                var shadowed = false;
+                for (seen.items) |sn| {
+                    if (std.mem.eql(u8, sn, at.name)) shadowed = true;
+                }
+                if (shadowed) continue;
+                try seen.append(alloc, at.name);
+                if (jadeTypeToKind(at.jade_type)) |kind| {
+                    try props.append(alloc, .{
+                        .class_id = cid,
+                        .property_id = try propIdOf(alloc, anc.name, at.name),
+                        .name = at.name,
+                        .kind = kind,
+                    });
+                    try a.decisions.add(alloc, c.name, "inherited attr", try std.fmt.allocPrint(alloc, "{s} ← {s} (unregistered base)", .{ at.name, anc.name }));
+                } else {
+                    try a.decisions.add(alloc, c.name, "skipped inherited attr", try std.fmt.allocPrint(alloc, "{s}: {s} (from {s}) has no runtime property kind", .{ at.name, at.type_name, anc.name }));
+                }
+            }
+            cur_name = anc.parent;
+        }
+    }
+
     // Controller-owned keyed dictionaries: the elem's root ref
     // (restrict + member key), mirroring the emitted `.root`.
     if (root_struct) {

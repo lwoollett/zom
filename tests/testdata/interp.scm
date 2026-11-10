@@ -78,6 +78,7 @@ typeDefinitions
 		countActiveParts(): Integer;
 		classify(
 			n: Integer): StringUtf8;
+		frameworkNative(path: String): String;
 	)
 	Gadget completeDefinition
 	(
@@ -106,6 +107,33 @@ inverseDefinitions
 typeSources
 	Widget (
 	jadeMethodSources
+frameworkNative
+{
+frameworkNative(path: String): String;
+
+vars
+	file : File;
+	regexResult : JadeRegexResult;
+	first, second : String;
+	buf : Binary[8];
+
+begin
+	create regexResult transient;
+	JadeRegex@split("alpha;beta",";",true,regexResult);
+	first := regexResult.at(1).value;
+	second := regexResult.at(2).value;
+	create file transient;
+	file.fileName := path;
+	file.kind := File.Kind_Binary;
+	file.mode := File.Mode_IO;
+	file.open();
+	buf := "";
+	return first & "-" & second & "-" & file.readBinary(file.fileLength);
+epilog
+	delete file;
+	delete regexResult;
+end;
+}
 init
 {
 init(setId: StringUtf8; setKind: StringUtf8; setScore: Integer) updating;
