@@ -76,6 +76,8 @@ typeDefinitions
 			g: Gadget): Boolean;
 		clearParts() updating;
 		countActiveParts(): Integer;
+		classify(
+			n: Integer): StringUtf8;
 	)
 	Gadget completeDefinition
 	(
@@ -330,6 +332,26 @@ vars
 
 begin
 	self.parts.clear;
+end;
+}
+classify
+{
+classify(n: Integer): StringUtf8;
+
+vars
+
+begin
+	if n < 0 then
+		return "neg";
+	elseif n = 0 then
+		return "zero";
+	elseif n < 10 then
+		return "small";
+	elseif n < 100 then
+		return "medium";
+	else
+		return "large";
+	endif;
 end;
 }
 countActiveParts

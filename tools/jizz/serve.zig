@@ -207,11 +207,15 @@ pub const Server = struct {
         session_user: ?u64 = null,
         new_session: ?u64 = null, // sessionStart wants a cookie set
         session_end: bool = false,
+        /// The REQUEST's interpreter: template expressions evaluate in
+        /// the request transaction so uncommitted objects (route,
+        /// error holders, transients) are visible.
+        interp: ?*zom.scm.interp.Interp = null,
     };
 
     fn orbBind(ctx_ptr: *anyopaque, name: []const u8, serial: u64) anyerror![]const u8 {
         const ctx: *ReqCtx = @ptrCast(@alignCast(ctx_ptr));
-        return renderTemplate(ctx.server, name, serial);
+        return ctx.server.renderTemplateCtx(ctx, name, serial);
     }
 
     fn orbSessionUser(ctx_ptr: *anyopaque) ?u64 {
@@ -333,21 +337,44 @@ pub const Server = struct {
         host.orb = &orb;
 
         var interp = zom.scm.interp.Interp{ .arena = arena, .host = &host };
+        req_ctx.interp = &interp;
 
-        // Route params (query for GET, form body for POST) bind to the
-        // route object's attributes by name.
+        // Route params AND form fields bind to same-named route
+        // attributes (JADE Orb submits every form field by name).
         const param_source = if (is_post) body else query;
         for (route.params) |p| {
             const v = queryValue(param_source, p) orelse continue;
             interp.writeField(route_obj.serial, p, .{ .text = v }) catch {};
+        }
+        if (is_post) {
+            var fit = std.mem.splitScalar(u8, body, '&');
+            while (fit.next()) |pair| {
+                const eq = std.mem.indexOfScalar(u8, pair, '=') orelse continue;
+                const key = pair[0..eq];
+                const val = pair[eq + 1 ..];
+                var known_param = false;
+                for (route.params) |p| {
+                    if (std.mem.eql(u8, p, key)) known_param = true;
+                }
+                if (known_param) continue;
+                interp.writeField(route_obj.serial, key, .{ .text = val }) catch {
+                    // Unknown fields are ignored (progress forms, CSRF
+                    // tokens, client chrome).
+                };
+            }
         }
 
         var result: zom.scm.interp.Value = .nil;
         if (is_post) {
             // POST routes run execute() first (IOrbRoute semantics);
             // its result feeds render(executeResult).
-            const ex = interp.runMethod(handler_class, "execute", route_obj.serial, &.{}) catch
-                zom.scm.interp.Value{ .int = 0 };
+            const ex = interp.runMethod(handler_class, "execute", route_obj.serial, &.{}) catch |e| blk: {
+                std.debug.print("jizz serve: execute() failed: {any}: {s}\n", .{ e, interp.err orelse "?" });
+                // Execute failures render the error branch with
+                // whatever myError was set (possibly none).
+                interp.err = null;
+                break :blk zom.scm.interp.Value{ .int = 0 };
+            };
             result = interp.runMethod(handler_class, "render", route_obj.serial, &.{
                 .{ .name = "executeResult", .value = ex },
             }) catch |e| {
@@ -361,11 +388,8 @@ pub const Server = struct {
             };
         }
 
-        // Response: redirect > body; session cookie changes.
-        if (req_ctx.redirect_url) |url| {
-            try self.finishTx(is_post, &tx, route_obj.serial);
-            return respondLoc(conn, 302, "text/plain", "", null, url);
-        }
+        // Session cookie changes (BEFORE the redirect branch — login
+        // redirects must carry Set-Cookie).
         var set_cookie: ?[]const u8 = null;
         if (req_ctx.new_session) |user_serial| {
             var token_buf: [16]u8 = undefined;
@@ -378,6 +402,12 @@ pub const Server = struct {
         } else if (req_ctx.session_end and session_token.len > 0) {
             _ = self.sessions.remove(session_token);
             set_cookie = "orbsid=; Path=/; Max-Age=0";
+        }
+
+        // Response: redirect > body.
+        if (req_ctx.redirect_url) |url| {
+            try self.finishTx(is_post, &tx, route_obj.serial);
+            return respondLoc(conn, 302, "text/plain", "", set_cookie, url);
         }
 
         try self.finishTx(is_post, &tx, route_obj.serial);
@@ -422,11 +452,22 @@ pub const Server = struct {
             return std.fmt.allocPrint(self.alloc, "<!-- jizz: no template {s} -->", .{name});
         };
         var out: std.ArrayListUnmanaged(u8) = .empty;
-        try self.substitute(tmpl, serial, &out);
+        try self.substitute(tmpl, serial, &out, null);
         return out.items;
     }
 
-    fn substitute(self: *Server, tmpl: []const u8, serial: u64, out: *std.ArrayListUnmanaged(u8)) !void {
+    /// Bind-path render: template expressions evaluate through the
+    /// REQUEST interpreter (uncommitted objects visible).
+    fn renderTemplateCtx(self: *Server, ctx: *ReqCtx, name: []const u8, serial: u64) ![]const u8 {
+        const tmpl = self.templates.get(name) orelse {
+            return std.fmt.allocPrint(self.alloc, "<!-- jizz: no template {s} -->", .{name});
+        };
+        var out: std.ArrayListUnmanaged(u8) = .empty;
+        try self.substitute(tmpl, serial, &out, ctx);
+        return out.items;
+    }
+
+    fn substitute(self: *Server, tmpl: []const u8, serial: u64, out: *std.ArrayListUnmanaged(u8), ctx: ?*ReqCtx) !void {
         var rest = tmpl;
         while (rest.len > 0) {
             const lt = std.mem.indexOf(u8, rest, "<") orelse {
@@ -442,7 +483,7 @@ pub const Server = struct {
                 };
                 const inner = std.mem.trim(u8, tail[3..close], " \t\r\n");
                 if (self.templates.get(inner)) |sub| {
-                    try self.substitute(sub, serial, out);
+                    try self.substitute(sub, serial, out, ctx);
                 } else {
                     try out.appendSlice(self.alloc, "<!-- include missing -->");
                 }
@@ -455,7 +496,7 @@ pub const Server = struct {
                     return;
                 };
                 const inner = std.mem.trim(u8, tail[3..close], " \t\r\n");
-                try self.evalInto(inner, serial, out, false);
+                try self.evalInto(inner, serial, out, false, ctx);
                 rest = tail[close + 3 ..];
                 continue;
             }
@@ -465,7 +506,7 @@ pub const Server = struct {
                     return;
                 };
                 const inner = std.mem.trim(u8, tail[3..close], " \t\r\n");
-                try self.evalInto(inner, serial, out, true);
+                try self.evalInto(inner, serial, out, true, ctx);
                 rest = tail[close + 3 ..];
                 continue;
             }
@@ -474,7 +515,39 @@ pub const Server = struct {
         }
     }
 
-    fn evalInto(self: *Server, expr: []const u8, serial: u64, out: *std.ArrayListUnmanaged(u8), escape: bool) !void {
+    fn evalInto(self: *Server, expr: []const u8, serial: u64, out: *std.ArrayListUnmanaged(u8), escape: bool, ctx: ?*ReqCtx) !void {
+        // With a request context: evaluate through the REQUEST
+        // interpreter (same tx — uncommitted objects visible).
+        var v: zom.scm.interp.Value = undefined;
+        if (ctx) |c| {
+            if (c.interp) |ip| {
+                v = ip.evalTemplateExpr(serial, expr) catch {
+                    try out.appendSlice(self.alloc, "<!-- jizz expr failed -->");
+                    return;
+                };
+                const text0: []const u8 = switch (v) {
+                    .text => |t| t,
+                    .int => |i| try std.fmt.allocPrint(self.alloc, "{d}", .{i}),
+                    .boolean => |b| if (b) "true" else "false",
+                    .nil => "",
+                    else => "",
+                };
+                if (escape) {
+                    for (text0) |ch| {
+                        switch (ch) {
+                            '<' => try out.appendSlice(self.alloc, "&lt;"),
+                            '>' => try out.appendSlice(self.alloc, "&gt;"),
+                            '&' => try out.appendSlice(self.alloc, "&amp;"),
+                            '"' => try out.appendSlice(self.alloc, "&quot;"),
+                            else => try out.append(self.alloc, ch),
+                        }
+                    }
+                } else {
+                    try out.appendSlice(self.alloc, text0);
+                }
+                return;
+            }
+        }
         var arena_state = std.heap.ArenaAllocator.init(self.alloc);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
@@ -486,10 +559,11 @@ pub const Server = struct {
         host.controller = self.controller;
         host.root_serial = self.rootSerialLocked();
         var interp = zom.scm.interp.Interp{ .arena = arena, .host = &host };
-        const v = interp.evalTemplateExpr(serial, expr) catch {
+        const v2 = interp.evalTemplateExpr(serial, expr) catch {
             try out.appendSlice(self.alloc, "<!-- jizz expr failed -->");
             return;
         };
+        v = v2;
         const text: []const u8 = switch (v) {
             .text => |t| try self.alloc.dupe(u8, t),
             .int => |i| try std.fmt.allocPrint(self.alloc, "{d}", .{i}),
@@ -513,8 +587,9 @@ pub const Server = struct {
     }
 
     fn rootSerialLocked(self: *Server) u64 {
-        self.mutex.lock();
-        defer self.mutex.unlock();
+        // cached_root is written once at startup, before any request
+        // thread exists — a plain read. NEVER lock here: template
+        // evaluation runs INSIDE the request mutex (self-deadlock).
         return self.cached_root;
     }
 
