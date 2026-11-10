@@ -9,3 +9,4 @@ pub const lex = @import("lex.zig");
 pub const ir = @import("ir.zig");
 pub const parse = @import("parse.zig");
 pub const map = @import("map.zig");
+pub const jtok = @import("jtok.zig");

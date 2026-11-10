@@ -88,8 +88,6 @@ const Ticket = struct {
     number: i64 = 0,
 };
 
-
-
 const dyn_prop_id: u32 = 777;
 
 /// Ops of the most recent committed transaction, for failure diagnosis.
@@ -123,9 +121,7 @@ test "generative reference model: random op sequences match committed state" {
     try std.testing.expect(gen.total_nullified > 2);
 }
 
-pub
-
-fn runRound(seed: u64) !void {
+pub fn runRound(seed: u64) !void {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const alloc = arena_state.allocator();

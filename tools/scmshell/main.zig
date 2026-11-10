@@ -33,6 +33,9 @@ const Shell = struct {
     tx: ?zom.Transaction = null,
     by_name: std.StringHashMapUnmanaged(u64) = .empty,
     decisions: zom.scm.map.Decisions = .{},
+    schema: *const zom.scm.ir.Schema,
+    classes: []const zom.DynamicClassDesc = &.{},
+    controller: []const u8 = "",
     root_serial: u64 = 0,
     last_serial: u64 = 0,
     out: *Io.Writer,
@@ -123,6 +126,9 @@ pub fn main(init: std.process.Init) !void {
         .out = out,
         .by_name = by_name,
         .decisions = loaded.decisions,
+        .schema = &schema,
+        .classes = loaded.classes,
+        .controller = loaded.controller,
     };
     defer shell.session.deinit();
     defer shell.endTx();
@@ -201,6 +207,58 @@ fn runCommand(sh: *Shell, cmd: []const u8) !bool {
     const op = toks[0];
     const rest = toks[1..ntok];
 
+    if (std.mem.eql(u8, op, "call")) {
+        // call <Class.method> <serial|last|root> [param=value ...]
+        if (ntok < 2 or std.mem.indexOfScalar(u8, rest[0], '.') == null) {
+            try out.print("call <Class.method> <serial|last|root> [p=v ...]\n", .{});
+            return false;
+        }
+        const dot = std.mem.indexOfScalar(u8, rest[0], '.').?;
+        const class_name = rest[0][0..dot];
+        const method_name = rest[0][dot + 1 ..];
+        var self_serial: ?u64 = null;
+        var arg_base: usize = 1;
+        if (ntok >= 2) {
+            // A second token that parses as a serial (digits/root/last)
+            // is the receiver; k=v tokens never parse as one.
+            if (parseSerial(sh, rest[1])) |s| {
+                self_serial = s;
+                arg_base = 2;
+            }
+        }
+        var args: std.ArrayListUnmanaged(zom.scm.interp.Interp.Arg) = .empty;
+        for (rest[arg_base..]) |kv| {
+            const eq = std.mem.indexOfScalar(u8, kv, '=') orelse continue;
+            const pname = kv[0..eq];
+            const pval = parseScalarValue(sh, kv[eq + 1 ..]) orelse {
+                try out.print("bad arg {s}\n", .{kv});
+                return false;
+            };
+            try args.append(sh.arena, .{ .name = pname, .value = pval });
+        }
+        const t = sh.ensureTx() catch {
+            try out.print("cannot open transaction\n", .{});
+            return false;
+        };
+        var host = try zom.scm.interp.Host.init(sh.arena, sh.db, t, sh.schema, sh.classes);
+        host.root_serial = sh.root_serial;
+        host.controller = sh.controller;
+        var interp = zom.scm.interp.Interp{ .arena = sh.arena, .host = &host };
+        const result = interp.runMethod(class_name, method_name, self_serial, args.items) catch |e| {
+            try out.print("interp: {any}: {s}\n", .{ e, interp.err orelse "" });
+            return false;
+        };
+        try out.print("=> ", .{});
+        switch (result) {
+            .nil => try out.print("null", .{}),
+            .int => |v| try out.print("{d}", .{v}),
+            .text => |v| try out.print("\"{s}\"", .{v}),
+            .boolean => |v| try out.print("{}", .{v}),
+            .ref => |v| try out.print("@{d}", .{v}),
+        }
+        try out.print("\n", .{});
+        return false;
+    }
     if (std.mem.eql(u8, op, "quit")) return true;
     if (std.mem.eql(u8, op, "classes")) {
         var it2 = sh.by_name.iterator();
@@ -427,6 +485,23 @@ fn runCommand(sh: *Shell, cmd: []const u8) !bool {
 }
 
 const Assign = struct { name: []const u8, value: zom.DynamicValue };
+
+fn parseScalarValue(sh: *Shell, raw: []const u8) ?zom.scm.interp.Value {
+    if (raw.len > 0 and raw[0] == '"') {
+        if (raw.len < 2 or raw[raw.len - 1] != '"') return null;
+        return .{ .text = raw[1 .. raw.len - 1] };
+    }
+    if (raw.len > 0 and raw[0] == '@') {
+        const serial = parseSerial(sh, raw[1..]) orelse return null;
+        return .{ .ref = serial };
+    }
+    if (std.mem.eql(u8, raw, "true")) return .{ .boolean = true };
+    if (std.mem.eql(u8, raw, "false")) return .{ .boolean = false };
+    if (std.fmt.parseInt(i64, raw, 10)) |v| {
+        return .{ .int = v };
+    } else |_| {}
+    return .{ .text = raw };
+}
 
 fn parseAssign(sh: *Shell, kv: []const u8) !Assign {
     const eq = std.mem.indexOfScalar(u8, kv, '=') orelse return error.BadAssign;
