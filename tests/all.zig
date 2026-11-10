@@ -28,4 +28,5 @@ comptime {
     _ = @import("seq_inplace_test.zig");
     _ = @import("dynamic_class_test.zig");
     _ = @import("scm_load_test.zig");
+    _ = @import("scm_interp_test.zig");
 }

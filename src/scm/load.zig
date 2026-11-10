@@ -28,6 +28,9 @@ pub const LoadResult = struct {
     /// Dynamic class declarations in REGISTRATION ORDER (parents
     /// before children; the synthetic Root first when present).
     classes: []registry.DynamicClassDesc,
+    /// The controller class name (its singleton became the Root;
+    /// `<controller>.firstInstance` resolves to the Root instance).
+    controller: []const u8 = "",
     /// Corpus-pinned mapping decisions (same shape as the converter's
     /// decision log — reportable, diffable).
     decisions: map.Decisions,
@@ -165,6 +168,7 @@ pub fn load(alloc: std.mem.Allocator, s: *const ir.Schema) !LoadResult {
     }
     return .{
         .classes = try classes.toOwnedSlice(alloc),
+        .controller = a.controller,
         .decisions = a.decisions,
     };
 }

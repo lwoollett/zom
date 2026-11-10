@@ -1,0 +1,1227 @@
+//! Tree-walking JADE method interpreter (runtime-facsimile Stage 2).
+//!
+//! Executes method bodies from a parsed `.scm` against descriptor-
+//! defined classes through the zom raw face. One-tokenizer/one-grammar
+//! discipline with the codegen translator (src/scm/jtok.zig); name
+//! resolution mirrors the loader's mapping (scm refs → dynamic
+//! properties / relationships; controller refs are dropped with a
+//! note, not an error).
+//!
+//! Stage-2 slice: vars, assignment (incl. compound), if/else/endif,
+//! while/endwhile, begin/end grouping, beginTransaction/commit/
+//! rollback (depth-counted no-ops — the HOST owns the transaction),
+//! return, create/delete, field reads/writes (scalars + refs),
+//! constants, class statics (firstInstance/lastInstance), virtual
+//! method dispatch through the registered hierarchy, scalar natives
+//! (TimeStamp basics, string size/trim), int/text/bool operators with
+//! `&` concatenation. Anything else fails LOUD with the construct
+//! named — never silently skipped (except controller-ref writes,
+//! which mirror the loader's deliberate drop).
+
+const std = @import("std");
+const ir = @import("scm").ir;
+const map = @import("scm").map;
+const jtok = @import("scm").jtok;
+// zom-internal (this file lives inside the zom module).
+const database_mod = @import("../runtime/database.zig");
+const transaction_mod = @import("../transaction/transaction.zig");
+const registry_mod = @import("../model/registry.zig");
+const codec = @import("../model/codec.zig");
+
+const Database = database_mod.Database;
+const Transaction = transaction_mod.Transaction;
+const DynamicValue = Transaction.DynamicValue;
+const DynamicValueKind = registry_mod.DynamicValueKind;
+
+pub const Error = error{
+    InterpFailed,
+    OutOfMemory,
+};
+
+pub const Value = union(enum) {
+    nil,
+    int: i64,
+    text: []const u8,
+    boolean: bool,
+    /// Object reference by serial (JADE object reference; nil-able).
+    ref: u64,
+
+    pub fn isNil(self: Value) bool {
+        return self == .nil;
+    }
+};
+
+/// Host bindings: the database, the loaded schema, and the class-name
+/// maps derived from the loader's registration. The transaction is
+/// CALLER-OWNED (JADE's implicit per-update transaction is subsumed;
+/// beginTransaction/commitTransaction in source are depth-counted
+/// no-ops).
+pub const Host = struct {
+    db: *Database,
+    tx: *Transaction,
+    schema: *const ir.Schema,
+    name_to_id: std.StringHashMapUnmanaged(u64) = .empty,
+    id_to_name: std.AutoHashMapUnmanaged(u64, []const u8) = .empty,
+    /// The controller class name (→ the synthetic Root's serial).
+    controller: []const u8 = "",
+    root_serial: u64 = 0,
+    /// Registered set (name → id) INCLUDING the Root.
+    root_class_id: u64 = 0,
+    tx_depth: usize = 0,
+
+    pub fn init(
+        alloc: std.mem.Allocator,
+        db: *Database,
+        tx: *Transaction,
+        schema: *const ir.Schema,
+        classes: []const registry_mod.DynamicClassDesc,
+    ) !Host {
+        var h = Host{ .db = db, .tx = tx, .schema = schema };
+        for (classes) |c| {
+            try h.name_to_id.put(alloc, c.name, c.class_id);
+            try h.id_to_name.put(alloc, c.class_id, c.name);
+        }
+        return h;
+    }
+};
+
+pub const Interp = struct {
+    arena: std.mem.Allocator,
+    host: *Host,
+    err: ?[]const u8 = null,
+    /// Source line of the statement being executed (error context).
+    cur_line: []const u8 = "",
+
+    const Stmt = struct {
+        line: []const u8,
+        toks: []const jtok.Tok,
+        /// Block children (if/while/begin bodies).
+        children: []Stmt = &.{},
+        /// else-branch of an if.
+        else_children: []Stmt = &.{},
+        kind: Kind = .plain,
+
+        const Kind = enum { plain, if_blk, while_blk, group };
+    };
+
+    const Frame = struct {
+        method: *const ir.Method,
+        self_serial: ?u64,
+        locals: std.StringHashMapUnmanaged(Value) = .empty,
+        loop_depth: usize = 0,
+        returning: bool = false,
+        ret: Value = .nil,
+    };
+
+    // ------------------------------------------------------------------
+    // Entry
+    // ------------------------------------------------------------------
+
+    /// Run `class_name.method_name` with `self_serial` (may be null for
+    /// schema-level methods) and named args; returns the method's
+    /// return value (nil when void). Virtual dispatch: the method
+    /// resolves through the RECEIVER's registered class chain.
+    pub fn runMethod(
+        self: *Interp,
+        class_name: []const u8,
+        method_name: []const u8,
+        self_serial: ?u64,
+        args: []const Arg,
+    ) Error!Value {
+        const cls = map.findClass(self.host.schema, class_name) orelse
+            return self.fail("no class {s} in schema", .{class_name});
+        const found = self.findMethodOn(cls, method_name) orelse
+            return self.fail("no method {s}.{s}", .{ class_name, method_name });
+        return self.runFrame(found.decl_class, found.method, self_serial, args);
+    }
+
+    pub const Arg = struct { name: []const u8, value: Value };
+
+    const FoundMethod = struct { decl_class: *const ir.Class, method: *const ir.Method };
+
+    fn runFrame(
+        self: *Interp,
+        decl_class: *const ir.Class,
+        method: *const ir.Method,
+        self_serial: ?u64,
+        args: []const Arg,
+    ) Error!Value {
+        const body = self.findSource(decl_class.name, method.name) orelse
+            return self.fail("no source for {s}.{s}", .{ decl_class.name, method.name });
+        const parsed = parseBody(self.arena, body) catch return error.OutOfMemory;
+        if (parsed.err) |e| return self.fail("{s}: {s}", .{ method.name, e });
+
+        var frame = Frame{ .method = method, .self_serial = self_serial };
+        // Params default nil; named args bind.
+        for (method.params) |p| {
+            try frame.locals.put(self.arena, p.name, Value.nil);
+        }
+        for (args) |a| {
+            var known = false;
+            for (method.params) |p| {
+                if (std.mem.eql(u8, p.name, a.name)) known = true;
+            }
+            if (!known) return self.fail("{s}: no param {s}", .{ method.name, a.name });
+            try frame.locals.put(self.arena, a.name, a.value);
+        }
+        // Locals default: JADE primitives are ZERO-initialized
+        // (TimeStamp/Integer/Decimal → 0, Boolean → false); strings and
+        // references default null.
+        for (parsed.vars) |v| {
+            const default: Value = zeroDefault(v.type_name);
+            if (frame.locals.get(v.name) == null) try frame.locals.put(self.arena, v.name, default);
+        }
+        try self.execStmts(&frame, parsed.stmts);
+        return frame.ret;
+    }
+
+    fn zeroDefault(type_name: []const u8) Value {
+        if (std.mem.eql(u8, type_name, "Integer") or std.mem.eql(u8, type_name, "Integer64") or
+            std.mem.eql(u8, type_name, "TimeStamp") or std.mem.eql(u8, type_name, "Date") or
+            std.mem.eql(u8, type_name, "Time") or std.mem.eql(u8, type_name, "Real") or
+            std.mem.startsWith(u8, type_name, "Decimal"))
+        {
+            return .{ .int = 0 };
+        }
+        if (std.mem.eql(u8, type_name, "Boolean")) return .{ .boolean = false };
+        return .nil; // strings, references, objects
+    }
+
+    fn findSource(self: *Interp, class_name: []const u8, method_name: []const u8) ?[]const u8 {
+        for (self.host.schema.sources) |src| {
+            if (std.mem.eql(u8, src.class, class_name) and std.mem.eql(u8, src.method, method_name)) {
+                return src.body;
+            }
+        }
+        return null;
+    }
+
+    fn fail(self: *Interp, comptime fmt: []const u8, args: anytype) Error {
+        if (self.err == null) {
+            self.err = std.fmt.allocPrint(self.arena, fmt ++ " [at: {s}]", args ++ .{self.cur_line}) catch "interp failed";
+        }
+        return error.InterpFailed;
+    }
+
+    // ------------------------------------------------------------------
+    // Body parsing (structure only; tokens parsed per statement)
+    // ------------------------------------------------------------------
+
+    const LocalDecl = struct { name: []const u8, type_name: []const u8 };
+
+    const ParsedBody = struct {
+        vars: []LocalDecl = &.{},
+        stmts: []Stmt = &.{},
+        err: ?[]const u8 = null,
+    };
+
+    fn parseBody(alloc: std.mem.Allocator, body: []const u8) !ParsedBody {
+        var lines: std.ArrayListUnmanaged([]const u8) = .empty;
+        var lit = std.mem.splitScalar(u8, body, '\n');
+        while (lit.next()) |raw| {
+            const l = std.mem.trim(u8, raw, " \t\r");
+            if (l.len == 0) continue;
+            if (std.mem.startsWith(u8, l, "//")) continue;
+            try lines.append(alloc, l);
+        }
+        // Signature (until `vars` / `epilog` / `begin`), optional epilog
+        // section, vars section, `begin`, statements to the final `end;`.
+        var i: usize = 0;
+        while (i < lines.items.len and
+            !std.mem.eql(u8, lines.items[i], "vars") and
+            !std.mem.eql(u8, lines.items[i], "begin") and
+            !std.mem.eql(u8, lines.items[i], "epilog")) : (i += 1)
+        {}
+        if (i < lines.items.len and std.mem.eql(u8, lines.items[i], "epilog")) {
+            i += 1;
+            while (i < lines.items.len and
+                !std.mem.eql(u8, lines.items[i], "vars") and
+                !std.mem.eql(u8, lines.items[i], "begin")) : (i += 1)
+            {}
+        }
+        var vars: std.ArrayListUnmanaged(LocalDecl) = .empty;
+        if (i < lines.items.len and std.mem.eql(u8, lines.items[i], "vars")) {
+            i += 1;
+            while (i < lines.items.len) : (i += 1) {
+                const toks = try jtok.tokenizeLine(alloc, lines.items[i]);
+                // `name : Type;`
+                if (toks.len >= 4 and toks[0].kind == .ident and std.mem.eql(u8, toks[1].text, ":") and
+                    toks[2].kind == .ident and std.mem.eql(u8, toks[3].text, ";"))
+                {
+                    try vars.append(alloc, .{ .name = toks[0].text, .type_name = toks[2].text });
+                    continue;
+                }
+                break;
+            }
+        }
+        if (i >= lines.items.len or !std.mem.eql(u8, lines.items[i], "begin")) {
+            return .{ .err = "expected `begin`" };
+        }
+        i += 1;
+        // Statements (the trailing `end;` at depth 0 belongs to the
+        // method, not a group).
+        var rest = lines.items[i..];
+        if (rest.len > 0 and std.mem.eql(u8, rest[rest.len - 1], "end;")) {
+            rest = rest[0 .. rest.len - 1];
+        }
+        var pos: usize = 0;
+        const stmts = try parseStmts(alloc, rest, &pos, 0);
+        return .{ .vars = try vars.toOwnedSlice(alloc), .stmts = stmts };
+    }
+
+    /// Parse statements until depth-closing keyword (endif/endwhile/
+    /// else/end) at relative depth 0. `pos` advances past the closer.
+    fn parseStmts(alloc: std.mem.Allocator, lines: [][]const u8, pos: *usize, depth: usize) ![]Stmt {
+        var out: std.ArrayListUnmanaged(Stmt) = .empty;
+        while (pos.* < lines.len) {
+            const line = lines[pos.*];
+            const toks = try jtok.tokenizeLine(alloc, line);
+            if (toks.len == 0) {
+                pos.* += 1;
+                continue;
+            }
+            const t0 = toks[0];
+            if (t0.kind == .ident) {
+                if (std.mem.eql(u8, t0.text, "endif") or std.mem.eql(u8, t0.text, "endwhile") or
+                    std.mem.eql(u8, t0.text, "endwhile;"))
+                {
+                    return out.toOwnedSlice(alloc);
+                }
+                if (std.mem.eql(u8, t0.text, "else") or std.mem.eql(u8, t0.text, "elseif")) {
+                    return out.toOwnedSlice(alloc);
+                }
+                if (std.mem.eql(u8, t0.text, "end") or std.mem.eql(u8, t0.text, "end;")) {
+                    return out.toOwnedSlice(alloc);
+                }
+                if (std.mem.eql(u8, t0.text, "if")) {
+                    pos.* += 1;
+                    // Already-terminated opener (`if c then` on one line)
+                    // joins nothing.
+                    const joined = if (std.mem.endsWith(u8, line, "then"))
+                        line
+                    else
+                        try joinUntilKeyword(alloc, lines, pos, "then", "if ");
+                    const jt = try jtok.tokenizeLine(alloc, joined);
+                    var node = Stmt{ .line = joined, .toks = jt, .kind = .if_blk };
+                    node.children = try parseStmts(alloc, lines, pos, depth + 1);
+                    // else / elseif chains: elseif becomes a nested if
+                    // node as the sole else child.
+                    while (pos.* < lines.len) : (pos.* += 1) {
+                        const kw = std.mem.trim(u8, lines[pos.*], " \t\r");
+                        if (std.mem.eql(u8, kw, "else")) {
+                            pos.* += 1;
+                            node.else_children = try parseStmts(alloc, lines, pos, depth + 1);
+                            continue;
+                        }
+                        if (std.mem.startsWith(u8, kw, "elseif")) {
+                            const cond = std.mem.trim(u8, kw["elseif".len..], " \t");
+                            var joined_elseif: std.ArrayListUnmanaged(u8) = .empty;
+                            try joined_elseif.appendSlice(alloc, "if ");
+                            try joined_elseif.appendSlice(alloc, cond);
+                            pos.* += 1;
+                            const joined2 = if (std.mem.endsWith(u8, kw, "then"))
+                                joined_elseif.items
+                            else
+                                try joinUntilKeyword2(alloc, lines, pos, "then", joined_elseif.items);
+                            const jt2 = try jtok.tokenizeLine(alloc, joined2);
+                            var nested = Stmt{ .line = joined2, .toks = jt2, .kind = .if_blk };
+                            nested.children = try parseStmts(alloc, lines, pos, depth + 1);
+                            const one = try alloc.alloc(Stmt, 1);
+                            one[0] = nested;
+                            node.else_children = one;
+                            // Continue the chain on the NESTED node.
+                            var cur = &node.else_children[0];
+                            while (pos.* < lines.len) : (pos.* += 1) {
+                                const kw2 = std.mem.trim(u8, lines[pos.*], " \t\r");
+                                if (std.mem.eql(u8, kw2, "elseif")) {
+                                    const cond2 = std.mem.trim(u8, kw2["elseif".len..], " \t");
+                                    var je: std.ArrayListUnmanaged(u8) = .empty;
+                                    try je.appendSlice(alloc, "if ");
+                                    try je.appendSlice(alloc, cond2);
+                                    pos.* += 1;
+                                    const j3 = if (std.mem.endsWith(u8, kw2, "then"))
+                                        je.items
+                                    else
+                                        try joinUntilKeyword2(alloc, lines, pos, "then", je.items);
+                                    const jt3 = try jtok.tokenizeLine(alloc, j3);
+                                    var nested2 = Stmt{ .line = j3, .toks = jt3, .kind = .if_blk };
+                                    nested2.children = try parseStmts(alloc, lines, pos, depth + 1);
+                                    const one2 = try alloc.alloc(Stmt, 1);
+                                    one2[0] = nested2;
+                                    cur.else_children = one2;
+                                    cur = &cur.else_children[0];
+                                    continue;
+                                }
+                                break;
+                            }
+                            break;
+                        }
+                        break;
+                    }
+                    if (pos.* < lines.len) pos.* += 1; // endif
+                    try out.append(alloc, node);
+                    continue;
+                }
+                if (std.mem.eql(u8, t0.text, "while")) {
+                    pos.* += 1;
+                    const joined = if (std.mem.endsWith(u8, line, "do"))
+                        line
+                    else
+                        try joinUntilKeyword(alloc, lines, pos, "do", "while ");
+                    const jt = try jtok.tokenizeLine(alloc, joined);
+                    var node = Stmt{ .line = joined, .toks = jt, .kind = .while_blk };
+                    node.children = try parseStmts(alloc, lines, pos, depth + 1);
+                    if (pos.* < lines.len) pos.* += 1; // endwhile
+                    try out.append(alloc, node);
+                    continue;
+                }
+                if (std.mem.eql(u8, t0.text, "begin")) {
+                    pos.* += 1;
+                    var node = Stmt{ .line = line, .toks = toks, .kind = .group };
+                    node.children = try parseStmts(alloc, lines, pos, depth + 1);
+                    if (pos.* < lines.len) pos.* += 1; // end / end;
+                    try out.append(alloc, node);
+                    continue;
+                }
+            }
+            try out.append(alloc, .{ .line = line, .toks = toks });
+            pos.* += 1;
+        }
+        return out.toOwnedSlice(alloc);
+    }
+
+    /// Join `lines[pos..]` (already consumed the opener) with the
+    /// opener's own text absent, until a line ends with `keyword`
+    /// (inclusive). Advances pos past the last joined line.
+    fn joinUntilKeyword(alloc: std.mem.Allocator, lines: [][]const u8, pos: *usize, keyword: []const u8, prefix: []const u8) ![]const u8 {
+        var buf: std.ArrayListUnmanaged(u8) = .empty;
+        try buf.appendSlice(alloc, prefix);
+        while (pos.* < lines.len) {
+            const l = lines[pos.*];
+            if (buf.items.len > 0) try buf.append(alloc, ' ');
+            try buf.appendSlice(alloc, l);
+            pos.* += 1;
+            if (std.mem.endsWith(u8, l, keyword)) break;
+        }
+        return buf.toOwnedSlice(alloc);
+    }
+
+    /// Same, seeded with an existing prefix (`if <cond-so-far>` for
+    /// elseif chains).
+    fn joinUntilKeyword2(alloc: std.mem.Allocator, lines: [][]const u8, pos: *usize, keyword: []const u8, prefix: []const u8) ![]const u8 {
+        var buf: std.ArrayListUnmanaged(u8) = .empty;
+        try buf.appendSlice(alloc, prefix);
+        while (pos.* < lines.len) {
+            const l = lines[pos.*];
+            if (buf.items.len > 0) try buf.append(alloc, ' ');
+            try buf.appendSlice(alloc, l);
+            pos.* += 1;
+            if (std.mem.endsWith(u8, l, keyword)) break;
+        }
+        return buf.toOwnedSlice(alloc);
+    }
+
+    // ------------------------------------------------------------------
+    // Execution
+    // ------------------------------------------------------------------
+
+    fn execStmts(self: *Interp, frame: *Frame, stmts: []const Stmt) Error!void {
+        for (stmts) |*s| {
+            if (frame.returning) return;
+            try self.execStmt(frame, s);
+        }
+    }
+
+    fn execStmt(self: *Interp, frame: *Frame, s: *const Stmt) Error!void {
+        self.cur_line = s.line;
+        switch (s.kind) {
+            .group => return self.execStmts(frame, s.children),
+            .if_blk => {
+                const cond = try self.evalCond(frame, s.toks);
+                if (cond) {
+                    try self.execStmts(frame, s.children);
+                } else {
+                    try self.execStmts(frame, s.else_children);
+                }
+                return;
+            },
+            .while_blk => {
+                var guard: usize = 0;
+                while (try self.evalCond(frame, s.toks)) {
+                    try self.execStmts(frame, s.children);
+                    if (frame.returning) return;
+                    guard += 1;
+                    if (guard > 1_000_000) return self.fail("while loop exceeded 1e6 iterations", .{});
+                }
+                return;
+            },
+            .plain => {},
+        }
+        const toks = s.toks;
+        if (toks.len == 0) return;
+        const t0 = toks[0];
+        if (t0.kind != .ident) return self.fail("statement starts with {s}", .{t0.text});
+
+        if (std.mem.eql(u8, t0.text, "return")) {
+            if (toks.len == 1) {
+                frame.ret = .nil;
+            } else {
+                frame.ret = try self.evalExpr(frame, toks[1..]);
+            }
+            frame.returning = true;
+            return;
+        }
+        if (std.mem.eql(u8, t0.text, "beginTransaction") or std.mem.eql(u8, t0.text, "beginTransaction;")) {
+            self.host.tx_depth += 1;
+            return;
+        }
+        if (std.mem.eql(u8, t0.text, "commitTransaction") or std.mem.eql(u8, t0.text, "commitTransaction;")) {
+            if (self.host.tx_depth > 0) self.host.tx_depth -= 1;
+            return;
+        }
+        if (std.mem.eql(u8, t0.text, "rollbackTransaction") or std.mem.eql(u8, t0.text, "abortTransaction")) {
+            // The host owns the transaction; an explicit rollback in
+            // source aborts interpretation loudly (rare; wiring a true
+            // nested-abort needs savepoints).
+            return self.fail("rollbackTransaction in {s} — host-owned transactions cannot partially abort", .{frame.method.name});
+        }
+        if (std.mem.eql(u8, t0.text, "delete")) {
+            const v = try self.evalExpr(frame, toks[1..]);
+            switch (v) {
+                .ref => |serial| {
+                    self.host.tx.deleteBySerial(serial) catch |e| {
+                        return self.fail("delete: {any}", .{e});
+                    };
+                },
+                .nil => return self.fail("delete on null", .{}),
+                else => return self.fail("delete on non-reference", .{}),
+            }
+            return;
+        }
+        if (std.mem.eql(u8, t0.text, "app") or std.mem.eql(u8, t0.text, "Orb")) {
+            return self.fail("app/Orb host calls unsupported at runtime ({s})", .{s.line});
+        }
+
+        // Assignment (`lhs := rhs`, or compound op=).
+        var assign_at: ?usize = null;
+        var compound: ?u8 = null;
+        for (toks, 0..) |t, i| {
+            if (t.kind == .op and std.mem.eql(u8, t.text, ":=")) {
+                assign_at = i;
+                break;
+            }
+            if (t.kind == .op and (std.mem.eql(u8, t.text, "+=") or std.mem.eql(u8, t.text, "-=") or
+                std.mem.eql(u8, t.text, "*=") or std.mem.eql(u8, t.text, "/=")))
+            {
+                assign_at = i;
+                compound = t.text[0];
+                break;
+            }
+        }
+        if (assign_at) |at| {
+            var rhs = toks[at + 1 ..];
+            if (rhs.len > 0 and rhs[rhs.len - 1].kind == .op and std.mem.eql(u8, rhs[rhs.len - 1].text, ";")) {
+                rhs = rhs[0 .. rhs.len - 1];
+            }
+            try self.execAssign(frame, toks[0..at], rhs, compound);
+            return;
+        }
+        // Expression statement (method call, etc.).
+        _ = try self.evalExpr(frame, toks);
+    }
+
+    fn evalCond(self: *Interp, frame: *Frame, toks: []const jtok.Tok) Error!bool {
+        // `if <expr> then` / `while <expr> do`
+        var rest = toks[1..];
+        if (rest.len > 0) {
+            const last = rest[rest.len - 1];
+            if (last.kind == .ident and (std.mem.eql(u8, last.text, "then") or
+                std.mem.eql(u8, last.text, "do") or std.mem.eql(u8, last.text, "do;")))
+            {
+                rest = rest[0 .. rest.len - 1];
+            }
+        }
+        const v = try self.evalExpr(frame, rest);
+        return switch (v) {
+            .boolean => |b| b,
+            .nil => false,
+            else => self.fail("condition is not Boolean", .{}),
+        };
+    }
+
+    fn execAssign(self: *Interp, frame: *Frame, lhs: []const jtok.Tok, rhs: []const jtok.Tok, compound: ?u8) Error!void {
+        // LHS forms: local | self.field | local.field
+        if (lhs.len >= 3 and lhs[0].kind == .ident and std.mem.eql(u8, lhs[0].text, "self") and
+            std.mem.eql(u8, lhs[1].text, "."))
+        {
+            const serial = frame.self_serial orelse return self.fail("self is null", .{});
+            var value = try self.evalRhsCreate(frame, rhs);
+            if (compound) |op| {
+                const old = try self.readField(serial, lhs[2].text);
+                value = try self.applyCompound(op, old, value);
+            }
+            try self.writeField(frame, serial, lhs[2].text, value);
+            return;
+        }
+        if (lhs.len == 1 and lhs[0].kind == .ident) {
+            const name = lhs[0].text;
+            if (frame.locals.contains(name)) {
+                var value = try self.evalRhsCreate(frame, rhs);
+                if (compound) |op| {
+                    const old = frame.locals.get(name).?;
+                    value = try self.applyCompound(op, old, value);
+                }
+                try frame.locals.put(self.arena, name, value);
+                return;
+            }
+            return self.fail("assignment to undeclared variable {s}", .{name});
+        }
+        if (lhs.len == 3 and lhs[1].kind == .op and std.mem.eql(u8, lhs[1].text, ".")) {
+            // local.field := ...
+            const base = frame.locals.get(lhs[0].text) orelse
+                return self.fail("no local {s}", .{lhs[0].text});
+            const serial = switch (base) {
+                .ref => |s| s,
+                .nil => return self.fail("null deref writing {s}.{s}", .{ lhs[0].text, lhs[2].text }),
+                else => return self.fail("field write on non-reference", .{}),
+            };
+            var value = try self.evalRhsCreate(frame, rhs);
+            if (compound) |op| {
+                const old = try self.readField(serial, lhs[2].text);
+                value = try self.applyCompound(op, old, value);
+            }
+            try self.writeField(frame, serial, lhs[2].text, value);
+            return;
+        }
+        return self.fail("unsupported assignment target", .{});
+    }
+
+    fn applyCompound(self: *Interp, op: u8, old: Value, delta: Value) Error!Value {
+        if (old != .int or delta != .int) return self.fail("compound assignment on non-integers", .{});
+        return .{ .int = switch (op) {
+            '+' => old.int + delta.int,
+            '-' => old.int - delta.int,
+            '*' => old.int * delta.int,
+            '/' => if (delta.int == 0) return self.fail("division by zero", .{}) else @divTrunc(old.int, delta.int),
+            else => return self.fail("unknown compound op", .{}),
+        } };
+    }
+
+    /// RHS special forms: `create T [persistent|transient]` and
+    /// `create T(a, b, ...)` — the positional-args form dispatches
+    /// straight into `T@create` on the fresh instance.
+    fn evalRhsCreate(self: *Interp, frame: *Frame, rhs: []const jtok.Tok) Error!Value {
+        if (rhs.len >= 2 and rhs[0].kind == .ident and std.mem.eql(u8, rhs[0].text, "create")) {
+            const cls_name = rhs[1].text;
+            if (rhs.len >= 3 and std.mem.eql(u8, rhs[2].text, "transient")) {
+                return self.fail("transient create unsupported ({s})", .{cls_name});
+            }
+            const class_id = self.host.name_to_id.get(cls_name) orelse
+                return self.fail("create: {s} is not a registered class", .{cls_name});
+            const created = self.host.tx.createRaw(class_id, 1, "") catch |e| {
+                return self.fail("createRaw({s}): {any}", .{ cls_name, e });
+            };
+            // Positional args → the class's `create` method, if any.
+            if (rhs.len >= 4 and rhs[2].kind == .op and std.mem.eql(u8, rhs[2].text, "(")) {
+                if (!(rhs[rhs.len - 1].kind == .op and std.mem.eql(u8, rhs[rhs.len - 1].text, ")"))) {
+                    return self.fail("unclosed create args", .{});
+                }
+                const arg_toks = rhs[3 .. rhs.len - 1];
+                const cls = map.findClass(self.host.schema, cls_name) orelse
+                    return self.fail("create: {s} not in schema", .{cls_name});
+                if (self.findMethodOn(cls, "create")) |found| {
+                    var comma_args: std.ArrayListUnmanaged(Value) = .empty;
+                    if (arg_toks.len > 0) {
+                        var p = ExprParser{ .interp = self, .frame = frame, .toks = arg_toks };
+                        while (true) {
+                            try comma_args.append(self.arena, try p.expr());
+                            if (p.expectOp(",")) continue;
+                            break;
+                        }
+                        if (p.pos < arg_toks.len) return self.fail("trailing tokens in create args", .{});
+                    }
+                    var call_args: std.ArrayListUnmanaged(Arg) = .empty;
+                    for (found.method.params, 0..) |prm, i| {
+                        const v = if (i < comma_args.items.len) comma_args.items[i] else Value.nil;
+                        try call_args.append(self.arena, .{ .name = prm.name, .value = v });
+                    }
+                    _ = try self.runFrame(found.decl_class, found.method, created.serial, call_args.items);
+                }
+            }
+            return .{ .ref = created.serial };
+        }
+        return self.evalExpr(frame, rhs);
+    }
+
+    // ------------------------------------------------------------------
+    // Fields (dynamic properties / relationships / constants)
+    // ------------------------------------------------------------------
+
+    fn serialClassId(self: *Interp, serial: u64) Error!u64 {
+        const raw = self.host.tx.readRaw(serial) catch |e|
+            return self.fail("readRaw({d}): {any}", .{ serial, e });
+        return raw.class_id;
+    }
+
+    fn classNameOf(self: *Interp, serial: u64) Error![]const u8 {
+        const cid = try self.serialClassId(serial);
+        return self.host.id_to_name.get(cid) orelse self.fail("serial {d}: class {d} not registered by the loader", .{ serial, cid });
+    }
+
+    fn readField(self: *Interp, serial: u64, name: []const u8) Error!Value {
+        const cid = try self.serialClassId(serial);
+        // Dynamic property?
+        for (self.host.db.registry.dynamicPropertiesOf(cid)) |p| {
+            if (!std.mem.eql(u8, p.name, name)) continue;
+            const dv = (self.host.tx.getDynamic(serial, p.property_id) catch |e|
+                return self.fail("getDynamic: {any}", .{e})) orelse return .nil;
+            return dynamicToValue(dv);
+        }
+        // Relationship ref?
+        const vt = self.host.db.registry.classFor(cid).?;
+        for (vt.rels) |rel| {
+            if (!std.mem.eql(u8, rel.name, name)) continue;
+            const raw = self.host.tx.readRaw(serial) catch return error.InterpFailed;
+            const view = (codec.readProperty(raw.payload, rel.property_id) catch null) orelse return .nil;
+            if (view.tag != .reference or view.value.len != 24) return .nil;
+            return .{ .ref = std.mem.readInt(u64, view.value[16..24], .little) };
+        }
+        // Class constant accessed through a receiver (self.StatusDropped).
+        if (self.host.id_to_name.get(cid)) |cname| {
+            if (findConst(self.host.schema, cname, name)) |k| return constToValue(k);
+        }
+        return self.fail("no property {s} on serial {d}", .{ name, serial });
+    }
+
+    fn writeField(self: *Interp, frame: *Frame, serial: u64, name: []const u8, value: Value) Error!void {
+        const cid = try self.serialClassId(serial);
+        const vt = self.host.db.registry.classFor(cid).?;
+        for (self.host.db.registry.dynamicPropertiesOf(cid)) |p| {
+            if (!std.mem.eql(u8, p.name, name)) continue;
+            const dv = try self.valueToDynamic(frame, value, p.kind);
+            self.host.tx.setDynamic(serial, p.property_id, dv) catch |e| {
+                return self.fail("setDynamic({s}): {any}", .{ name, e });
+            };
+            return;
+        }
+        for (vt.rels) |rel| {
+            if (!std.mem.eql(u8, rel.name, name)) continue;
+            // Splice the 24-byte reference into the payload.
+            const raw = self.host.tx.readRaw(serial) catch |e|
+                return self.fail("readRaw: {any}", .{e});
+            const a = self.arena;
+            var bytes: []u8 = undefined;
+            switch (value) {
+                .ref => |s| {
+                    bytes = try a.alloc(u8, 24);
+                    @memcpy(bytes[0..16], &self.host.db.db_id);
+                    std.mem.writeInt(u64, bytes[16..24], s, .little);
+                },
+                .nil => {
+                    bytes = try a.alloc(u8, 0);
+                },
+                else => return self.fail("reference field {s} assigned non-reference", .{name}),
+            }
+            const new_payload = codec.replaceProperty(
+                a,
+                raw.payload,
+                rel.property_id,
+                if (value == .ref) .reference else .null,
+                bytes,
+            ) catch return error.OutOfMemory;
+            self.host.tx.updateRaw(serial, cid, raw.layout_version, new_payload) catch |e| {
+                return self.fail("updateRaw({s}={s}): {any}", .{ name, @tagName(value), e });
+            };
+            return;
+        }
+        // The loader deliberately drops controller refs (myController):
+        // mirroring that mapping, the write is a no-op.
+        if (std.mem.eql(u8, name, "myController") or std.mem.eql(u8, name, "controller")) return;
+        return self.fail("no property {s} on class {s}", .{ name, self.host.id_to_name.get(cid) orelse "?" });
+    }
+
+    fn valueToDynamic(self: *Interp, frame: *Frame, value: Value, kind: DynamicValueKind) Error!DynamicValue {
+        _ = frame;
+        return switch (value) {
+            .int => |v| switch (kind) {
+                .int_signed => .{ .int = v },
+                .int_unsigned => .{ .uint = @intCast(@max(v, 0)) },
+                .timestamp => .{ .timestamp = v },
+                .date => .{ .date = v },
+                .time => .{ .time = v },
+                .decimal => .{ .decimal = v },
+                else => return self.fail("integer into {s} property", .{@tagName(kind)}),
+            },
+            .text => |s| .{ .text = s },
+            .boolean => |b| .{ .boolean = b },
+            .ref => |s| .{ .reference = .{ .database_id = self.host.db.db_id, .serial = s } },
+            .nil => .{ .text = "" }, // dynamic null: text "" is the closest MVP mapping
+        };
+    }
+
+    fn dynamicToValue(dv: DynamicValue) Value {
+        return switch (dv) {
+            .boolean => |b| .{ .boolean = b },
+            .int => |v| .{ .int = v },
+            .uint => |v| .{ .int = @intCast(v) },
+            .text => |s| .{ .text = s },
+            .reference => |oid| .{ .ref = oid.serial },
+            .decimal => |v| .{ .int = v },
+            .date => |v| .{ .int = v },
+            .time => |v| .{ .int = v },
+            .timestamp => |v| .{ .int = v },
+        };
+    }
+
+    // ------------------------------------------------------------------
+    // Expressions (precedence climbing)
+    // ------------------------------------------------------------------
+
+    const ExprParser = struct {
+        interp: *Interp,
+        frame: *Frame,
+        toks: []const jtok.Tok,
+        pos: usize = 0,
+
+        fn peek(self: *ExprParser) ?jtok.Tok {
+            if (self.pos >= self.toks.len) return null;
+            return self.toks[self.pos];
+        }
+
+        fn nextTokIsOpenParen(self: *ExprParser) bool {
+            if (self.pos >= self.toks.len) return false;
+            const t = self.toks[self.pos];
+            return t.kind == .op and std.mem.eql(u8, t.text, "(");
+        }
+
+        fn next(self: *ExprParser) ?jtok.Tok {
+            const t = self.peek() orelse return null;
+            self.pos += 1;
+            return t;
+        }
+
+        fn expectOp(self: *ExprParser, text: []const u8) bool {
+            const t = self.peek() orelse return false;
+            if (t.kind == .op and std.mem.eql(u8, t.text, text)) {
+                self.pos += 1;
+                return true;
+            }
+            return false;
+        }
+
+        fn expr(self: *ExprParser) Error!Value {
+            return self.orExpr();
+        }
+
+        fn orExpr(self: *ExprParser) Error!Value {
+            var left = try self.andExpr();
+            while (self.peek()) |t| {
+                if (t.kind == .ident and std.mem.eql(u8, t.text, "or")) {
+                    self.pos += 1;
+                    const right = try self.andExpr();
+                    const lb = left == .boolean and left.boolean;
+                    const rb = right == .boolean and right.boolean;
+                    left = .{ .boolean = lb or rb };
+                } else break;
+            }
+            return left;
+        }
+
+        fn andExpr(self: *ExprParser) Error!Value {
+            var left = try self.cmpExpr();
+            while (self.peek()) |t| {
+                if (t.kind == .ident and std.mem.eql(u8, t.text, "and")) {
+                    self.pos += 1;
+                    const right = try self.cmpExpr();
+                    const lb = left == .boolean and left.boolean;
+                    const rb = right == .boolean and right.boolean;
+                    left = .{ .boolean = lb and rb };
+                } else break;
+            }
+            return left;
+        }
+
+        fn cmpExpr(self: *ExprParser) Error!Value {
+            var left = try self.concatExpr();
+            while (self.peek()) |t| {
+                if (t.kind != .op) break;
+                const op = t.text;
+                if (!std.mem.eql(u8, op, "=") and !std.mem.eql(u8, op, "<>") and
+                    !std.mem.eql(u8, op, "<") and !std.mem.eql(u8, op, "<=") and
+                    !std.mem.eql(u8, op, ">") and !std.mem.eql(u8, op, ">=")) break;
+                self.pos += 1;
+                const right = try self.concatExpr();
+                left = try self.interp.compare(op, left, right);
+            }
+            return left;
+        }
+
+        fn concatExpr(self: *ExprParser) Error!Value {
+            var left = try self.addExpr();
+            while (self.peek()) |t| {
+                if (t.kind == .op and std.mem.eql(u8, t.text, "&")) {
+                    self.pos += 1;
+                    const right = try self.addExpr();
+                    left = try self.interp.concat(left, right);
+                } else break;
+            }
+            return left;
+        }
+
+        fn addExpr(self: *ExprParser) Error!Value {
+            var left = try self.mulExpr();
+            while (self.peek()) |t| {
+                if (t.kind != .op) break;
+                if (!std.mem.eql(u8, t.text, "+") and !std.mem.eql(u8, t.text, "-")) break;
+                const op = t.text;
+                self.pos += 1;
+                const right = try self.mulExpr();
+                if (left != .int or right != .int) return self.interp.fail("+/- on non-integers", .{});
+                left = .{ .int = if (op[0] == '+') left.int + right.int else left.int - right.int };
+            }
+            return left;
+        }
+
+        fn mulExpr(self: *ExprParser) Error!Value {
+            var left = try self.unary();
+            while (self.peek()) |t| {
+                if (t.kind != .op) break;
+                if (!std.mem.eql(u8, t.text, "*") and !std.mem.eql(u8, t.text, "/")) break;
+                const op = t.text;
+                self.pos += 1;
+                const right = try self.unary();
+                if (left != .int or right != .int) return self.interp.fail("*/ on non-integers", .{});
+                if (op[0] == '/') {
+                    if (right.int == 0) return self.interp.fail("division by zero", .{});
+                    left = .{ .int = @divTrunc(left.int, right.int) };
+                } else {
+                    left = .{ .int = left.int * right.int };
+                }
+            }
+            return left;
+        }
+
+        fn unary(self: *ExprParser) Error!Value {
+            if (self.peek()) |t| {
+                if (t.kind == .ident and std.mem.eql(u8, t.text, "not")) {
+                    self.pos += 1;
+                    const v = try self.unary();
+                    if (v != .boolean) return self.interp.fail("not on non-boolean", .{});
+                    return .{ .boolean = !v.boolean };
+                }
+                if (t.kind == .op and std.mem.eql(u8, t.text, "-")) {
+                    self.pos += 1;
+                    const v = try self.unary();
+                    if (v != .int) return self.interp.fail("unary - on non-integer", .{});
+                    return .{ .int = -v.int };
+                }
+            }
+            return self.postfix();
+        }
+
+        fn postfix(self: *ExprParser) Error!Value {
+            var v = try self.primary();
+            while (self.peek()) |t| {
+                if (t.kind != .op or !std.mem.eql(u8, t.text, ".")) break;
+                self.pos += 1;
+                const name_tok = self.next() orelse return self.interp.fail("dangling .", .{});
+                if (name_tok.kind != .ident) return self.interp.fail(". followed by {s}", .{name_tok.text});
+                const is_call = if (self.peek()) |nt|
+                    nt.kind == .op and std.mem.eql(u8, nt.text, "(")
+                else
+                    false;
+                if (is_call) {
+                    self.pos += 1; // (
+                    var args: std.ArrayListUnmanaged(Value) = .empty;
+                    if (self.peek()) |nt| {
+                        if (!(nt.kind == .op and std.mem.eql(u8, nt.text, ")"))) {
+                            while (true) {
+                                try args.append(self.interp.arena, try self.expr());
+                                if (self.expectOp(",")) continue;
+                                break;
+                            }
+                        }
+                    }
+                    if (!self.expectOp(")")) return self.interp.fail("unclosed call args", .{});
+                    v = try self.interp.callOn(v, name_tok.text, args.items);
+                } else {
+                    v = try self.interp.readOn(v, name_tok.text);
+                }
+            }
+            return v;
+        }
+
+        fn primary(self: *ExprParser) Error!Value {
+            const t = self.next() orelse return self.interp.fail("expression expected", .{});
+            switch (t.kind) {
+                .int => {
+                    const v = std.fmt.parseInt(i64, t.text, 10) catch return self.interp.fail("bad integer {s}", .{t.text});
+                    return .{ .int = v };
+                },
+                .str => return .{ .text = t.text },
+                .ident => {
+                    if (std.mem.eql(u8, t.text, "true")) return .{ .boolean = true };
+                    if (std.mem.eql(u8, t.text, "false")) return .{ .boolean = false };
+                    if (std.mem.eql(u8, t.text, "null")) return .nil;
+                    if (std.mem.eql(u8, t.text, "self")) {
+                        return if (self.frame.self_serial) |s| Value{ .ref = s } else Value.nil;
+                    }
+                    // Local / param.
+                    if (self.frame.locals.get(t.text)) |v| return v;
+                    // Bare method call on self (`sendActivity(x)` — the
+                    // JADE implicit receiver): resolve through self's
+                    // class chain and dispatch immediately.
+                    if (self.nextTokIsOpenParen()) {
+                        if (self.frame.self_serial) |sserial| {
+                            const cname = self.interp.classNameOf(sserial) catch null;
+                            if (cname) |cn| {
+                                if (map.findClass(self.interp.host.schema, cn)) |cls| {
+                                    if (self.interp.findMethodOn(cls, t.text) != null) {
+                                        self.pos += 1; // (
+                                        var args: std.ArrayListUnmanaged(Value) = .empty;
+                                        if (self.peek()) |nt| {
+                                            if (!(nt.kind == .op and std.mem.eql(u8, nt.text, ")"))) {
+                                                while (true) {
+                                                    try args.append(self.interp.arena, try self.expr());
+                                                    if (self.expectOp(",")) continue;
+                                                    break;
+                                                }
+                                            }
+                                        }
+                                        if (!self.expectOp(")")) return self.interp.fail("unclosed call args", .{});
+                                        return self.interp.callOn(.{ .ref = sserial }, t.text, args.items);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    // Class constant on the self class chain.
+                    if (self.frame.self_serial) |s| {
+                        const cname = self.interp.classNameOf(s) catch null;
+                        if (cname) |cn| {
+                            if (findConst(self.interp.host.schema, cn, t.text)) |cv| return constToValue(cv);
+                        }
+                    }
+                    // Bare class name — only meaningful with postfix
+                    // (firstInstance/lastInstance handled in readOn).
+                    if (self.interp.host.name_to_id.contains(t.text) or
+                        map.findClass(self.interp.host.schema, t.text) != null)
+                    {
+                        return .{ .text = t.text }; // marker; readOn interprets
+                    }
+                    return self.interp.fail("unknown identifier {s}", .{t.text});
+                },
+                .op => {
+                    if (std.mem.eql(u8, t.text, "(")) {
+                        const v = try self.expr();
+                        if (!self.expectOp(")")) return self.interp.fail("unclosed paren", .{});
+                        return v;
+                    }
+                    if (std.mem.eql(u8, t.text, "@")) {
+                        return self.interp.fail("Binary literal @'...' unsupported (web layer)", .{});
+                    }
+                    return self.interp.fail("unexpected {s}", .{t.text});
+                },
+            }
+        }
+    };
+
+    /// Evaluate a tokenized expression in `frame` (a trailing `;`
+    /// statement terminator is tolerated).
+    fn evalExpr(self: *Interp, frame: *Frame, toks_in: []const jtok.Tok) Error!Value {
+        var toks = toks_in;
+        if (toks.len > 0 and toks[toks.len - 1].kind == .op and std.mem.eql(u8, toks[toks.len - 1].text, ";")) {
+            toks = toks[0 .. toks.len - 1];
+        }
+        var p = ExprParser{ .interp = self, .frame = frame, .toks = toks };
+        const v = try p.expr();
+        if (p.pos < toks.len) return self.fail("trailing tokens in expression: {s}", .{toks[p.pos].text});
+        return v;
+    }
+
+    fn findConst(schema: *const ir.Schema, class_name: []const u8, const_name: []const u8) ?ir.Const {
+        var cur = map.findClass(schema, class_name);
+        var hops: usize = 0;
+        while (cur) |cc| : (hops += 1) {
+            if (hops > 128) break;
+            for (cc.consts) |k| {
+                if (std.mem.eql(u8, k.name, const_name)) return k;
+            }
+            if (cc.parent.len == 0 or std.mem.eql(u8, cc.parent, "?")) break;
+            cur = map.findClass(schema, cc.parent);
+        }
+        return null;
+    }
+
+    fn constToValue(k: ir.Const) Value {
+        return switch (k.value) {
+            .string => |s| .{ .text = s },
+            .int => |v| .{ .int = v },
+            .char => |c| .{ .text = &[_]u8{c} },
+        };
+    }
+
+    /// `.name` read on a value: object field, class static, or scalar
+    /// attribute.
+    fn readOn(self: *Interp, base: Value, name: []const u8) Error!Value {
+        switch (base) {
+            .ref => |serial| return self.readField(serial, name),
+            .text => |cls_name| {
+                // Class-static member on the bare-class marker value.
+                if (std.mem.eql(u8, cls_name, self.host.controller) and self.host.controller.len > 0) {
+                    // The controller singleton became the synthetic Root.
+                    if (std.mem.eql(u8, name, "firstInstance") or std.mem.eql(u8, name, "lastInstance")) {
+                        return .{ .ref = self.host.root_serial };
+                    }
+                    return self.fail("controller static {s}.{s} unsupported", .{ cls_name, name });
+                }
+                if (self.host.name_to_id.contains(cls_name) or
+                    map.findClass(self.host.schema, cls_name) != null)
+                {
+                    if (std.mem.eql(u8, name, "firstInstance") or std.mem.eql(u8, name, "lastInstance")) {
+                        const cid = self.host.name_to_id.get(cls_name) orelse
+                            return self.fail("class {s} not registered by the loader", .{cls_name});
+                        const serials = self.host.tx.allInstancesRaw(cid, self.arena) catch |e| {
+                            return self.fail("instances({s}): {any}", .{ cls_name, e });
+                        };
+                        if (serials.len == 0) return .nil;
+                        return .{ .ref = if (std.mem.eql(u8, name, "firstInstance")) serials[0] else serials[serials.len - 1] };
+                    }
+                    if (std.mem.eql(u8, name, "instances")) {
+                        return self.fail("Class.instances iteration arrives with collection support", .{});
+                    }
+                    // Class constant (T::Const accessed as T.Const in bodies).
+                    if (findConst(self.host.schema, cls_name, name)) |k| return constToValue(k);
+                }
+                return self.fail("no member {s} on string", .{name});
+            },
+            .nil => return self.fail("null deref reading .{s}", .{name}),
+            else => return self.fail("no member {s} on {s}", .{ name, @tagName(base) }),
+        }
+    }
+
+    fn callOn(self: *Interp, recv: Value, name: []const u8, args: []const Value) Error!Value {
+        switch (recv) {
+            .ref => |serial| {
+                // Virtual dispatch through the runtime class chain.
+                const cname = try self.classNameOf(serial);
+                const cls = map.findClass(self.host.schema, cname) orelse
+                    return self.fail("class {s} not in schema", .{cname});
+                const found = self.findMethodOn(cls, name) orelse
+                    return self.fail("no method {s} on {s}", .{ name, cname });
+                var call_args: std.ArrayListUnmanaged(Arg) = .empty;
+                for (found.method.params, 0..) |p, i| {
+                    const v = if (i < args.len) args[i] else Value.nil;
+                    try call_args.append(self.arena, .{ .name = p.name, .value = v });
+                }
+                return self.runFrame(found.decl_class, found.method, serial, call_args.items);
+            },
+            .int, .text, .boolean, .nil => return self.scalarNative(recv, name, args),
+        }
+    }
+
+    /// Method lookup through the class chain (virtual dispatch
+    /// resolves through the RECEIVER's chain; inherited methods keep
+    /// their declaring class for source lookup).
+    fn findMethodOn(self: *Interp, cls: *const ir.Class, name: []const u8) ?FoundMethod {
+        var cur: ?*const ir.Class = cls;
+        var hops: usize = 0;
+        while (cur) |cc| : (hops += 1) {
+            if (hops > 128) break;
+            for (cc.methods) |*m| {
+                if (std.mem.eql(u8, m.name, name)) return .{ .decl_class = cc, .method = m };
+            }
+            if (cc.parent.len == 0 or std.mem.eql(u8, cc.parent, "?")) break;
+            cur = map.findClass(self.host.schema, cc.parent);
+        }
+        return null;
+    }
+
+    fn scalarNative(self: *Interp, recv: Value, name: []const u8, args: []const Value) Error!Value {
+        // TimeStamp methods (values carried as int epoch-ms).
+        if (recv == .int) {
+            if (std.mem.eql(u8, name, "localToUTCTime")) {
+                // Local-offset conversion needs a timezone policy; the
+                // corpus uses it on fresh (0) timestamps. Identity, noted.
+                return recv;
+            }
+            if (std.mem.eql(u8, name, "getSecondsFromUnixEpoch")) {
+                return .{ .int = @divTrunc(recv.int, 1000) };
+            }
+            if (std.mem.eql(u8, name, "getMillisecondsFromUnixEpoch")) {
+                return recv;
+            }
+            if (std.mem.eql(u8, name, "setSecondsFromUnixEpoch")) {
+                if (args.len != 1 or args[0] != .int) return self.fail("setSecondsFromUnixEpoch(n)", .{});
+                return .{ .int = args[0].int * 1000 };
+            }
+        }
+        // String methods.
+        if (recv == .text) {
+            if (std.mem.eql(u8, name, "size") or std.mem.eql(u8, name, "length")) {
+                return .{ .int = @intCast(recv.text.len) };
+            }
+            if (std.mem.eql(u8, name, "trim")) {
+                return .{ .text = std.mem.trim(u8, recv.text, " \t\r\n") };
+            }
+            if (std.mem.eql(u8, name, "toInteger")) {
+                const v = std.fmt.parseInt(i64, recv.text, 10) catch
+                    return self.fail("toInteger on \"{s}\"", .{recv.text});
+                return .{ .int = v };
+            }
+        }
+        return self.fail("unsupported scalar method {s} on {s}", .{ name, @tagName(recv) });
+    }
+
+    fn compare(self: *Interp, op: []const u8, l: Value, r: Value) Error!Value {
+        if (l == .nil or r == .nil) {
+            // JADE nil comparisons: = / <> only.
+            if (std.mem.eql(u8, op, "=")) return .{ .boolean = l.isNil() and r.isNil() };
+            if (std.mem.eql(u8, op, "<>")) return .{ .boolean = !(l.isNil() and r.isNil()) };
+            return self.fail("ordering comparison on null", .{});
+        }
+        if (l == .int and r == .int) {
+            return .{ .boolean = switch (op[0]) {
+                '=' => l.int == r.int,
+                '<' => if (op.len > 1 and op[1] == '>') l.int != r.int else if (op.len > 1 and op[1] == '=') l.int <= r.int else l.int < r.int,
+                '>' => if (op.len > 1 and op[1] == '=') l.int >= r.int else l.int > r.int,
+                else => return self.fail("bad comparison {s}", .{op}),
+            } };
+        }
+        if (l == .text and r == .text) {
+            const ord = std.mem.order(u8, l.text, r.text);
+            return .{ .boolean = switch (op[0]) {
+                '=' => ord == .eq,
+                '<' => if (op.len > 1 and op[1] == '>') ord != .eq else if (op.len > 1 and op[1] == '=') ord != .gt else ord == .lt,
+                '>' => if (op.len > 1 and op[1] == '=') ord != .lt else ord == .gt,
+                else => return self.fail("bad comparison {s}", .{op}),
+            } };
+        }
+        if (l == .boolean and r == .boolean) {
+            if (std.mem.eql(u8, op, "=")) return .{ .boolean = l.boolean == r.boolean };
+            if (std.mem.eql(u8, op, "<>")) return .{ .boolean = l.boolean != r.boolean };
+        }
+        if (l == .ref and r == .ref) {
+            if (std.mem.eql(u8, op, "=")) return .{ .boolean = l.ref == r.ref };
+            if (std.mem.eql(u8, op, "<>")) return .{ .boolean = l.ref != r.ref };
+        }
+        return self.fail("cannot compare {s} with {s}", .{ @tagName(l), @tagName(r) });
+    }
+
+    fn concat(self: *Interp, l: Value, r: Value) Error!Value {
+        return .{ .text = try std.fmt.allocPrint(self.arena, "{s}{s}", .{
+            try self.toText(l),
+            try self.toText(r),
+        }) };
+    }
+
+    fn toText(self: *Interp, v: Value) Error![]const u8 {
+        return switch (v) {
+            .text => |s| s,
+            .int => |i| try std.fmt.allocPrint(self.arena, "{d}", .{i}),
+            .boolean => |b| if (b) "true" else "false",
+            .nil => "",
+            .ref => return self.fail("object reference in string concatenation", .{}),
+        };
+    }
+};

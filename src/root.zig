@@ -56,6 +56,8 @@ pub const scm = struct {
     pub const map = front.map;
     /// Runtime schema loader: ir.Schema → DynamicClassDesc set.
     pub const load = @import("scm/load.zig");
+    /// Tree-walking method interpreter (Stage 2).
+    pub const interp = @import("scm/interp.zig");
 };
 const front = @import("scm");
 
