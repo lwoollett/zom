@@ -415,3 +415,61 @@ test "interp: four-branch elseif chain classifies every branch" {
         }
     }
 }
+
+test "ir merge: stub from first schema loses to full definition in second" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const a_src =
+        \\jadeVersionNumber "25.0.01";
+        \\schemaDefinition
+        \\SchemaOne subschemaOf RootSchema completeDefinition;
+        \\localeDefinitions
+        \\    5129 "English (New Zealand)" schemaDefaultLocale;
+        \\typeHeaders
+        \\    Foo subclassOf Bar;
+        \\    SchemaOne subclassOf RootSchemaApp;
+        \\typeDefinitions
+        \\    SchemaOne completeDefinition
+        \\    (
+        \\    )
+        \\typeSources
+        \\Foo (
+        \\jadeMethodSources
+        \\)
+    ;
+    const b_src =
+        \\jadeVersionNumber "25.0.01";
+        \\schemaDefinition
+        \\SchemaOne subschemaOf RootSchema completeDefinition;
+        \\localeDefinitions
+        \\    5129 "English (New Zealand)" schemaDefaultLocale;
+        \\typeHeaders
+        \\    Foo subclassOf Bar;
+        \\    SchemaOne subclassOf RootSchemaApp;
+        \\typeDefinitions
+        \\    SchemaOne completeDefinition
+        \\    (
+        \\    referenceDefinitions
+        \\        thing:                       Foo  protected;
+        \\    )
+        \\typeSources
+        \\Foo (
+        \\jadeMethodSources
+        \\)
+    ;
+
+    const a = try zom.scm.parse.parse(arena, "a.scm", a_src);
+    const b = try zom.scm.parse.parse(arena, "b.scm", b_src);
+    const merged = try zom.scm.ir.merge(arena, a, b);
+
+    const cls = zom.scm.map.findClass(&merged, "SchemaOne") orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(usize, 1), cls.refs.len);
+    try std.testing.expectEqualStrings("thing", cls.refs[0].name);
+
+    // The domain-collision case still fails loudly (both sides carry
+    // content for the same class).
+    const c = try zom.scm.parse.parse(arena, "b.scm", b_src);
+    try std.testing.expectError(error.DomainClassCollision, zom.scm.ir.merge(arena, c, c));
+}

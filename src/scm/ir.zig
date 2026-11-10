@@ -185,6 +185,9 @@ pub fn merge(alloc: std.mem.Allocator, a: Schema, b: Schema) !Schema {
             const a_domain = a.classes[ai].attrs.len > 0 or a.classes[ai].refs.len > 0;
             const b_domain = c.attrs.len > 0 or c.refs.len > 0;
             if (a_domain and b_domain) return error.DomainClassCollision;
+            // One side empty: keep the richer definition (the first
+            // schema often carries only a header-listed stub).
+            if (!a_domain and b_domain) classes.items[ai] = c.*;
             continue;
         }
         try classes.append(alloc, c.*);
