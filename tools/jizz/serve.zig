@@ -26,6 +26,9 @@ pub const Server = struct {
     mutex: zom.Mutex = .{},
     listener: net.Listener = undefined,
     cached_root: u64 = 0,
+    /// Bumped after every committing request (SSE channels re-render
+    /// on change).
+    generation: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
 
     pub fn open(
         alloc: std.mem.Allocator,
@@ -118,12 +121,14 @@ pub const Server = struct {
         const method = parts.next() orelse return;
         const target = parts.next() orelse return;
         var cookie: []const u8 = "";
+        var accept: []const u8 = "";
         var content_length: usize = 0;
         while (lines.next()) |line| {
             const colon = std.mem.indexOfScalar(u8, line, ':') orelse continue;
             const k = std.mem.trim(u8, line[0..colon], " ");
             const v = std.mem.trim(u8, line[colon + 1 ..], " ");
             if (std.ascii.eqlIgnoreCase(k, "cookie")) cookie = v;
+            if (std.ascii.eqlIgnoreCase(k, "accept")) accept = v;
             if (std.ascii.eqlIgnoreCase(k, "content-length")) {
                 content_length = std.fmt.parseInt(usize, v, 10) catch 0;
             }
@@ -147,7 +152,7 @@ pub const Server = struct {
             path = target[0..q];
             query = target[q + 1 ..];
         }
-        self.handleRequest(conn, method, path, query, body, cookie) catch |e| {
+        self.handleRequest(conn, method, path, query, body, cookie, accept) catch |e| {
             const msg = std.fmt.allocPrintSentinel(self.alloc, "jizz serve: {any}\n", .{e}, 0) catch return;
             respond(conn, 500, "text/plain", msg, null) catch {};
         };
@@ -211,6 +216,10 @@ pub const Server = struct {
         /// the request transaction so uncommitted objects (route,
         /// error holders, transients) are visible.
         interp: ?*zom.scm.interp.Interp = null,
+        /// Last Orb@liveUpdate channel (SSE re-render source).
+        live_template: ?[]const u8 = null,
+        live_members: [64]u64 = undefined,
+        live_n: usize = 0,
     };
 
     fn orbBind(ctx_ptr: *anyopaque, name: []const u8, serial: u64) anyerror![]const u8 {
@@ -243,6 +252,13 @@ pub const Server = struct {
         ctx.session_end = true;
     }
 
+    fn orbLiveUpdate(ctx_ptr: *anyopaque, template: []const u8, members: []const u64) void {
+        const ctx: *ReqCtx = @ptrCast(@alignCast(ctx_ptr));
+        ctx.live_template = template;
+        ctx.live_n = @min(members.len, ctx.live_members.len);
+        for (ctx.live_members[0..ctx.live_n], members[0..ctx.live_n]) |*dst, src| dst.* = src;
+    }
+
     const orb_host = zom.scm.interp.OrbHost{
         .ctx = undefined, // patched per request (ReqCtx pointer)
         .bind = orbBind,
@@ -251,6 +267,7 @@ pub const Server = struct {
         .controllerView = orbControllerView,
         .sessionStart = orbSessionStart,
         .sessionEnd = orbSessionEnd,
+        .liveUpdate = orbLiveUpdate,
     };
 
     fn handleRequest(
@@ -261,6 +278,7 @@ pub const Server = struct {
         query: []const u8,
         body: []const u8,
         cookie: []const u8,
+        accept: []const u8,
     ) !void {
         // Static assets.
         if (std.mem.startsWith(u8, path, "/assets/")) {
@@ -318,10 +336,6 @@ pub const Server = struct {
             return respond(conn, 404, "text/plain", "not found", null);
         };
 
-        // Whole-request lock: the interpreter + one writer tx.
-        self.mutex.lock();
-        defer self.mutex.unlock();
-
         // Session cookie → user.
         var session_token: []const u8 = "";
         {
@@ -332,6 +346,23 @@ pub const Server = struct {
                 if (std.mem.eql(u8, p[0..eq], "orbsid")) session_token = p[eq + 1 ..];
             }
         }
+
+        // SSE: live regions upgrade to an event stream (the client
+        // EventSource contract). Dispatched BEFORE the request lock —
+        // sseRender takes it per re-render (no nesting).
+        if (!is_post and std.mem.indexOf(u8, accept, "text/event-stream") != null) {
+            var sess_user: ?u64 = null;
+            if (session_token.len > 0) {
+                self.mutex.lock();
+                sess_user = self.sessions.get(session_token);
+                self.mutex.unlock();
+            }
+            return self.sseStream(conn, route, sess_user);
+        }
+
+        // Whole-request lock: the interpreter + one writer tx.
+        self.mutex.lock();
+        defer self.mutex.unlock();
 
         var arena_state = std.heap.ArenaAllocator.init(self.alloc);
         defer arena_state.deinit();
@@ -470,11 +501,11 @@ pub const Server = struct {
     /// deinit on a committed tx is the documented-safe pattern.
     /// NEVER deinit manually here — the defer is armed.
     fn finishTx(self: *Server, is_post: bool, tx: *zom.Transaction, route_serial: u64) !void {
-        _ = self;
         if (!is_post) return;
         tx.deleteBySerial(route_serial) catch {};
         const result = try tx.commit();
         _ = result;
+        _ = self.generation.fetchAdd(1, .monotonic);
     }
 
     fn fail(self: *Server, conn: net.Conn, e: anyerror, msg: ?[]const u8) !void {
@@ -482,6 +513,173 @@ pub const Server = struct {
         std.debug.print("jizz serve: {any}: {s}\n", .{ e, msg orelse "?" });
         const text = std.fmt.allocPrintSentinel(std.heap.page_allocator, "jizz: {any}: {s}", .{ e, msg orelse "?" }, 0) catch "error";
         return respond(conn, 500, "text/plain", text, null);
+    }
+
+    // ------------------------------------------------------------------
+    // SSE (live channels)
+    // ------------------------------------------------------------------
+
+    const MemberFrag = struct { id: u64, html: []const u8 };
+
+    /// Re-render a live route once: run its render method (fresh tx,
+    /// rolled back), capture the liveUpdate channel, render each
+    /// member fragment into CALLER-OWNED memory.
+    fn sseRender(self: *Server, route: *const zom.scm.ir.Route, session_user: ?u64, out_alloc: std.mem.Allocator) ![]MemberFrag {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        var arena_state = std.heap.ArenaAllocator.init(self.alloc);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+
+        const class_id = self.by_name.get(route.handler_class) orelse return error.RouteClassMissing;
+        var session = self.db.session();
+        defer session.deinit();
+        var tx = try session.begin(.read_write);
+        defer tx.deinit();
+
+        var req_ctx = ReqCtx{ .server = self, .session_user = session_user };
+        const route_obj = try tx.createRaw(class_id, 1, "");
+        req_ctx.route_serial = route_obj.serial;
+        if (self.by_name.get("ViewController")) |vc_class| {
+            req_ctx.vc_serial = (try tx.createRaw(vc_class, 1, "")).serial;
+        }
+        var host = try zom.scm.interp.Host.init(arena, self.db, &tx, self.schema, self.classes);
+        host.controller = self.controller;
+        host.root_serial = self.cached_root;
+        var orb = orb_host;
+        orb.ctx = &req_ctx;
+        host.orb = &orb;
+        var interp = zom.scm.interp.Interp{ .arena = arena, .host = &host };
+        req_ctx.interp = &interp;
+
+        _ = interp.runMethod(route.handler_class, "render", route_obj.serial, &.{
+            .{ .name = "executeResult", .value = .{ .int = 1 } },
+        }) catch {
+            return error.RenderFailed;
+        };
+        const tmpl = req_ctx.live_template orelse return error.NoChannel;
+        const members = req_ctx.live_members[0..req_ctx.live_n];
+        const frags = try out_alloc.alloc(MemberFrag, members.len);
+        for (members, 0..) |m, i| {
+            const html = try self.renderTemplateCtx(&req_ctx, tmpl, m);
+            frags[i] = .{ .id = m, .html = try out_alloc.dupe(u8, html) };
+        }
+        return frags;
+    }
+
+    fn writeEvent(conn: net.Conn, name: []const u8, data: []const u8) !void {
+        var head: [64]u8 = undefined;
+        const head_str = std.fmt.bufPrint(&head, "event: {s}\ndata: ", .{name}) catch return error.NameTooLong;
+        try conn.sendAll(head_str);
+        // SSE multi-line data: each line needs its own `data: ` prefix.
+        var rest_data = data;
+        while (std.mem.indexOfScalar(u8, rest_data, '\n')) |nl| {
+            try conn.sendAll(rest_data[0..nl]);
+            try conn.sendAll("\ndata: ");
+            rest_data = rest_data[nl + 1 ..];
+        }
+        try conn.sendAll(rest_data);
+        try conn.sendAll("\n\n");
+    }
+
+    /// The live event stream: initial sync (one add with every member
+    /// fragment — SILENT, the page render already has state), then on
+    /// every generation bump re-render and diff by member id.
+    fn sseStream(self: *Server, conn: net.Conn, route: *const zom.scm.ir.Route, session_user: ?u64) !void {
+        // SSE response headers (before any event data).
+        try conn.sendAll("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nCache-Control: no-cache\r\nConnection: keep-alive\r\n\r\n");
+
+        var gen_seen = self.generation.load(.monotonic);
+        var last: []MemberFrag = &.{};
+        var last_alloc_state: ?std.heap.ArenaAllocator = null;
+        defer if (last_alloc_state) |*a| a.deinit();
+
+        // Initial sync is silent: the page's live region already
+        // carries the rendered state; only diffs stream from here.
+        last = try self.sseRender(route, session_user, self.alloc);
+        {
+            var a = std.heap.ArenaAllocator.init(self.alloc);
+            defer a.deinit();
+            const init = try a.allocator().alloc(MemberFrag, last.len);
+            for (last, 0..) |f, i| init[i] = .{ .id = f.id, .html = try a.allocator().dupe(u8, f.html) };
+            last_alloc_state = a;
+            last = init;
+        }
+        _ = &last_alloc_state;
+
+        var beats: usize = 0;
+        while (beats < 600) {
+            zom.sleepMs(500);
+            const gen = self.generation.load(.monotonic);
+            if (gen == gen_seen) {
+                beats += 1;
+                if (beats % 40 == 0) writeEvent(conn, "beat", "") catch return;
+                continue;
+            }
+            gen_seen = gen;
+            beats = 0;
+            // Re-render into fresh memory, diff, swap.
+            var arena_state = std.heap.ArenaAllocator.init(self.alloc);
+            const next = self.sseRender(route, session_user, arena_state.allocator()) catch |e| {
+                std.debug.print("jizz sse: re-render failed: {any}\n", .{e});
+                arena_state.deinit();
+                continue;
+            };
+            // Adds + updates.
+            for (next) |nf| {
+                var found = false;
+                for (last) |of| {
+                    if (of.id == nf.id) {
+                        found = true;
+                        if (!std.mem.eql(u8, of.html, nf.html)) {
+                            writeEvent(conn, "update", nf.html) catch {
+                                arena_state.deinit();
+                                return;
+                            };
+                        }
+                        break;
+                    }
+                }
+                if (!found) {
+                    writeEvent(conn, "add", nf.html) catch |e| {
+                        std.debug.print("jizz sse: write failed: {any}\n", .{e});
+                        arena_state.deinit();
+                        return;
+                    };
+                }
+            }
+            // Removes (id-only payloads).
+            for (last) |of| {
+                var found = false;
+                for (next) |nf| {
+                    if (nf.id == of.id) found = true;
+                }
+                if (!found) {
+                    var id_buf: [24]u8 = undefined;
+                    const id_str = std.fmt.bufPrint(&id_buf, "{d}", .{of.id}) catch continue;
+                    writeEvent(conn, "remove", id_str) catch {
+                        arena_state.deinit();
+                        return;
+                    };
+                }
+            }
+            // Swap ownership.
+            if (last_alloc_state) |*a| a.deinit();
+            last = self.alloc.dupe(MemberFrag, next) catch next;
+            var fresh = std.heap.ArenaAllocator.init(self.alloc);
+            // The dupe above made the slice gpa-owned; only the arena
+            // html buffers need the arena alive — re-copy into a new
+            // arena for uniform lifetime.
+            const stable = fresh.allocator().alloc(MemberFrag, last.len) catch {
+                arena_state.deinit();
+                last_alloc_state = fresh;
+                continue;
+            };
+            for (last, 0..) |f, i| stable[i] = .{ .id = f.id, .html = fresh.allocator().dupe(u8, f.html) catch f.html };
+            arena_state.deinit();
+            last_alloc_state = fresh;
+            last = stable;
+        }
     }
 
     // ------------------------------------------------------------------
@@ -592,6 +790,7 @@ pub const Server = struct {
     }
 
     fn evalInto(self: *Server, expr: []const u8, serial: u64, out: *std.ArrayListUnmanaged(u8), escape: bool, ctx: ?*ReqCtx) !void {
+        if (serial == 0) return; // null binding: shell render
         // With a request context: evaluate through the REQUEST
         // interpreter (same tx — uncommitted objects visible).
         var v: zom.scm.interp.Value = undefined;
