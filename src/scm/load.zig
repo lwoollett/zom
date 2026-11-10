@@ -40,6 +40,16 @@ fn classIdOf(alloc: std.mem.Allocator, name: []const u8) !u64 {
     return auto_id.hash32(try std.fmt.allocPrint(alloc, "jade.{s}", .{name}));
 }
 
+/// Host-injected classes (JizzSession): property/class ids hashed
+/// with the SAME scheme as loader-derived ones.
+pub fn hostPropId(alloc: std.mem.Allocator, class_name: []const u8, field: []const u8) !u32 {
+    return propIdOf(alloc, class_name, field);
+}
+
+pub fn hostClassId(alloc: std.mem.Allocator, class_name: []const u8) !u64 {
+    return classIdOf(alloc, class_name);
+}
+
 fn propIdOf(alloc: std.mem.Allocator, class_name: []const u8, field: []const u8) !u32 {
     return auto_id.hash32(try std.fmt.allocPrint(alloc, "jade.{s}.{s}", .{ class_name, field }));
 }

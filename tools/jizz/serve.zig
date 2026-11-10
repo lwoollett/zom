@@ -23,6 +23,8 @@ pub const Server = struct {
     assets_dir: []const u8,
     /// session token → user serial (cookie "orbsid").
     sessions: std.StringHashMapUnmanaged(u64) = .empty,
+    /// The host-injected JizzSession class (0 = persistence off).
+    session_class_id: u64 = 0,
     mutex: zom.Mutex = .{},
     listener: net.Listener = undefined,
     cached_root: u64 = 0,
@@ -40,6 +42,7 @@ pub const Server = struct {
         routes: []const zom.scm.ir.Route,
         templates_dir: []const u8,
         port: u16,
+        session_class_id: u64,
     ) !*Server {
         const tdir = try std.fmt.allocPrintSentinel(alloc, "{s}", .{templates_dir}, 0);
         const self = try alloc.create(Server);
@@ -52,9 +55,32 @@ pub const Server = struct {
             .controller = controller,
             .routes = routes,
             .assets_dir = templates_dir,
+            .session_class_id = session_class_id,
         };
         for (classes) |c| {
             try self.by_name.put(alloc, c.name, c.class_id);
+        }
+        // Boot: reload DURABLE sessions (restart keeps cookies valid).
+        if (session_class_id != 0) {
+            var boot_session = db.session();
+            defer boot_session.deinit();
+            var boot_tx = try boot_session.begin(.read_only);
+            defer boot_tx.deinit();
+            const rows = boot_tx.allInstancesRaw(session_class_id, alloc) catch &.{};
+            const user_pid = zom.scm.load.hostPropId(alloc, "JizzSession", "user") catch 0;
+            for (rows) |r| {
+                if (readSessionToken(&boot_tx, r, alloc)) |tok| {
+                    var user: u64 = 0;
+                    if (user_pid != 0) {
+                        if (boot_tx.getDynamic(r, user_pid) catch null) |uv| {
+                            if (uv == .reference) user = uv.reference.serial;
+                        }
+                    }
+                    if (user != 0) {
+                        try self.sessions.put(alloc, try alloc.dupe(u8, tok), user);
+                    }
+                }
+            }
         }
         // Templates: every *.html under the app dir AND its `new/`
         // subdirectory (the JADE export layout), keyed by stem
@@ -547,10 +573,29 @@ pub const Server = struct {
             if (token.len > 0) {
                 try self.sessions.put(self.alloc, try self.alloc.dupe(u8, token), user_serial);
                 set_cookie = std.fmt.allocPrint(arena, "orbsid={s}; Path=/; HttpOnly", .{token}) catch null;
+                // DURABLE: the row commits with the request (restarts
+                // keep the cookie valid).
+                if (self.session_class_id != 0) {
+                    if (tx.createRaw(self.session_class_id, 1, "") catch null) |row| {
+                        setSessionProp(&tx, row.serial, "token", .{ .text = token }) catch {};
+                        setSessionProp(&tx, row.serial, "user", .{ .reference = .{ .database_id = self.db.db_id, .serial = user_serial } }) catch {};
+                    }
+                }
             }
         } else if (req_ctx.session_end and session_token.len > 0) {
             _ = self.sessions.remove(session_token);
             set_cookie = "orbsid=; Path=/; Max-Age=0";
+            // Delete the durable row.
+            if (self.session_class_id != 0) {
+                const rows = tx.allInstancesRaw(self.session_class_id, arena) catch &.{};
+                for (rows) |r| {
+                    if (readSessionToken(&tx, r, arena)) |tok| {
+                        if (std.mem.eql(u8, tok, session_token)) {
+                            tx.deleteBySerial(r) catch {};
+                        }
+                    }
+                }
+            }
         }
 
         // Response: redirect > body.
@@ -767,6 +812,41 @@ pub const Server = struct {
     // ------------------------------------------------------------------
 
     /// Orb binder: `<$$ include $$>` → `<%% method %%>` (raw) →
+    /// True when `expr` names a Binary-typed attr on the object's
+    /// class chain (pre-rendered fragments render raw).
+    fn exprIsBinaryAttr(self: *Server, expr: []const u8, serial: u64, ctx: ?*ReqCtx) bool {
+        const c = ctx orelse return false;
+        const ip = c.interp orelse return false;
+        const schema = self.schema;
+        const cname = ip.classNameOf(serial) catch return false;
+        var cur = zom.scm.map.findClass(schema, cname);
+        var hops: usize = 0;
+        while (cur) |cc| : (hops += 1) {
+            if (hops > 128) break;
+            for (cc.attrs) |at| {
+                if (std.mem.eql(u8, at.name, expr) and
+                    (at.jade_type == .binary or at.jade_type == .binary_sized)) return true;
+            }
+            if (cc.parent.len == 0 or std.mem.eql(u8, cc.parent, "?")) break;
+            cur = zom.scm.map.findClass(schema, cc.parent);
+        }
+        return false;
+    }
+
+    fn setSessionProp(tx: *zom.Transaction, serial: u64, name: []const u8, dv: zom.Transaction.DynamicValue) !void {
+        const pid = try zom.scm.load.hostPropId(std.heap.page_allocator, "JizzSession", name);
+        try tx.setDynamic(serial, pid, dv);
+    }
+
+    fn readSessionToken(tx: *zom.Transaction, serial: u64, alloc: std.mem.Allocator) ?[]const u8 {
+        const pid = zom.scm.load.hostPropId(alloc, "JizzSession", "token") catch return null;
+        const v = (tx.getDynamic(serial, pid) catch null) orelse return null;
+        return switch (v) {
+            .text => |t| t,
+            else => null,
+        };
+    }
+
     /// `<@@ expr @@>` (escaped), each evaluated against `serial` by
     /// the interpreter itself.
     pub fn renderTemplate(self: *Server, name: []const u8, serial: u64) ![]const u8 {
@@ -920,7 +1000,12 @@ pub const Server = struct {
                     .nil => "",
                     else => "",
                 };
-                if (escape) {
+                // Orb rule: Binary-typed attrs are PRE-RENDERED
+                // fragments — raw even in the escaped `<@@ @@>` form
+                // (String stays escaped).
+                var is_binary = false;
+                if (escape) is_binary = self.exprIsBinaryAttr(expr, serial, ctx);
+                if (escape and !is_binary) {
                     for (text0) |ch| {
                         switch (ch) {
                             '<' => try out.appendSlice(self.alloc, "&lt;"),
