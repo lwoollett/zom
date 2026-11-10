@@ -288,7 +288,6 @@ fn interpWriteField(
     try interp.writeField(serial, name, value);
 }
 
-
 test "interp: owned collections (JADE Array refs) + exceptions (slice 3)" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
@@ -365,8 +364,6 @@ test "interp: owned collections (JADE Array refs) + exceptions (slice 3)" {
     defer report.deinit();
     try std.testing.expect(report.ok());
 }
-
-
 
 test "interp: four-branch elseif chain classifies every branch" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
