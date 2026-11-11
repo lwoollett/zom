@@ -227,13 +227,28 @@ pub fn loadOptions(alloc: std.mem.Allocator, s: *const ir.Schema, opts: Options)
             // when the class itself declares nothing.
             const is_ta = std.mem.endsWith(u8, c.name, "TA") or
                 std.mem.eql(u8, c.name, "TransactionImplementor") or std.mem.endsWith(u8, c.name, "TI");
-            const is_web = is_ta or role == .route or role == .web or
+            // JadeRestService descendants: the REST surface — verb-
+            // prefix methods (get*/post*/…) served by the HTTP host.
+            var is_rest = false;
+            {
+                var rc: ?*const ir.Class = c;
+                var rhops: usize = 0;
+                while (rc != null and rhops < 128) : (rhops += 1) {
+                    if (std.mem.eql(u8, rc.?.name, "JadeRestService")) {
+                        is_rest = true;
+                        break;
+                    }
+                    if (rc.?.parent.len == 0 or std.mem.eql(u8, rc.?.parent, "?")) break;
+                    rc = a.classByName(rc.?.parent);
+                }
+            }
+            const is_web = is_ta or is_rest or role == .route or role == .web or
                 (role == .controller and !std.mem.eql(u8, c.name, a.controller)) or
                 (role == .transient and c.attrs.len > 0);
             if (!is_web) continue;
             // Route classes instantiate even when empty (methods
             // only); skip only empty non-route chrome.
-            if (c.attrs.len == 0 and c.refs.len == 0 and role != .route and !is_ta) continue;
+            if (c.attrs.len == 0 and c.refs.len == 0 and role != .route and !is_ta and !is_rest) continue;
             try web_classes.append(alloc, c);
             try a.decisions.add(alloc, c.name, "registered (web)", "serve mode: route/view class registered for interpreter dispatch");
         }

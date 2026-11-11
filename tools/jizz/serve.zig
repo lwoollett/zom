@@ -316,6 +316,21 @@ pub const Server = struct {
         return respondLoc(conn, status, ctype, body, set_cookie, null);
     }
 
+    fn respondWithHeaders(conn: net.Conn, status: u16, ctype: []const u8, body: []const u8, extra: []const [2][]const u8) !void {
+        var head_buf: [4096]u8 = undefined;
+        var fbs = std.Io.Writer.fixed(&head_buf);
+        const w = &fbs;
+        try w.print("HTTP/1.1 {d} {s}\r\nContent-Type: {s}\r\nContent-Length: {d}\r\nConnection: close\r\n", .{
+            status, statusText(status), ctype, body.len,
+        });
+        for (extra) |h| {
+            try w.print("{s}: {s}\r\n", .{ h[0], h[1] });
+        }
+        try w.print("\r\n", .{});
+        try conn.sendAll(fbs.buffered());
+        try conn.sendAll(body);
+    }
+
     fn respondLoc(conn: net.Conn, status: u16, ctype: []const u8, body: []const u8, set_cookie: ?[]const u8, location: ?[]const u8) !void {
         var head_buf: [2048]u8 = undefined;
         var fbs = std.Io.Writer.fixed(&head_buf);
@@ -429,6 +444,143 @@ pub const Server = struct {
         .liveUpdate = orbLiveUpdate,
     };
 
+    /// JadeRestService dispatch: verb-prefix methods
+    /// (getCreateAlbum ← GET /rest/CreateAlbum). Params bind from the
+    /// query string + urlencoded body by name; the String return is
+    /// the response body; addResponseHeaderField headers apply.
+    fn serveRest(
+        self: *Server,
+        conn: net.Conn,
+        method: []const u8,
+        rest_name: []const u8,
+        query: []const u8,
+        body: []const u8,
+    ) !void {
+        const verb_prefix: []const u8 = if (std.mem.eql(u8, method, "GET"))
+            "get"
+        else if (std.mem.eql(u8, method, "POST"))
+            "post"
+        else if (std.mem.eql(u8, method, "PUT"))
+            "put"
+        else if (std.mem.eql(u8, method, "DELETE"))
+            "delete"
+        else if (std.mem.eql(u8, method, "OPTIONS"))
+            "options"
+        else if (std.mem.eql(u8, method, "PATCH"))
+            "patch"
+        else
+            return respond(conn, 405, "text/plain", "method not allowed", null);
+
+        self.mutex.lock();
+        defer self.mutex.unlock();
+
+        var arena_state = std.heap.ArenaAllocator.init(self.alloc);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+
+        // Find a JadeRestService subclass with the verb+name method
+        // (case-insensitive: /rest/CreateAlbum ≙ postCreateAlbum).
+        var want: [128]u8 = undefined;
+        const want_name = std.fmt.bufPrint(&want, "{s}{s}", .{ verb_prefix, rest_name }) catch
+            return respond(conn, 404, "text/plain", "not found", null);
+        var service_cls: ?*const zom.scm.ir.Class = null;
+        var service_method: ?zom.scm.interp.Interp.FoundMethod = null;
+        var hops: usize = 0;
+        outer: for (self.schema.classes) |*c| {
+            hops = 0;
+            var rc: ?*const zom.scm.ir.Class = c;
+            while (rc != null and hops < 128) : (hops += 1) {
+                if (std.mem.eql(u8, rc.?.name, "JadeRestService")) {
+                    // This is a rest service: check its method chain.
+                    var mc: ?*const zom.scm.ir.Class = c;
+                    var mhops: usize = 0;
+                    while (mc != null and mhops < 128) : (mhops += 1) {
+                        for (mc.?.methods) |*m| {
+                            if (std.ascii.eqlIgnoreCase(m.name, want_name)) {
+                                service_cls = c;
+                                service_method = .{ .decl_class = mc.?, .method = m };
+                                break :outer;
+                            }
+                        }
+                        if (mc.?.parent.len == 0 or std.mem.eql(u8, mc.?.parent, "?")) break;
+                        mc = self.schemaClass(mc.?.parent);
+                    }
+                    break;
+                }
+                if (rc.?.parent.len == 0 or std.mem.eql(u8, rc.?.parent, "?")) break;
+                rc = self.schemaClass(rc.?.parent);
+            }
+        }
+        if (service_cls == null or service_method == null) {
+            return respond(conn, 404, "text/plain", "not found", null);
+        }
+        const class_id = self.by_name.get(service_cls.?.name) orelse
+            return respond(conn, 500, "text/plain", "rest service class not registered", null);
+
+        var session = self.db.session();
+        defer session.deinit();
+        var tx = try session.begin(.read_write);
+        defer tx.deinit();
+
+        const svc_obj = try tx.createRaw(class_id, 1, "");
+        var host = try zom.scm.interp.Host.init(arena, self.db, &tx, self.schema, self.classes);
+        var interp = zom.scm.interp.Interp{ .arena = arena, .host = &host };
+
+        // Bind params: query string + urlencoded body, by name.
+        var args: std.ArrayListUnmanaged(zom.scm.interp.Interp.Arg) = .empty;
+        for (service_method.?.method.params) |p| {
+            var val: ?[]const u8 = null;
+            var srcs = [_][]const u8{ query, body };
+            for (&srcs) |src| {
+                var it = std.mem.splitScalar(u8, src, '&');
+                while (it.next()) |pair| {
+                    const eq = std.mem.indexOfScalar(u8, pair, '=') orelse continue;
+                    if (!std.ascii.eqlIgnoreCase(pair[0..eq], p.name)) continue;
+                    val = pair[eq + 1 ..];
+                    break;
+                }
+                if (val != null) break;
+            }
+            if (val) |v| {
+                try args.append(arena, .{ .name = p.name, .value = .{ .text = percentDecode(arena, v) } });
+            } else {
+                try args.append(arena, .{ .name = p.name, .value = .nil });
+            }
+        }
+
+        const result = interp.runMethod(service_cls.?.name, service_method.?.method.name, svc_obj.serial, args.items) catch {
+            const msg = interp.err orelse "rest method failed";
+            const body_out = try std.fmt.allocPrint(arena, "{s}", .{msg});
+            return respond(conn, 500, "text/plain", body_out, null);
+        };
+        const r = tx.commit() catch {
+            return respond(conn, 500, "text/plain", "commit failed", null);
+        };
+        _ = r;
+        const out: []const u8 = switch (result) {
+            .text => |t| t,
+            .int => |v| try std.fmt.allocPrint(arena, "{d}", .{v}),
+            .nil => "",
+            else => "",
+        };
+        // Extra headers from addResponseHeaderField.
+        var extra: [16][2][]const u8 = undefined;
+        var nextra: usize = 0;
+        for (interp.resp_headers.items) |h| {
+            if (nextra >= extra.len) break;
+            extra[nextra] = h;
+            nextra += 1;
+        }
+        return respondWithHeaders(conn, 200, "text/plain", out, extra[0..nextra]);
+    }
+
+    fn schemaClass(self: *Server, name: []const u8) ?*const zom.scm.ir.Class {
+        for (self.schema.classes) |*c| {
+            if (std.mem.eql(u8, c.name, name)) return c;
+        }
+        return null;
+    }
+
     fn handleRequest(
         self: *Server,
         conn: net.Conn,
@@ -492,6 +644,18 @@ pub const Server = struct {
             }
         }
         const route = matched orelse {
+            // JadeRestService surface: /rest/<name> (or a bare
+            // /<name> when no Orb route claims it) dispatches to the
+            // verb-prefix method (postCreateAlbum ← POST CreateAlbum).
+            var rest_name: []const u8 = "";
+            if (std.mem.startsWith(u8, path, "/rest/") and path.len > 6) {
+                rest_name = path[6..];
+            } else if (path.len > 1 and std.mem.indexOfScalar(u8, path[1..], '/') == null) {
+                rest_name = path[1..];
+            }
+            if (rest_name.len > 0) {
+                return self.serveRest(conn, method, rest_name, query, body);
+            }
             return respond(conn, 404, "text/plain", "not found", null);
         };
 

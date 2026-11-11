@@ -202,6 +202,15 @@ journey_jadestudio() {
         -X POST "localhost:$PORT/photo-submit" \
         --data "album_name=Holiday%202026&photo_path=Sunset%20Cliff%3B$TMP/photo.bin" > "$TMP/r3b"
     step "photo-submit" "20" "$(cat "$TMP/r3b")" || return 1
+    # JadeRestService surface: verb-prefix methods serve /rest/<name>
+    # (POST CreateAlbum → postCreateAlbum(albumName)) with
+    # addResponseHeaderField headers on the response.
+    curl -s -m 30 -D "$TMP/rest.hdr" -o "$TMP/rest.body"         -X POST "localhost:$PORT/rest/CreateAlbum?albumName=RestTrip" > "$TMP/r6" || return 1
+    step "rest POST 200" "HTTP/1.1 200" "$(head -1 "$TMP/rest.hdr" | tr -d '\r')" || return 1
+    step "rest CORS header" "Access-Control-Allow-Origin: *" "$(grep -ao 'Access-Control-Allow-Origin: \*' "$TMP/rest.hdr" | head -1)" || return 1
+    step "rest body" "rgrg" "$(cat "$TMP/rest.body")" || return 1
+    curl -s -m 30 -o /dev/null -w "%{http_code}" -X OPTIONS "localhost:$PORT/rest/CreateAlbum" > "$TMP/r7"
+    step "rest OPTIONS 200" "200" "$(cat "$TMP/r7")" || return 1
     pkill -f "zom-jizz.*--serve" 2>/dev/null; sleep 0.5
     # DURABLE session: restart the server, the cookie still works.
     serve st "$EXAMPLES/JadeStudio/root" \
