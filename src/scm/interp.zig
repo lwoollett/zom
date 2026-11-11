@@ -244,6 +244,9 @@ pub const Interp = struct {
     host: *Host,
     err: ?[]const u8 = null,
     cur_method_ctx: ?struct { class_name: []const u8, method_name: []const u8 } = null,
+    /// Response headers accumulated by addResponseHeaderField (the
+    /// REST service surface) — read by the HTTP host after the call.
+    resp_headers: std.ArrayListUnmanaged([2][]const u8) = .empty,
     /// Source line of the statement being executed (error context).
     cur_line: []const u8 = "",
     /// Statement budget: hard cap per top-level runMethod — a bug or a
@@ -349,7 +352,7 @@ pub const Interp = struct {
 
     pub const Arg = struct { name: []const u8, value: Value };
 
-    const FoundMethod = struct { decl_class: *const ir.Class, method: *const ir.Method };
+    pub const FoundMethod = struct { decl_class: *const ir.Class, method: *const ir.Method };
 
     /// Final values of io/output params, captured by runFrame when a
     /// capture list is provided (the caller writes them back to its
@@ -2264,6 +2267,27 @@ pub const Interp = struct {
                     if (std.mem.startsWith(u8, t.text, "LockTimeout_")) return .{ .int = 0 };
                     if (std.mem.startsWith(u8, t.text, "Transaction_Duration")) return .{ .int = 0 };
                     if (std.mem.startsWith(u8, t.text, "Session_Duration")) return .{ .int = 0 };
+                    // addResponseHeaderField(name, value) in BARE
+                    // call form (rest service bodies).
+                    if (std.mem.eql(u8, t.text, "addResponseHeaderField") and self.nextTokIsOpenParen()) {
+                        self.pos += 1; // (
+                        var hargs: std.ArrayListUnmanaged(Value) = .empty;
+                        if (self.peek()) |nt| {
+                            if (!(nt.kind == .op and std.mem.eql(u8, nt.text, ")"))) {
+                                while (true) {
+                                    try hargs.append(self.interp.arena, try self.expr());
+                                    if (self.expectOp(",")) continue;
+                                    break;
+                                }
+                            }
+                        }
+                        if (!self.expectOp(")")) return self.interp.fail("unclosed addResponseHeaderField args", .{});
+                        if (hargs.items.len == 2 and hargs.items[0] == .text and hargs.items[1] == .text) {
+                            try self.interp.resp_headers.append(self.interp.arena, .{ hargs.items[0].text, hargs.items[1].text });
+                            return Value.nil;
+                        }
+                        return self.interp.fail("addResponseHeaderField(name, value)", .{});
+                    }
                     // Global lock helpers in BARE call form
                     // (`while not tryLock(coll, …)`) — always granted.
                     if (std.mem.eql(u8, t.text, "tryLock") or std.mem.eql(u8, t.text, "acquireLock") or
@@ -3970,6 +3994,15 @@ pub const Interp = struct {
                 return .{ .text = line };
             }
             return self.fail("File supports open/openInput/endOfFile/readLine/readBinary()", .{});
+        }
+        // addResponseHeaderField(name, value) — JADE REST services
+        // set response headers (CORS et al.); accumulated for the
+        // HTTP host.
+        if (std.mem.eql(u8, name, "addResponseHeaderField") and args.len == 2 and
+            args[0] == .text and args[1] == .text)
+        {
+            try self.resp_headers.append(self.arena, .{ args[0].text, args[1].text });
+            return .nil;
         }
         if (std.mem.eql(u8, fname, "FileFolder")) {
             // Filesystem-path helper: the loaders only validate — the
