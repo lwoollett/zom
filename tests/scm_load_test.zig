@@ -65,15 +65,18 @@ test "scm load: mini.scm maps to the emitted class set with the same shapes" {
     var schema = try loadMini(alloc);
     const loaded = try zom.scm.load.load(alloc, &schema);
 
-    // Exactly the emitted model set (models.zig: Root, Activity,
-    // Content, ContentState, User) — chrome/transient/schema classes
-    // drop through the SHARED domain-class selection.
-    try std.testing.expectEqual(@as(usize, 5), loaded.classes.len);
+    // The emitted model set (models.zig: Root, Activity, Content,
+    // ContentState, User) — chrome/transient/schema classes drop
+    // through the SHARED domain-class selection. The RUNTIME
+    // additionally registers the inlined controller class (the emit
+    // folds it into Root; real instances may exist at runtime — the
+    // Erewhon dict-element case).
+    try std.testing.expectEqual(@as(usize, 6), loaded.classes.len);
     try std.testing.expectEqualStrings("Root", loaded.classes[0].name);
     for (loaded.classes) |c| {
         const known = std.mem.eql(u8, c.name, "Root") or std.mem.eql(u8, c.name, "Activity") or
             std.mem.eql(u8, c.name, "Content") or std.mem.eql(u8, c.name, "ContentState") or
-            std.mem.eql(u8, c.name, "User");
+            std.mem.eql(u8, c.name, "User") or std.mem.eql(u8, c.name, "ModelController");
         try std.testing.expect(known);
     }
 

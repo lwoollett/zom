@@ -355,9 +355,70 @@ pub fn parse(alloc: std.mem.Allocator, src_name: []const u8, src: []const u8) Er
                 try p.expectPunct(';');
             }
         } else if (std.mem.eql(u8, sec, "translatableStringDefinitions")) {
+            // `id "locale" ( Name="text"; Name(p)="expr"; … )` —
+            // the `$Name` string resources method bodies reference.
+            // Parametrized entries keep their raw expression text (a
+            // facsimile approximation — the corpus uses them for
+            // log/status strings only).
             _ = try p.expectNumber();
             _ = try p.expectString();
-            try p.skipBalancedParens();
+            try p.expectPunct('(');
+            var consts: std.ArrayListUnmanaged(ir.Const) = .empty;
+            while (!p.isPunct(')')) {
+                try p.skipNoise();
+                if (p.isPunct(')')) break;
+                const name = (try p.expectIdent()).text;
+                // Optional parameter list (`Loading( pString )=`).
+                if (p.isPunct('(')) {
+                    try p.skipBalancedParens();
+                }
+                try p.expectPunct('=');
+                var raw: std.ArrayListUnmanaged(u8) = .empty;
+                var depth: usize = 0;
+                while (true) {
+                    if (p.tok.kind == .string) {
+                        try raw.appendSlice(p.alloc, p.tok.text);
+                        try p.advance();
+                    } else if (p.tok.kind == .ident and
+                        (p.isIdent("and") or std.mem.eql(u8, p.tok.text, "&")))
+                    {
+                        try raw.appendSlice(p.alloc, p.tok.text);
+                        try p.advance();
+                    } else if (p.tok.kind == .ident) {
+                        try raw.appendSlice(p.alloc, p.tok.text);
+                        try p.advance();
+                    } else if (p.isPunct('&')) {
+                        try raw.appendSlice(p.alloc, " & ");
+                        try p.advance();
+                    } else if (p.isPunct('.')) {
+                        try raw.appendSlice(p.alloc, ".");
+                        try p.advance();
+                    } else if (p.isPunct('(')) {
+                        depth += 1;
+                        try raw.appendSlice(p.alloc, "(");
+                        try p.advance();
+                    } else if (p.isPunct(')')) {
+                        if (depth == 0) break;
+                        depth -= 1;
+                        try raw.appendSlice(p.alloc, ")");
+                        try p.advance();
+                    } else if (p.isPunct(';')) {
+                        break;
+                    } else {
+                        return p.fail("bad translatable value for '{s}'", .{name});
+                    }
+                }
+                try p.expectPunct(';');
+                try consts.append(p.alloc, .{
+                    .name = name,
+                    .jade_type = "String",
+                    .value = .{ .string = raw.items },
+                });
+            }
+            try p.expectPunct(')');
+            // Kept SEPARATE from s.consts: the hashed IR dump (and
+            // the corpus hashes) must not change.
+            s.translatables = try consts.toOwnedSlice(p.alloc);
         } else if (std.mem.eql(u8, sec, "constantDefinitions")) {
             // Schema-level constants in categoryDefinition groups (the
             // JadeStudio TAF exception/keycode tables).

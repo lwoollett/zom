@@ -194,6 +194,10 @@ pub fn main(init: std.process.Init) !void {
             .{ .class_id = file_class_id, .property_id = try zom.scm.load.hostPropId(arena, "File", "kind"), .name = "kind", .kind = .int_signed },
             .{ .class_id = file_class_id, .property_id = try zom.scm.load.hostPropId(arena, "File", "mode"), .name = "mode", .kind = .int_signed },
             .{ .class_id = file_class_id, .property_id = try zom.scm.load.hostPropId(arena, "File", "fileLength"), .name = "fileLength", .kind = .int_signed },
+            .{ .class_id = file_class_id, .property_id = try zom.scm.load.hostPropId(arena, "File", "allowCreate"), .name = "allowCreate", .kind = .boolean },
+            .{ .class_id = file_class_id, .property_id = try zom.scm.load.hostPropId(arena, "File", "allowReplace"), .name = "allowReplace", .kind = .boolean },
+            .{ .class_id = file_class_id, .property_id = try zom.scm.load.hostPropId(arena, "File", "allowReadOnly"), .name = "allowReadOnly", .kind = .boolean },
+            .{ .class_id = file_class_id, .property_id = try zom.scm.load.hostPropId(arena, "File", "endOfLine"), .name = "endOfLine", .kind = .text },
         },
     };
     db.registerDynamicClass(file_desc) catch |e| {
@@ -212,13 +216,27 @@ pub fn main(init: std.process.Init) !void {
         try err_out.flush();
         return e;
     };
+    const folder_class_id = zom.scm.load.hostClassId(arena, "FileFolder") catch return error.OutOfMemory;
+    const folder_desc = zom.DynamicClassDesc{
+        .class_id = folder_class_id,
+        .name = "FileFolder",
+        .properties = &.{
+            .{ .class_id = folder_class_id, .property_id = try zom.scm.load.hostPropId(arena, "FileFolder", "fileName"), .name = "fileName", .kind = .text },
+        },
+    };
+    db.registerDynamicClass(folder_desc) catch |e| {
+        try err_out.print("jizz: registerDynamicClass(FileFolder) failed: {any}\n", .{e});
+        try err_out.flush();
+        return e;
+    };
     // The interpreter's class list: scm classes + the injected
     // framework classes, so `create x transient` and bare class
     // markers resolve them like schema classes.
-    const host_classes = try arena.alloc(zom.DynamicClassDesc, loaded.classes.len + 2);
+    const host_classes = try arena.alloc(zom.DynamicClassDesc, loaded.classes.len + 3);
     @memcpy(host_classes[0..loaded.classes.len], loaded.classes);
     host_classes[loaded.classes.len] = file_desc;
     host_classes[loaded.classes.len + 1] = regex_desc;
+    host_classes[loaded.classes.len + 2] = folder_desc;
     // The .scm's directory (script-rooted data files, addHtmlTemplate
     // fallbacks).
     const scm_dir = if (std.mem.lastIndexOfScalar(u8, scm_path, '/')) |p| scm_path[0..p] else ".";

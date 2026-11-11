@@ -61,6 +61,16 @@ pub fn tokenizeLine(alloc: std.mem.Allocator, line: []const u8) ![]Tok {
             i = j;
             continue;
         }
+        // `$Name` translatable-string reference — carried as an
+        // ident INCLUDING the `$` (the interpreter resolves it as a
+        // schema constant).
+        if (c == '$') {
+            var j = i + 1;
+            while (j < line.len and (std.ascii.isAlphanumeric(line[j]) or line[j] == '_')) j += 1;
+            try out.append(alloc, .{ .kind = .ident, .text = line[i..j] });
+            i = j;
+            continue;
+        }
         if (std.ascii.isAlphanumeric(c) or c == '_') {
             var j = i;
             while (j < line.len and (std.ascii.isAlphanumeric(line[j]) or line[j] == '_')) j += 1;
@@ -162,6 +172,16 @@ pub fn tokenizeBuffer(alloc: std.mem.Allocator, src: []const u8) ![]Tok {
             var j = i;
             while (j < src.len and std.ascii.isDigit(src[j])) j += 1;
             try out.append(alloc, .{ .kind = .int, .text = src[i..j], .line = tok_line });
+            i = j;
+            continue;
+        }
+        // `$Name` translatable-string reference — carried as an
+        // ident INCLUDING the `$` (the interpreter resolves it as a
+        // schema constant).
+        if (c == '$') {
+            var j = i + 1;
+            while (j < src.len and (std.ascii.isAlphanumeric(src[j]) or src[j] == '_')) j += 1;
+            try out.append(alloc, .{ .kind = .ident, .text = src[i..j], .line = tok_line });
             i = j;
             continue;
         }

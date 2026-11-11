@@ -152,6 +152,9 @@ pub const Source = struct {
 };
 
 pub const Schema = struct {
+    /// Translatable string resources ($Name) — parsed but NOT part
+    /// of the hashed IR dump (corpus hashes predate them).
+    translatables: []const Const = &.{},
     jade_version: []const u8 = "",
     name: []const u8 = "",
     parent_schema: []const u8 = "",
@@ -200,6 +203,9 @@ pub fn merge(alloc: std.mem.Allocator, a: Schema, b: Schema) !Schema {
     var inverses: std.ArrayListUnmanaged(Inverse) = .empty;
     try inverses.appendSlice(alloc, a.inverses);
     try inverses.appendSlice(alloc, b.inverses);
+    var translatables: std.ArrayListUnmanaged(Const) = .empty;
+    try translatables.appendSlice(alloc, a.translatables);
+    try translatables.appendSlice(alloc, b.translatables);
     var routes: std.ArrayListUnmanaged(Route) = .empty;
     try routes.appendSlice(alloc, a.routes);
     try routes.appendSlice(alloc, b.routes);
@@ -229,6 +235,7 @@ pub fn merge(alloc: std.mem.Allocator, a: Schema, b: Schema) !Schema {
         .classes = try classes.toOwnedSlice(alloc),
         .consts = try consts.toOwnedSlice(alloc),
         .inverses = try inverses.toOwnedSlice(alloc),
+        .translatables = try translatables.toOwnedSlice(alloc),
         .routes = try routes.toOwnedSlice(alloc),
         .templates = try templates.toOwnedSlice(alloc),
         .virtual_dirs = try vdirs.toOwnedSlice(alloc),

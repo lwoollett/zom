@@ -148,8 +148,29 @@ pub fn loadOptions(alloc: std.mem.Allocator, s: *const ir.Schema, opts: Options)
     }
 
     // The set of registered classes: the SHARED domain-class selection
-    // (map.domainClasses — same filter the emitter uses) + synthetic Root.
-    const order = try map.domainClasses(alloc, &a);
+    // (map.domainClasses — same filter the emitter uses) + synthetic
+    // Root. The EMITTER inlines the controller into the Root; the
+    // RUNTIME also registers the controller class itself (Erewhon's
+    // Country is a dict ELEMENT — instances must exist) — its dicts
+    // still fold to the Root alongside.
+    var order_list: std.ArrayListUnmanaged(*const ir.Class) = .empty;
+    {
+        const order0 = try map.domainClasses(alloc, &a);
+        try order_list.appendSlice(alloc, order0);
+        if (a.controller.len > 0 and a.root_struct) {
+            var present = false;
+            for (order_list.items) |c| {
+                if (std.mem.eql(u8, c.name, a.controller)) present = true;
+            }
+            if (!present) {
+                if (a.classByName(a.controller)) |cc| {
+                    try order_list.append(alloc, cc);
+                    try a.decisions.add(alloc, cc.name, "controller also registered", "emit inlines it into the Root; the runtime keeps real instances (dict elements)");
+                }
+            }
+        }
+    }
+    const order = order_list.items;
     // Topological order: parents before children (registerDynamicClass
     // requires the parent first). Fixed-point passes; cycles cannot
     // exist in the scm (JADE rejects them) — cap at classes.len passes.
@@ -198,13 +219,18 @@ pub fn loadOptions(alloc: std.mem.Allocator, s: *const ir.Schema, opts: Options)
                 controller_desc_override = try webClassDesc(alloc, &a, c, s, "Root", true);
                 continue;
             }
-            const is_web = role == .route or role == .web or
+            // The TAF object family (Erewhon): every *TA/*TI class
+            // registers — props arrive via the ancestor walks even
+            // when the class itself declares nothing.
+            const is_ta = std.mem.endsWith(u8, c.name, "TA") or
+                std.mem.eql(u8, c.name, "TransactionImplementor") or std.mem.endsWith(u8, c.name, "TI");
+            const is_web = is_ta or role == .route or role == .web or
                 (role == .controller and !std.mem.eql(u8, c.name, a.controller)) or
                 (role == .transient and c.attrs.len > 0);
             if (!is_web) continue;
             // Route classes instantiate even when empty (methods
             // only); skip only empty non-route chrome.
-            if (c.attrs.len == 0 and c.refs.len == 0 and role != .route) continue;
+            if (c.attrs.len == 0 and c.refs.len == 0 and role != .route and !is_ta) continue;
             try web_classes.append(alloc, c);
             try a.decisions.add(alloc, c.name, "registered (web)", "serve mode: route/view class registered for interpreter dispatch");
         }
@@ -275,21 +301,20 @@ fn classDesc(
         }
     }
 
-    // UNREGISTERED ancestors (filtered bases like TAFPersistent):
-    // their attrs never arrive via the registry parent chain —
-    // re-register them here under this class. Property ids hash
-    // under the DECLARING ancestor, the same scheme the keyed-dict
-    // relationships use (keyAttrDeep/mkPids), so member keys on
-    // inherited fields (photoByGuid ← TAFPersistent.guid) derive.
-    // Stops at the first REGISTERED ancestor (its props arrive via
-    // the parent chain); nearest declaration wins (shadowing).
+    // ANCESTOR attrs (the registry does NOT merge inherited dynamic
+    // props into subclass lists): re-register the whole chain under
+    // this class. Property ids hash under the DECLARING ancestor —
+    // the same scheme the keyed-dict relationships use
+    // (keyAttrDeep/mkPids) — so this is idempotent with any
+    // parent-chain resolution and member keys on inherited fields
+    // (photoByGuid ← TAFPersistent.guid) derive. Nearest declaration
+    // wins (shadowing).
     {
         var seen: std.ArrayListUnmanaged([]const u8) = .empty;
         for (c.attrs) |at| try seen.append(alloc, at.name);
         var cur_name = c.parent;
         var hops: usize = 0;
         while (cur_name.len > 0 and !std.mem.eql(u8, cur_name, "?") and hops < 128) : (hops += 1) {
-            if (containsClass(domain, cur_name)) break;
             const anc = a.classByName(cur_name) orelse break;
             for (anc.attrs) |*at| {
                 var shadowed = false;
@@ -309,6 +334,22 @@ fn classDesc(
                 } else {
                     try a.decisions.add(alloc, c.name, "skipped inherited attr", try std.fmt.allocPrint(alloc, "{s}: {s} (from {s}) has no runtime property kind", .{ at.name, at.type_name, anc.name }));
                 }
+            }
+            for (anc.refs) |*rf| {
+                var shadowed = false;
+                for (seen.items) |sn| {
+                    if (std.mem.eql(u8, sn, rf.name)) shadowed = true;
+                }
+                if (shadowed) continue;
+                try seen.append(alloc, rf.name);
+                // Inherited reference: a peer-style dynamic reference
+                // prop (validated id-0 edges), ids under the DECLARER.
+                try props.append(alloc, .{
+                    .class_id = cid,
+                    .property_id = try propIdOf(alloc, anc.name, rf.name),
+                    .name = rf.name,
+                    .kind = .reference,
+                });
             }
             cur_name = anc.parent;
         }
@@ -518,6 +559,61 @@ fn webClassDesc(alloc: std.mem.Allocator, a: *map.Analysis, c: *const ir.Class, 
                 .key_kind = .sequence,
             });
             try a.decisions.add(alloc, c.name, "owned seq (web)", try std.fmt.allocPrint(alloc, "{s}.{s} → untyped collection property (attr-typed {s})", .{ c.name, at.name, at.type_name }));
+        }
+    }
+    // ANCESTOR attrs — same rule as classDesc: the registry does not
+    // merge inherited dynamic props into subclass lists; ids hash
+    // under the DECLARING ancestor (idempotent), nearest wins.
+    {
+        var seen: std.ArrayListUnmanaged([]const u8) = .empty;
+        for (c.attrs) |at| try seen.append(alloc, at.name);
+        var cur_name = c.parent;
+        var hops: usize = 0;
+        while (cur_name.len > 0 and !std.mem.eql(u8, cur_name, "?") and hops < 128) : (hops += 1) {
+            const anc = a.classByName(cur_name) orelse break;
+            for (anc.attrs) |*at| {
+                var shadowed = false;
+                for (seen.items) |sn| {
+                    if (std.mem.eql(u8, sn, at.name)) shadowed = true;
+                }
+                if (shadowed) continue;
+                try seen.append(alloc, at.name);
+                if (jadeTypeToKind(at.jade_type)) |kind| {
+                    try props.append(alloc, .{
+                        .class_id = cid,
+                        .property_id = try propIdOf(alloc, anc.name, at.name),
+                        .name = at.name,
+                        .kind = kind,
+                    });
+                } else if (at.jade_type == .class and (std.mem.endsWith(u8, at.type_name, "Array") or
+                    std.mem.endsWith(u8, at.type_name, "Dictionary") or
+                    std.mem.endsWith(u8, at.type_name, "Set") or
+                    std.mem.endsWith(u8, at.type_name, "List")))
+                {
+                    try colls.append(alloc, .{
+                        .property_id = try propIdOf(alloc, anc.name, at.name),
+                        .element_class_id = 0,
+                        .key_kind = .sequence,
+                    });
+                }
+            }
+            for (anc.refs) |*rf| {
+                var shadowed = false;
+                for (seen.items) |sn| {
+                    if (std.mem.eql(u8, sn, rf.name)) shadowed = true;
+                }
+                if (shadowed) continue;
+                try seen.append(alloc, rf.name);
+                // Inherited reference: a peer-style dynamic reference
+                // prop (validated id-0 edges), ids under the DECLARER.
+                try props.append(alloc, .{
+                    .class_id = cid,
+                    .property_id = try propIdOf(alloc, anc.name, rf.name),
+                    .name = rf.name,
+                    .kind = .reference,
+                });
+            }
+            cur_name = anc.parent;
         }
     }
     for (c.refs) |r| {
