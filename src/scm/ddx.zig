@@ -25,6 +25,11 @@ pub const Control = struct {
     columns: u32 = 0,
     /// Parent control name; "" = direct child of the form.
     parent: []const u8 = "",
+    /// parentAspect anchor bits (4 = right, 8 = bottom) with the
+    /// offsets the dock position derives from.
+    aspect: u32 = 0,
+    bottom_offset: i32 = 0,
+    right_offset: i32 = 0,
     /// Indices into Form.controls (built by link()).
     children: std.ArrayListUnmanaged(u32) = .empty,
 };
@@ -66,7 +71,8 @@ pub const Doc = struct {
     /// carries the subclassOf chain). Walk `parentOf(name)` upward
     /// until a form with controls is found and adopt its controls
     /// (shallow copy: indices/children already resolved).
-    pub fn inheritControls(self: *Doc, parentOf: *const fn (ctx: ?*anyopaque, name: []const u8) ?[]const u8, ctx: ?*anyopaque) !void {
+    pub fn inheritControls(self: *Doc, alloc: std.mem.Allocator, parentOf: *const fn (ctx: ?*anyopaque, name: []const u8) ?[]const u8, ctx: ?*anyopaque) !void {
+        // Empty subclass forms ADOPT their ancestor's whole layout.
         for (self.forms.items) |*f| {
             if (f.controls.items.len > 0) continue;
             var cur = parentOf(ctx, f.name);
@@ -82,6 +88,57 @@ pub const Doc = struct {
                     }
                 }
                 cur = parentOf(ctx, cur.?);
+            }
+        }
+        // UNION inheritance: a control's parent may live in an
+        // ancestor form's layout (MDI button bars). Pull missing
+        // parents — and their parents — from the ancestor chain;
+        // aspect-anchored controls re-dock to THIS form's client box
+        // at render time.
+        for (self.forms.items) |*f| {
+            if (f.controls.items.len == 0) continue;
+            var appended = false;
+            var pulling = true;
+            while (pulling) {
+                pulling = false;
+                var want: ?[]const u8 = null;
+                resolve: for (f.controls.items) |*c| {
+                    if (c.parent.len == 0) continue;
+                    if (std.mem.eql(u8, c.parent, f.name)) continue;
+                    if (self.find(c.parent) != null) continue :resolve; // names a FORM
+                    for (f.controls.items) |*p| {
+                        if (std.mem.eql(u8, p.name, c.parent)) continue :resolve;
+                    }
+                    want = c.parent;
+                    break;
+                }
+                const wname = want orelse break;
+                var cur = parentOf(ctx, f.name);
+                var hops: usize = 0;
+                while (cur != null and hops < 32) : (hops += 1) {
+                    const pf = self.find(cur.?) orelse {
+                        cur = parentOf(ctx, cur.?);
+                        continue;
+                    };
+                    var got = false;
+                    for (pf.controls.items) |*pc| {
+                        if (!std.mem.eql(u8, pc.name, wname)) continue;
+                        try f.controls.append(alloc, pc.*);
+                        appended = true;
+                        got = true;
+                        break;
+                    }
+                    if (got) {
+                        pulling = true;
+                        break;
+                    }
+                    cur = parentOf(ctx, cur.?);
+                }
+            }
+            if (appended) {
+                f.children = .empty;
+                for (f.controls.items) |*c| c.children = .empty;
+                try link(alloc, f);
             }
         }
     }
@@ -274,6 +331,12 @@ fn parseControlBlock(alloc: std.mem.Allocator, src: []const u8, ip: *usize, c: *
             c.height = parseNum(val);
         } else if (std.mem.eql(u8, t.name, "columns")) {
             c.columns = @intCast(@max(parseNum(val), 0));
+        } else if (std.mem.eql(u8, t.name, "parentAspect")) {
+            c.aspect = @intCast(@max(parseNum(val), 0));
+        } else if (std.mem.eql(u8, t.name, "parentBottomOffset")) {
+            c.bottom_offset = parseNum(val);
+        } else if (std.mem.eql(u8, t.name, "parentRightOffset")) {
+            c.right_offset = parseNum(val);
         }
     }
 }
@@ -311,9 +374,33 @@ fn esc(alloc: std.mem.Allocator, s: []const u8) ![]const u8 {
     return buf.items;
 }
 
-fn boxStyle(alloc: std.mem.Allocator, c: *const Control) ![]const u8 {
+/// Dock-anchored position: aspect bit 4 (right) / 8 (bottom) derive
+/// the coordinate from the parent box and offsets — the stored
+/// left/top equal these at the ORIGINAL canvas size and re-dock
+/// correctly when an inherited control lands in a smaller form.
+const Box = struct { left: i32, top: i32, width: i32, height: i32 };
+
+/// Dock-anchored effective geometry: aspect bit 4 (right) / 8
+/// (bottom) derive the coordinate from the parent box and offsets;
+/// containers exported on a larger canvas (MDI parent) keep their
+/// dock FILL — clamped to the parent box when they would overflow.
+fn effectiveBox(c: *const Control, parent_w: i32, parent_h: i32) Box {
+    var b = Box{ .left = c.left, .top = c.top, .width = c.width, .height = c.height };
+    if (c.aspect & 4 != 0 and c.right_offset >= 0)
+        b.left = parent_w - b.width - c.right_offset;
+    if (c.aspect & 8 != 0 and c.bottom_offset >= 0)
+        b.top = parent_h - b.height - c.bottom_offset;
+    if (b.left + b.width > parent_w and c.right_offset >= 0)
+        b.width = @max(parent_w - b.left - c.right_offset, 1);
+    if (b.top + b.height > parent_h and c.bottom_offset > 0)
+        b.height = @max(parent_h - b.top - c.bottom_offset, 1);
+    return b;
+}
+
+fn boxStyle(alloc: std.mem.Allocator, c: *const Control, parent_w: i32, parent_h: i32) ![]const u8 {
+    const b = effectiveBox(c, parent_w, parent_h);
     return std.fmt.allocPrint(alloc, "position:absolute;left:{d}px;top:{d}px;width:{d}px;height:{d}px", .{
-        c.left, c.top, @max(c.width, 1), @max(c.height, 1),
+        b.left, b.top, @max(b.width, 1), @max(b.height, 1),
     });
 }
 
@@ -321,8 +408,9 @@ fn endsWithTag(tag: []const u8, suffix: []const u8) bool {
     return std.mem.endsWith(u8, tag, suffix);
 }
 
-fn renderControl(alloc: std.mem.Allocator, w: *std.Io.Writer, form: *const Form, c: *const Control) anyerror!void {
-    const style = try boxStyle(alloc, c);
+fn renderControl(alloc: std.mem.Allocator, w: *std.Io.Writer, form: *const Form, c: *const Control, parent_w: i32, parent_h: i32) anyerror!void {
+    const style = try boxStyle(alloc, c, parent_w, parent_h);
+    const box = effectiveBox(c, parent_w, parent_h);
     const cap = try esc(alloc, c.caption);
     if (endsWithTag(c.tag, "Button")) {
         try w.print("<button type=\"button\" class=\"jc jc-btn\" data-name=\"{s}\" style=\"{s}\">{s}</button>", .{ c.name, style, cap });
@@ -381,35 +469,35 @@ fn renderControl(alloc: std.mem.Allocator, w: *std.Io.Writer, form: *const Form,
         // top-left with the caption OVERLAYING the top edge — the
         // legend floats on the border, padding stays zero.
         try w.print("<fieldset class=\"jc jc-grp\" data-name=\"{s}\" style=\"{s}\"><legend>{s}</legend>", .{ c.name, style, cap });
-        try renderChildren(alloc, w, form, c);
+        try renderChildList(alloc, w, form, c.children.items, box.width, box.height);
         try w.writeAll("</fieldset>");
         return;
     }
     // Containers and unknown typed controls: a positioned div that
     // carries its children (coordinates are parent-relative).
     try w.print("<div class=\"jc jc-cc\" data-name=\"{s}\" style=\"{s}\">", .{ c.name, style });
-    try renderChildren(alloc, w, form, c);
+    try renderChildList(alloc, w, form, c.children.items, box.width, box.height);
     try w.writeAll("</div>");
 }
 
-fn renderChildList(alloc: std.mem.Allocator, w: *std.Io.Writer, form: *const Form, children: []const u32) anyerror!void {
+fn renderChildList(alloc: std.mem.Allocator, w: *std.Io.Writer, form: *const Form, children: []const u32, parent_w: i32, parent_h: i32) anyerror!void {
     for (children) |idx| {
-        try renderControl(alloc, w, form, &form.controls.items[idx]);
+        try renderControl(alloc, w, form, &form.controls.items[idx], parent_w, parent_h);
     }
 }
 
 fn renderChildren(alloc: std.mem.Allocator, w: *std.Io.Writer, form: *const Form, parent: *const Control) anyerror!void {
-    return renderChildList(alloc, w, form, parent.children.items);
+    return renderChildList(alloc, w, form, parent.children.items, parent.width, parent.height);
 }
 
 const page_css =
-    \\body{margin:0;background:#3a6ea5;font:12px Tahoma,"MS Sans Serif",sans-serif}
+    \\body{margin:0;background:#3a6ea5;font:11px Tahoma,"MS Sans Serif",sans-serif}
     \\*{box-sizing:border-box}
     \\.jade-form{background:#d4d0c8;border:2px outset #fff;margin:16px auto}
     \\.jade-titlebar{background:#0a246a;color:#fff;padding:3px 8px;font-weight:bold}
     \\.jade-client{position:relative;overflow:hidden}
     \\.jc{position:absolute;box-sizing:border-box;font:inherit}
-    \\.jc-btn{background:#d4d0c8;border:2px outset #fff;padding:0 8px;display:flex;align-items:center;justify-content:center}
+    \\.jc-btn{background:#d4d0c8;border:2px outset #fff;padding:0 3px;display:flex;align-items:center;justify-content:center;white-space:nowrap;overflow:hidden}
     \\.jc-btn:active{border-style:inset}
     \\.jc-txt,.jc-cmb,.jc-lst{background:#fff;border:2px inset #d4d0c8;padding:0 2px}
     \\.jc-lbl{color:#000;display:flex;align-items:center}
@@ -435,7 +523,7 @@ pub fn renderFormHtml(alloc: std.mem.Allocator, form: *const Form) ![]const u8 {
     try w.print("<div class=\"jade-client\" style=\"width:{d}px;height:{d}px\">", .{
         @max(form.client_width, 200), @max(form.client_height, 100),
     });
-    try renderChildList(alloc, w, form, form.children.items);
+    try renderChildList(alloc, w, form, form.children.items, form.client_width, form.client_height);
     try w.writeAll("</div></div></body></html>");
     return try aw.toOwnedSlice();
 }
