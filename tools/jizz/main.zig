@@ -150,6 +150,11 @@ pub fn main(init: std.process.Init) !void {
     // JADE round-trip convention). Parsed once, shared by serve mode
     // (/forms pages) and --emit-forms.
     var ddx_doc = zom.scm.ddx.Doc{};
+    // Class chains for form inheritance may live in schemas the
+    // serving chain doesn't merge (the View schema) — parse each
+    // discovered .ddx's sibling .scm into a LOOKUP-ONLY schema set.
+    var ddx_side_schemas: [16]*zom.scm.ir.Schema = undefined;
+    var n_side: usize = 0;
     {
         var si: usize = 0;
         var scm_paths: [16][]const u8 = undefined;
@@ -194,21 +199,39 @@ pub fn main(init: std.process.Init) !void {
                 const dsrc2 = std.Io.Dir.cwd().readFileAlloc(io, dpath2, arena, Io.Limit.limited(64 << 20)) catch continue;
                 const more2 = zom.scm.ddx.parse(arena, dsrc2) catch continue;
                 for (more2.forms.items) |f| try ddx_doc.appendForm(arena, f);
+                if (n_side < ddx_side_schemas.len) {
+                    const spath = std.fmt.allocPrintSentinel(arena, "{s}scm", .{dpath2[0 .. dpath2.len - 3]}, 0) catch continue;
+                    const ssrc = std.Io.Dir.cwd().readFileAlloc(io, spath, arena, Io.Limit.limited(64 << 20)) catch continue;
+                    if (zom.scm.parse.parse(arena, spath, ssrc)) |side_val| {
+                        const side = try arena.create(zom.scm.ir.Schema);
+                        side.* = side_val;
+                        ddx_side_schemas[n_side] = side;
+                        n_side += 1;
+                    } else |_| {}
+                }
             }
         }
     }
 
     // Form inheritance: an empty subclass layout adopts its parent
     // form's controls (the schema class chain carries subclassOf).
-    const ddx_parent_ctx = struct {
+    const DdxParentCtx = struct {
+        main: *const zom.scm.ir.Schema,
+        sides: []const *zom.scm.ir.Schema,
         fn parentOf(ctx: ?*anyopaque, name: []const u8) ?[]const u8 {
-            const sch: *const zom.scm.ir.Schema = @ptrCast(@alignCast(ctx.?));
-            const c = zom.scm.map.findClass(sch, name) orelse return null;
-            if (c.parent.len == 0 or std.mem.eql(u8, c.parent, "?")) return null;
-            return c.parent;
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            var c = zom.scm.map.findClass(self.main, name);
+            if (c == null) for (self.sides) |s| {
+                c = zom.scm.map.findClass(s, name);
+                if (c != null) break;
+            };
+            const cc = c orelse return null;
+            if (cc.parent.len == 0 or std.mem.eql(u8, cc.parent, "?")) return null;
+            return cc.parent;
         }
     };
-    try ddx_doc.inheritControls(ddx_parent_ctx.parentOf, @ptrCast(&schema));
+    var ddx_ctx = DdxParentCtx{ .main = &schema, .sides = ddx_side_schemas[0..n_side] };
+    try ddx_doc.inheritControls(DdxParentCtx.parentOf, @ptrCast(&ddx_ctx));
 
     // The web layer registers in BOTH modes: serve needs routes, exec
     // needs transient parser/controller classes (seeding scripts).
