@@ -79,6 +79,7 @@ typeDefinitions
 		classify(
 			n: Integer): StringUtf8;
 		frameworkNative(path: String): String;
+		hoistedVars(): String;
 	)
 	Gadget completeDefinition
 	(
@@ -132,6 +133,26 @@ begin
 epilog
 	delete file;
 	delete regexResult;
+end;
+}
+hoistedVars
+{
+hoistedVars(): String;
+
+vars
+	x : Integer;
+
+begin
+	x := 1;
+	vars
+		y : String;
+	constants
+		K = 5;
+	y := "a";
+	if x + K = 6 then
+		return y & "ok";
+	endif;
+	return "no";
 end;
 }
 init

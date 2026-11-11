@@ -49,13 +49,18 @@ journey_anylist() {
     grep -q orbsid "$TMP/al.jar" && echo "  ok: session cookie" || { echo "  FAIL: no cookie" >&2; return 1; }
     # VC get() dispatch: a logged-in request runs the class's get()
     # body — username binds from the session onto the session's own
-    # durable VC row.
-    curl -s -m 30 -o /dev/null -w "%{http_code}" -b "$TMP/al.jar" "localhost:$PORT/" > "$TMP/r4"
+    # durable VC row. Template discovery finds the app-named export
+    # layout (AnyList/AnyList/) — the logged-in home renders real
+    # content, and login REPLACES the register session (one VC row).
+    curl -s -m 30 -o "$TMP/al_home.html" -w "%{http_code}" -b "$TMP/al.jar" "localhost:$PORT/" > "$TMP/r4"
     step "home 200" "200" "$(cat "$TMP/r4")" || return 1
+    step "logged-in home renders" "Not watching anything" "$(grep -ao 'Not watching anything' "$TMP/al_home.html" | head -1)" || return 1
     pkill -f "zom-jizz.*--serve" 2>/dev/null; sleep 0.5
     "$JIZZ" "$EXAMPLES/AnyList/AnyListSchema.scm" --db "$TMP/anylist.db" \
         --exec 'list ViewController' > "$TMP/al_vc.log" 2>&1
     step "VC get() binds username from session" 'username="journey"' "$(grep -ao 'username="[^"]*"' "$TMP/al_vc.log" | head -1)" || return 1
+    nvc=$(grep -c "^\[" "$TMP/al_vc.log")
+    step "one session VC row (login replaced register session)" "1" "$nvc" || return 1
 }
 
 # ---------------------------------------------------------------- Dealer
@@ -109,6 +114,10 @@ journey_jvsummit() {
     # Bare keyword-arg template exprs: `<%% current agenda %%>` →
     # current("agenda") — the nav highlights the active view.
     step "A nav marks agenda current" 'href="agenda" class="current"' "$(grep -ao 'href="agenda" class="current"' "$TMP/agA.html" | head -1)" || return 1
+    # Dynamic templates run PER MEMBER of their include expr — the
+    # agenda items render as live fragments (out-of-stream items
+    # return empty, exactly the handler's contract).
+    step "A agenda items render" "data-orb-id" "$(grep -ao 'data-orb-id' "$TMP/agA.html" | head -1)" || return 1
     curl -s -m 30 -o "$TMP/chA.html" -w "%{http_code}" -b "$TMP/jvA.jar" "localhost:$PORT/chat" > "$TMP/r6"
     step "A chat 200" "200" "$(cat "$TMP/r6")" || return 1
     step "A chatroom is Business Stream" "Business Stream | Jade Velocity" "$(grep -ao '<title>[^<]*' "$TMP/chA.html" | head -1)" || return 1

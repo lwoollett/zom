@@ -1172,6 +1172,39 @@ fn testReadFile(path: []const u8, alloc: std.mem.Allocator) anyerror![]const u8 
     return alloc.dupe(u8, "DATA");
 }
 
+test "stmt parser: mid-body vars/constants sections hoist" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    const parsed = try parseOk(a,
+        \\m();
+        \\vars
+        \\    x: Integer;
+        \\begin
+        \\    x := 1;
+        \\    vars
+        \\        y, z : String;
+        \\    constants
+        \\        K = 5;
+        \\    y := "a";
+        \\    z := "b";
+        \\end;
+    );
+    try expectClean(parsed);
+    // Declarations hoist method-wide: header x + mid-body y, z; one
+    // constant; the statements after the sections parse as plain
+    // statements (no marker statements).
+    try std.testing.expectEqual(@as(usize, 3), parsed.vars.len);
+    try std.testing.expectEqualStrings("y", parsed.vars[1].name);
+    try std.testing.expectEqualStrings("z", parsed.vars[2].name);
+    try std.testing.expectEqual(@as(usize, 1), parsed.consts.len);
+    try std.testing.expectEqualStrings("K", parsed.consts[0].name);
+    try std.testing.expectEqual(@as(usize, 3), parsed.stmts.len);
+    try std.testing.expectEqualStrings("x", parsed.stmts[0].toks[0].text);
+    try std.testing.expectEqualStrings("y", parsed.stmts[1].toks[0].text);
+}
+
 test "interp: framework File/JadeRegex facsimile + multi-decl vars" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
@@ -1224,6 +1257,11 @@ test "interp: framework File/JadeRegex facsimile + multi-decl vars" {
         .{ .name = "path", .value = .{ .text = "t.bin" } },
     });
     try std.testing.expectEqualStrings("alpha-beta-DATA", v.text);
+
+    // Mid-body vars/constants hoist method-wide (mid-body sections
+    // parse as declarations, not marker statements).
+    const hv = try interp.runMethod("Widget", "hoistedVars", widget.serial, &.{});
+    try std.testing.expectEqualStrings("aok", hv.text);
 
     const result = try tx.commit();
     try std.testing.expect(result == .committed);

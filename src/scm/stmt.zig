@@ -299,15 +299,17 @@ const Parser = struct {
                     continue;
                 }
                 if (self.isKw(self.pos, "vars") or self.isKw(self.pos, "constants")) {
-                    // Mid-body declaration section: the old line
-                    // parser emitted the marker line as a plain
-                    // statement and execution failed loud on it; the
-                    // same marker-only statement keeps that contract.
-                    try out.append(self.alloc, .{
-                        .line = self.lineTextAt(self.pos),
-                        .toks = self.toks[self.pos .. self.pos + 1],
-                    });
+                    // Mid-body declaration section: JADE hoists
+                    // declarations method-wide — parse them into the
+                    // body's vars/consts. Lenient: statements resume
+                    // as soon as the entry shape stops matching.
+                    const is_vars = self.isKw(self.pos, "vars");
                     self.pos += 1;
+                    if (is_vars) {
+                        try self.parseVarEntries(false);
+                    } else {
+                        try self.parseConstEntries(false);
+                    }
                     continue;
                 }
             }
@@ -561,6 +563,136 @@ const Parser = struct {
     // Body skeleton: signature / epilog / constants / vars / begin … end
     // ------------------------------------------------------------------
 
+    /// vars-section entries: `name : Type;`, comma-separated names
+    /// (`a, b : String;`), sized types (`buf : Binary[8];`). Strict
+    /// (header): malformed entries fail loud. Lenient (mid-body):
+    /// stop at the first shape that is not a declaration — statements
+    /// resume right after the section.
+    fn parseVarEntries(self: *Parser, strict: bool) Fail!void {
+        while (self.cur()) |n| {
+            if (n.kind != .ident or self.isKw(self.pos, "begin")) break;
+            if (!strict) {
+                const decl_shape = self.pos + 1 < self.toks.len and
+                    (self.isOp(self.pos + 1, ",") or self.isOp(self.pos + 1, ":"));
+                if (!decl_shape) break;
+            }
+            var names: std.ArrayListUnmanaged([]const u8) = .empty;
+            self.pos += 1;
+            try names.append(self.alloc, n.text);
+            while (self.isOp(self.pos, ",")) {
+                self.pos += 1;
+                const nn = self.cur() orelse
+                    return self.fail("dangling `,` in vars entry `{s}`", .{n.text});
+                if (nn.kind != .ident)
+                    return self.fail("expected name after `,` in vars entry `{s}`", .{n.text});
+                try names.append(self.alloc, nn.text);
+                self.pos += 1;
+            }
+            if (!self.isOp(self.pos, ":"))
+                return self.fail("expected `:` in vars entry `{s}`", .{n.text});
+            self.pos += 1;
+            const ty = self.cur() orelse
+                return self.fail("expected type in vars entry `{s}`", .{n.text});
+            if (ty.kind != .ident)
+                return self.fail("expected type name in vars entry `{s}`", .{n.text});
+            self.pos += 1;
+            var array_size: u32 = 0;
+            if (self.isOp(self.pos, "[")) {
+                self.pos += 1;
+                const sz = self.cur() orelse
+                    return self.fail("unclosed `[` in vars entry `{s}`", .{n.text});
+                if (sz.kind != .int)
+                    return self.fail("expected size in `{s}[…]`", .{ty.text});
+                array_size = std.fmt.parseInt(u32, sz.text, 10) catch
+                    return self.fail("bad size `{s}`", .{sz.text});
+                self.pos += 1;
+                if (!self.isOp(self.pos, "]"))
+                    return self.fail("expected `]` in vars entry `{s}`", .{n.text});
+                self.pos += 1;
+            }
+            if (!self.isOp(self.pos, ";") and !self.isKw(self.pos, "vars") and !self.isKw(self.pos, "begin"))
+                return self.fail("expected `;` after vars entry `{s}`", .{n.text});
+            if (self.isOp(self.pos, ";")) self.pos += 1;
+            for (names.items) |nm| {
+                try self.vars.append(self.alloc, .{ .name = nm, .type_name = ty.text, .array_size = array_size });
+            }
+        }
+    }
+
+    /// constants-section entries: `Name [: Type] = value;`. Strict
+    /// (header): malformed entries fail loud. Lenient (mid-body):
+    /// stop at the first shape that is not a declaration.
+    fn parseConstEntries(self: *Parser, strict: bool) Fail!void {
+        while (self.pos < self.toks.len) {
+            const t = self.toks[self.pos];
+            if (t.kind != .ident) break;
+            if (self.isKw(self.pos, "vars") or self.isKw(self.pos, "begin")) break;
+            if (!strict) {
+                const decl_shape = self.pos + 1 < self.toks.len and
+                    (self.isOp(self.pos + 1, ":") or self.isOp(self.pos + 1, "="));
+                if (!decl_shape) break;
+            }
+            const name = t.text;
+            self.pos += 1;
+            var type_name: []const u8 = "";
+            if (self.isOp(self.pos, ":")) {
+                self.pos += 1;
+                if (self.cur()) |ty| {
+                    if (ty.kind != .ident) return self.fail("expected constant type after `:`", .{});
+                    type_name = ty.text;
+                    self.pos += 1;
+                }
+            }
+            if (!self.isOp(self.pos, "=")) {
+                return self.fail("expected `=` in constants entry `{s}`", .{name});
+            }
+            self.pos += 1;
+            const vstart = self.pos;
+            var vend: usize = self.toks.len;
+            var depth: usize = 0;
+            var closed = false;
+            var i = vstart;
+            while (i < self.toks.len) : (i += 1) {
+                const vt = self.toks[i];
+                if (vt.kind == .op and vt.text.len == 1) {
+                    switch (vt.text[0]) {
+                        '(', '[', '{' => depth += 1,
+                        ')', ']', '}' => {
+                            if (depth > 0) depth -= 1;
+                        },
+                        ';' => {
+                            if (depth == 0) {
+                                vend = i;
+                                self.pos = i + 1;
+                                closed = true;
+                                break;
+                            }
+                        },
+                        else => {},
+                    }
+                    continue;
+                }
+                if (vt.kind == .ident and depth == 0 and
+                    (self.isKw(i, "vars") or self.isKw(i, "begin")))
+                {
+                    // Missing `;` before the next section: stop
+                    // without consuming (the section parsers take
+                    // over from here).
+                    vend = i;
+                    self.pos = i;
+                    closed = true;
+                    break;
+                }
+            }
+            if (!closed) return self.fail("unterminated constants value for `{s}`", .{name});
+            try self.consts.append(self.alloc, .{
+                .name = name,
+                .type_name = type_name,
+                .const_toks = self.toks[vstart..vend],
+            });
+        }
+    }
+
     fn parse(self: *Parser) Fail!void {
         // Signature: everything before the first section marker. The
         // marker must sit at a statement boundary (start of body or
@@ -580,117 +712,13 @@ const Parser = struct {
         // Local constants: `Name [: Type] = value;` entries.
         if (self.isKw(self.pos, "constants")) {
             self.pos += 1;
-            while (self.pos < self.toks.len) {
-                const t = self.toks[self.pos];
-                if (t.kind != .ident) break;
-                if (self.isKw(self.pos, "vars") or self.isKw(self.pos, "begin")) break;
-                const name = t.text;
-                self.pos += 1;
-                var type_name: []const u8 = "";
-                if (self.isOp(self.pos, ":")) {
-                    self.pos += 1;
-                    if (self.cur()) |ty| {
-                        if (ty.kind != .ident) return self.fail("expected constant type after `:`", .{});
-                        type_name = ty.text;
-                        self.pos += 1;
-                    }
-                }
-                if (!self.isOp(self.pos, "=")) {
-                    return self.fail("expected `=` in constants entry `{s}`", .{name});
-                }
-                self.pos += 1;
-                const vstart = self.pos;
-                var vend: usize = self.toks.len;
-                var depth: usize = 0;
-                var closed = false;
-                var i = vstart;
-                while (i < self.toks.len) : (i += 1) {
-                    const vt = self.toks[i];
-                    if (vt.kind == .op and vt.text.len == 1) {
-                        switch (vt.text[0]) {
-                            '(', '[', '{' => depth += 1,
-                            ')', ']', '}' => {
-                                if (depth > 0) depth -= 1;
-                            },
-                            ';' => {
-                                if (depth == 0) {
-                                    vend = i;
-                                    self.pos = i + 1;
-                                    closed = true;
-                                    break;
-                                }
-                            },
-                            else => {},
-                        }
-                        continue;
-                    }
-                    if (vt.kind == .ident and depth == 0 and
-                        (self.isKw(i, "vars") or self.isKw(i, "begin")))
-                    {
-                        // Missing `;` before the next section: stop
-                        // without consuming (the section parsers take
-                        // over from here).
-                        vend = i;
-                        self.pos = i;
-                        closed = true;
-                        break;
-                    }
-                }
-                if (!closed) return self.fail("unterminated constants value for `{s}`", .{name});
-                try self.consts.append(self.alloc, .{
-                    .name = name,
-                    .type_name = type_name,
-                    .const_toks = self.toks[vstart..vend],
-                });
-            }
+            try self.parseConstEntries(true);
         }
         // Locals: `name : Type;`, comma-separated names
         // (`a, b : String;`), and sized types (`buf : Binary[8];`).
         if (self.isKw(self.pos, "vars")) {
             self.pos += 1;
-            while (self.cur()) |n| {
-                if (n.kind != .ident or self.isKw(self.pos, "begin")) break;
-                var names: std.ArrayListUnmanaged([]const u8) = .empty;
-                self.pos += 1;
-                try names.append(self.alloc, n.text);
-                while (self.isOp(self.pos, ",")) {
-                    self.pos += 1;
-                    const nn = self.cur() orelse
-                        return self.fail("dangling `,` in vars entry `{s}`", .{n.text});
-                    if (nn.kind != .ident)
-                        return self.fail("expected name after `,` in vars entry `{s}`", .{n.text});
-                    try names.append(self.alloc, nn.text);
-                    self.pos += 1;
-                }
-                if (!self.isOp(self.pos, ":"))
-                    return self.fail("expected `:` in vars entry `{s}`", .{n.text});
-                self.pos += 1;
-                const ty = self.cur() orelse
-                    return self.fail("expected type in vars entry `{s}`", .{n.text});
-                if (ty.kind != .ident)
-                    return self.fail("expected type name in vars entry `{s}`", .{n.text});
-                self.pos += 1;
-                var array_size: u32 = 0;
-                if (self.isOp(self.pos, "[")) {
-                    self.pos += 1;
-                    const sz = self.cur() orelse
-                        return self.fail("unclosed `[` in vars entry `{s}`", .{n.text});
-                    if (sz.kind != .int)
-                        return self.fail("expected size in `{s}[…]`", .{ty.text});
-                    array_size = std.fmt.parseInt(u32, sz.text, 10) catch
-                        return self.fail("bad size `{s}`", .{sz.text});
-                    self.pos += 1;
-                    if (!self.isOp(self.pos, "]"))
-                        return self.fail("expected `]` in vars entry `{s}`", .{n.text});
-                    self.pos += 1;
-                }
-                if (!self.isOp(self.pos, ";") and !self.isKw(self.pos, "vars") and !self.isKw(self.pos, "begin"))
-                    return self.fail("expected `;` after vars entry `{s}`", .{n.text});
-                if (self.isOp(self.pos, ";")) self.pos += 1;
-                for (names.items) |nm| {
-                    try self.vars.append(self.alloc, .{ .name = nm, .type_name = ty.text, .array_size = array_size });
-                }
-            }
+            try self.parseVarEntries(true);
         }
         if (!self.isKw(self.pos, "begin")) {
             return self.fail("expected `begin`", .{});
