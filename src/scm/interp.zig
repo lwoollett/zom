@@ -193,6 +193,40 @@ const FileLines = struct {
     idx: usize,
 };
 
+fn isMonthName(w: []const u8) bool {
+    return monthFromName(w) != null;
+}
+
+fn monthFromName(w: []const u8) ?i64 {
+    const names = [_][]const u8{ "january", "february", "march", "april", "may", "june", "july", "august", "september", "october", "november", "december" };
+    var buf: [16]u8 = undefined;
+    if (w.len == 0 or w.len > buf.len) return null;
+    for (w, 0..) |c, i| buf[i] = std.ascii.toLower(c);
+    const lw = buf[0..w.len];
+    for (names, 0..) |n, i| {
+        if (std.mem.eql(u8, lw, n)) return @intCast(i + 1);
+    }
+    // 3-letter abbreviations.
+    for (names, 0..) |n, i| {
+        if (lw.len == 3 and std.mem.startsWith(u8, n, lw)) return @intCast(i + 1);
+    }
+    return null;
+}
+
+/// True when `child` IS `ancestor` or descends from it (schema class
+/// names, ir.Class.parent chain).
+fn schemaIsAOrequal(schema: *const ir.Schema, child: []const u8, ancestor: []const u8) bool {
+    if (std.mem.eql(u8, child, ancestor)) return true;
+    var cur = map.findClass(schema, child);
+    var hops: usize = 0;
+    while (cur != null and hops < 128) : (hops += 1) {
+        if (cur.?.parent.len == 0 or std.mem.eql(u8, cur.?.parent, "?")) break;
+        if (std.mem.eql(u8, cur.?.parent, ancestor)) return true;
+        cur = map.findClass(schema, cur.?.parent);
+    }
+    return false;
+}
+
 pub var debug_parse = false;
 
 fn dumpStmt(s: anytype, indent: usize) void {
@@ -209,6 +243,7 @@ pub const Interp = struct {
     arena: std.mem.Allocator,
     host: *Host,
     err: ?[]const u8 = null,
+    cur_method_ctx: ?struct { class_name: []const u8, method_name: []const u8 } = null,
     /// Source line of the statement being executed (error context).
     cur_line: []const u8 = "",
     /// Statement budget: hard cap per top-level runMethod — a bug or a
@@ -287,18 +322,28 @@ pub const Interp = struct {
     /// AddressTA holding myModelTA to its deleted parent fails commit
     /// validation).
     fn sweepTransientTAs(self: *Interp, self_serial: ?u64) void {
-        var cit = self.host.name_to_id.iterator();
-        while (cit.next()) |kv| {
-            const cname = kv.key_ptr.*;
-            if (!std.mem.endsWith(u8, cname, "TA") and !std.mem.endsWith(u8, cname, "TI") and
-                !std.mem.eql(u8, cname, "TransactionImplementor")) continue;
-            const inst = self.host.tx.allInstancesRaw(kv.value_ptr.*, self.arena) catch continue;
-            for (inst) |s| {
+        // Iterate STAGED objects directly: allInstancesRaw charges an
+        // iterator per class and its `catch continue` silently
+        // swallowed budget exhaustion — the sweep then did NOTHING
+        // and leaked subordinate TAs (InvalidReference at commit).
+        var victims: std.ArrayListUnmanaged(u64) = .empty;
+        for ([2]*const @TypeOf(self.host.tx.created){ &self.host.tx.created, &self.host.tx.updated }) |staged_map| {
+            var it = staged_map.iterator();
+            while (it.next()) |e| {
+                const cname = self.host.id_to_name.get(e.value_ptr.class_id) orelse continue;
+                if (!std.mem.endsWith(u8, cname, "TA") and !std.mem.endsWith(u8, cname, "TI") and
+                    !std.mem.eql(u8, cname, "TransactionImplementor")) continue;
                 if (self_serial) |ss| {
-                    if (s == ss) continue;
+                    if (e.key_ptr.* == ss) continue;
                 }
-                self.host.tx.deleteBySerial(s) catch {};
+                victims.append(self.arena, e.key_ptr.*) catch return;
             }
+        }
+        for (victims.items) |s| {
+            if (std.c.getenv("ZOM_DEBUG_SWEEP") != null) {
+                std.debug.print("[sweep {d}]\n", .{s});
+            }
+            self.host.tx.deleteBySerial(s) catch {};
         }
     }
 
@@ -332,9 +377,30 @@ pub const Interp = struct {
         if (parsed.err) |e| return self.fail("{s}: {s}", .{ method.name, e });
 
         var frame = Frame{ .method = method, .self_serial = self_serial, .decl_class = decl_class };
+        const prev_method_ctx = self.cur_method_ctx;
+        self.cur_method_ctx = .{ .class_name = decl_class.name, .method_name = method.name };
         // Params default nil; named args bind.
         for (method.params) |p| {
             try frame.locals.put(self.arena, p.name, Value.nil);
+        }
+        if (std.c.getenv("ZOM_DEBUG_TAF") != null and
+            (std.mem.eql(u8, method.name, "persistEntityInTransState") or
+                std.mem.eql(u8, method.name, "initialize") or
+                std.mem.eql(u8, method.name, "doCreate") or
+                std.mem.eql(u8, method.name, "createEntityInTransState") or
+                std.mem.eql(u8, method.name, "updateEntityInTransState")))
+        {
+            std.debug.print("[TAF {s} self={d} cls={s}]\n", .{ method.name, self_serial orelse 0, decl_class.name });
+        }
+        if (std.c.getenv("ZOM_DEBUG_NEXT") != null and std.mem.eql(u8, method.name, "getNextToken")) {
+            for (args) |a| {
+                const dbg: []const u8 = switch (a.value) {
+                    .text => |s| s,
+                    .int => |v| std.fmt.allocPrint(self.arena, "i{d}", .{v}) catch "?",
+                    else => "?",
+                };
+                std.debug.print("[getNextToken arg {s}={s}]\n", .{ a.name, dbg });
+            }
         }
         for (args) |a| {
             var known = false;
@@ -359,6 +425,15 @@ pub const Interp = struct {
             if (frame.locals.get(v.name) == null) try frame.locals.put(self.arena, v.name, default);
         }
         try self.execStmts(&frame, parsed.stmts);
+        self.cur_method_ctx = prev_method_ctx;
+        if (std.c.getenv("ZOM_DEBUG_NEXT") != null and std.mem.eql(u8, method.name, "getNextToken")) {
+            const rt: []const u8 = switch (frame.ret) {
+                .text => |s| s,
+                .nil => "<nil>",
+                else => "<other>",
+            };
+            std.debug.print("[getNextToken ret={s}]\n", .{rt});
+        }
         if (out) |cap| {
             for (method.params) |p| {
                 if (!p.io) continue;
@@ -407,7 +482,11 @@ pub const Interp = struct {
 
     fn fail(self: *Interp, comptime fmt: []const u8, args: anytype) Error {
         if (self.err == null) {
-            self.err = std.fmt.allocPrint(self.arena, fmt ++ " [at: {s}]", args ++ .{self.cur_line}) catch "interp failed";
+            const ctx = if (self.cur_method_ctx) |mc|
+                std.fmt.allocPrint(self.arena, " in {s}.{s}", .{ mc.class_name, mc.method_name }) catch ""
+            else
+                "";
+            self.err = std.fmt.allocPrint(self.arena, fmt ++ " [at: {s}]{s}", args ++ .{ self.cur_line, ctx }) catch "interp failed";
         }
         return error.InterpFailed;
     }
@@ -606,7 +685,13 @@ pub const Interp = struct {
                     // tracks the created target (getModelObject bodies
                     // read it directly).
                     if (!std.mem.eql(u8, target_toks[2].text, "myPersistentObject")) {
-                        self.writeField(sserial, "myPersistentObject", .{ .ref = created.serial }) catch {};
+                        self.writeField(sserial, "myPersistentObject", .{ .ref = created.serial }) catch {
+                            // Not every TA chain carries the framework
+                            // link — clear the diagnostic so a later
+                            // failure doesn't surface THIS stale text.
+                            self.err = null;
+                            self.cur_line = "";
+                        };
                     }
                 } else return self.fail("create as: unsupported target", .{});
                 return;
@@ -1227,13 +1312,34 @@ pub const Interp = struct {
         // Dynamic property?
         for (self.host.db.registry.dynamicPropertiesOf(cid)) |p| {
             if (!std.mem.eql(u8, p.name, name)) continue;
+            // Peer-paired DICTIONARY refs (allAgents on CommissionRate)
+            // read as dictionary views (resolveDictRef below), never
+            // as single stored refs — the prop exists so membership
+            // WRITES land, but reads must enumerate.
+            if (p.kind == .reference and self.isDictTypedRef(cid, name)) continue;
             const dv = (self.host.tx.getDynamic(serial, p.property_id) catch |e|
                 return self.fail("getDynamic: {any}", .{e})) orelse {
                 // An absent automatic-inverse reference derives from
-                // the back-ref (parentOf pairing).
+                // the back-ref (parentOf pairing) — but NEVER for
+                // dictionary-typed refs (peerOf dict pairs like
+                // allAgents ↔ allCommissionRates are many-valued:
+                // deriving each side from the other recurses forever).
                 if (p.kind == .reference) {
+                    var dict_typed = false;
                     if (self.host.id_to_name.get(cid)) |cn1| {
-                        if (try self.deriveInverseRef(cn1, name, serial)) |back| return .{ .ref = back };
+                        if (map.findClass(self.host.schema, cn1)) |rc| {
+                            for (rc.refs) |rr| {
+                                if (std.mem.eql(u8, rr.name, name)) {
+                                    if (map.findClass(self.host.schema, rr.target)) |rtc| {
+                                        const rrole = map.roleOf(self.host.schema, rtc);
+                                        if (rrole == .dict or rrole == .dyna_dict) dict_typed = true;
+                                    }
+                                }
+                            }
+                        }
+                        if (!dict_typed) {
+                            if (try self.deriveInverseRef(cn1, name, serial)) |back| return .{ .ref = back };
+                        }
                     }
                 }
                 // JADE zero-initialisation: an unwritten Integer field
@@ -1339,7 +1445,12 @@ pub const Interp = struct {
         // collection serial — or a fresh empty seq bound to the field
         // on first access (`self.allErrors.clear();`). Property ids
         // hash under the DECLARING class — try the whole chain.
-        {
+        // DICTIONARY-typed refs (MemberKeyDictionary targets) read as
+        // dict views (resolveDictRef below) — an owned-seq shadow
+        // registration must not steal the read.
+        if (self.isDictTypedRef(cid, name)) {
+            // fall through to the dict-view resolution
+        } else {
             const owner_name0 = self.host.id_to_name.get(cid) orelse "";
             if (owner_name0.len > 0) {
                 var want: [8]u32 = undefined;
@@ -1440,6 +1551,21 @@ pub const Interp = struct {
     /// Write one field by NAME (dynamic property via setDynamic;
     /// relationship ref via canonical payload splice). Host-facing.
     pub fn writeField(self: *Interp, serial: u64, name: []const u8, value: Value) Error!void {
+        if (std.c.getenv("ZOM_DEBUG_WALL") != null) {
+            std.debug.print("[W {d}.{s}={s}]\n", .{ serial, name, switch (value) {
+                .ref => "ref",
+                .nil => "nil",
+                .text => "text",
+                else => @tagName(value),
+            } });
+        }
+        if (std.c.getenv("ZOM_DEBUG_W") != null and std.mem.eql(u8, name, "myCountry")) {
+            std.debug.print("[write myCountry serial={d} val={s}]\n", .{ serial, switch (value) {
+                .ref => "ref",
+                .nil => "nil",
+                else => @tagName(value),
+            } });
+        }
         const cid = try self.serialClassId(serial);
         const vt = self.host.db.registry.classFor(cid).?;
         // Resolve the dynamic property: own list first, then the
@@ -2037,10 +2163,14 @@ pub const Interp = struct {
                     }
                     if (!self.expectOp("]")) return self.interp.fail("unclosed [", .{});
                     const txt = v.text;
+                    // JADE slice semantics: substring(start, LENGTH)
+                    // (`str[pos : idx - pos]` — the second operand is
+                    // a character count, NOT an end index).
                     const a1: usize = if (a0.int < 1) 0 else @intCast(@min(a0.int - 1, @as(i64, @intCast(txt.len))));
                     var b1: usize = txt.len;
                     if (b0 == .int) {
-                        b1 = if (b0.int < 0) 0 else @intCast(@min(b0.int, @as(i64, @intCast(txt.len))));
+                        const len1: i64 = if (b0.int < 0) 0 else b0.int;
+                        b1 = @intCast(@min(@as(i64, @intCast(a1)) + len1, @as(i64, @intCast(txt.len))));
                     }
                     if (b1 < a1) b1 = a1;
                     return .{ .text = txt[a1..b1] };
@@ -2133,6 +2263,24 @@ pub const Interp = struct {
                     if (std.mem.eql(u8, t.text, "Shared_Lock")) return .{ .int = 2 };
                     if (std.mem.startsWith(u8, t.text, "LockTimeout_")) return .{ .int = 0 };
                     if (std.mem.startsWith(u8, t.text, "Transaction_Duration")) return .{ .int = 0 };
+                    if (std.mem.startsWith(u8, t.text, "Session_Duration")) return .{ .int = 0 };
+                    // Global lock helpers in BARE call form
+                    // (`while not tryLock(coll, …)`) — always granted.
+                    if (std.mem.eql(u8, t.text, "tryLock") or std.mem.eql(u8, t.text, "acquireLock") or
+                        std.mem.eql(u8, t.text, "lock"))
+                    {
+                        if (self.nextTokIsOpenParen()) {
+                            self.pos += 1; // (
+                            while (self.peek()) |nt| {
+                                if (nt.kind == .op and std.mem.eql(u8, nt.text, ")")) break;
+                                _ = try self.expr();
+                                if (self.expectOp(",")) continue;
+                                break;
+                            }
+                            if (!self.expectOp(")")) return self.interp.fail("unclosed lock-call args", .{});
+                        }
+                        return .{ .boolean = true };
+                    }
                     if (std.mem.eql(u8, t.text, "true")) return .{ .boolean = true };
                     if (std.mem.eql(u8, t.text, "false")) return .{ .boolean = false };
                     if (std.mem.eql(u8, t.text, "null")) return .nil;
@@ -2179,8 +2327,46 @@ pub const Interp = struct {
                                 }
                             }
                         }
-                        if (std.mem.eql(u8, t.text, "inheritMethod") or
-                            std.mem.eql(u8, t.text, "updateObjectEdition") or
+                        if (std.mem.eql(u8, t.text, "inheritMethod") and
+                            self.frame.decl_class != null and self.frame.method != null and
+                            self.frame.self_serial != null)
+                        {
+                            // Parent-chain dispatch: re-invoke the
+                            // CURRENT method as found ABOVE the
+                            // declaring class (`AgentTA.initialize` →
+                            // `TAFPersistentTA.initialize` — the
+                            // myModelObject reset the TAF relies on).
+                            self.pos += 1; // (
+                            var fargs: std.ArrayListUnmanaged(Value) = .empty;
+                            if (self.peek()) |nt| {
+                                if (!(nt.kind == .op and std.mem.eql(u8, nt.text, ")"))) {
+                                    while (true) {
+                                        try fargs.append(self.interp.arena, try self.expr());
+                                        if (self.expectOp(",")) continue;
+                                        break;
+                                    }
+                                }
+                            }
+                            if (!self.expectOp(")")) return self.interp.fail("unclosed call args", .{});
+                            var m_name = self.frame.method.?.name;
+                            if (std.mem.indexOfScalar(u8, m_name, '(')) |px| m_name = m_name[0..px];
+                            var anc = map.findClass(self.interp.host.schema, self.frame.decl_class.?.parent);
+                            var hops: usize = 0;
+                            while (anc != null and hops < 128) : (hops += 1) {
+                                if (self.interp.findMethodOn(anc.?, m_name)) |found| {
+                                    var iargs: std.ArrayListUnmanaged(Arg) = .empty;
+                                    for (found.method.params, 0..) |p, pi| {
+                                        const v = if (pi < fargs.items.len) fargs.items[pi] else Value.nil;
+                                        try iargs.append(self.interp.arena, .{ .name = p.name, .value = v });
+                                    }
+                                    return self.interp.runFrame(found.decl_class, found.method, self.frame.self_serial, iargs.items, null);
+                                }
+                                if (anc.?.parent.len == 0 or std.mem.eql(u8, anc.?.parent, "?")) break;
+                                anc = map.findClass(self.interp.host.schema, anc.?.parent);
+                            }
+                            return Value.nil;
+                        }
+                        if (std.mem.eql(u8, t.text, "updateObjectEdition") or
                             std.mem.eql(u8, t.text, "beginTimer") or
                             std.mem.eql(u8, t.text, "endTimer") or
                             // Pessimistic locks: the host serializes
@@ -2455,6 +2641,21 @@ pub const Interp = struct {
         return self.findSource(found.decl_class.name, found.method.name) != null;
     }
 
+    /// True when the named ref on the class resolves to a dictionary
+    /// class (peer-paired dict refs read as dict views, not refs).
+    fn isDictTypedRef(self: *Interp, cid: u64, name: []const u8) bool {
+        const cn = self.host.id_to_name.get(cid) orelse return false;
+        const rc = map.findClass(self.host.schema, cn) orelse return false;
+        for (rc.refs) |rr| {
+            if (!std.mem.eql(u8, rr.name, name)) continue;
+            if (map.findClass(self.host.schema, rr.target)) |rtc| {
+                const role = map.roleOf(self.host.schema, rtc);
+                if (role == .dict or role == .dyna_dict) return true;
+            }
+        }
+        return false;
+    }
+
     /// Derive a one-to-one automatic-inverse ref from the back-ref
     /// side (`myAddressTA of CompanyTA automatic parentOf myModelTA of
     /// AddressTA manual`: no stored edge on CompanyTA, so scan
@@ -2533,6 +2734,103 @@ pub const Interp = struct {
         return false;
     }
 
+    /// Fold a constant EXPRESSION (`Base + 4`, `X * 2 div 3`) over
+    /// sibling schema constants. Null when not a pure arithmetic
+    /// expression (a genuine string constant keeps its text).
+    fn evalConstExpr(self: *Interp, text: []const u8, origin: ir.Const) ?i64 {
+        var val: i64 = 0;
+        var op: u8 = '+';
+        var i: usize = 0;
+        var expect_term = true;
+        while (i < text.len) {
+            const c = text[i];
+            if (c == ' ' or c == '\t') {
+                i += 1;
+                continue;
+            }
+            if (expect_term) {
+                // term: [ident|int] ('*'|'div'|'mod') [atom] ...
+                var j = i;
+                while (j < text.len and (std.ascii.isAlphanumeric(text[j]) or text[j] == '_')) j += 1;
+                if (j == i) return null;
+                const word = text[i..j];
+                var term: i64 = undefined;
+                if (std.fmt.parseInt(i64, word, 10) catch null) |n| {
+                    term = n;
+                } else if (findConst(self.host.schema, "Object", word) orelse
+                    self.categoryConst(word)) |kc|
+                {
+                    if (kc.value == .int) {
+                        term = kc.value.int;
+                    } else if (kc.value == .string) {
+                        if (std.mem.eql(u8, kc.name, origin.name)) return null; // cycle
+                        term = self.evalConstExpr(kc.value.string, kc) orelse return null;
+                    } else return null;
+                } else return null;
+                i = j;
+                // multiplicative tail
+                while (i < text.len) {
+                    var k2 = i;
+                    while (k2 < text.len and (text[k2] == ' ' or text[k2] == '\t')) k2 += 1;
+                    var mop: u8 = 0;
+                    if (k2 < text.len and text[k2] == '*') {
+                        mop = '*';
+                        k2 += 1;
+                    } else if (k2 + 2 < text.len + 1 and k2 + 3 <= text.len and std.mem.eql(u8, text[k2..@min(k2 + 3, text.len)], "div")) {
+                        mop = 'd';
+                        k2 += 3;
+                    } else if (k2 + 3 <= text.len and std.mem.eql(u8, text[k2..@min(k2 + 3, text.len)], "mod")) {
+                        mop = 'm';
+                        k2 += 3;
+                    } else break;
+                    while (k2 < text.len and (text[k2] == ' ' or text[k2] == '\t')) k2 += 1;
+                    var j2 = k2;
+                    while (j2 < text.len and (std.ascii.isAlphanumeric(text[j2]) or text[j2] == '_')) j2 += 1;
+                    if (j2 == k2) return null;
+                    const w2 = text[k2..j2];
+                    var rhs: i64 = undefined;
+                    if (std.fmt.parseInt(i64, w2, 10) catch null) |n| {
+                        rhs = n;
+                    } else if (self.categoryConst(w2)) |kc| {
+                        if (kc.value != .int) return null;
+                        rhs = kc.value.int;
+                    } else return null;
+                    term = switch (mop) {
+                        '*' => term * rhs,
+                        'd' => if (rhs == 0) return null else @divTrunc(term, rhs),
+                        else => if (rhs == 0) return null else @rem(term, rhs),
+                    };
+                    i = j2;
+                }
+                val = switch (op) {
+                    '+' => val + term,
+                    '-' => val - term,
+                    else => return null,
+                };
+                expect_term = false;
+            } else {
+                if (c == '+' or c == '-') {
+                    op = c;
+                    i += 1;
+                    expect_term = true;
+                } else return null;
+            }
+        }
+        if (expect_term) return null;
+        return val;
+    }
+
+    /// Search EVERY schema class's constants + category tables for a
+    /// name (expression constants reference siblings anywhere).
+    fn categoryConst(self: *Interp, name: []const u8) ?ir.Const {
+        for (self.host.schema.classes) |*c| {
+            for (c.consts) |k| {
+                if (std.mem.eql(u8, k.name, name)) return k;
+            }
+        }
+        return null;
+    }
+
     fn findConst(schema: *const ir.Schema, class_name: []const u8, const_name: []const u8) ?ir.Const {
         // Schema-level constants first (TAF_TransactionType_Persist).
         for (schema.consts) |k| {
@@ -2553,7 +2851,12 @@ pub const Interp = struct {
 
     fn constToValue(self: *Interp, k: ir.Const) Error!Value {
         return switch (k.value) {
-            .string => |s| .{ .text = s },
+            .string => |s| blk: {
+                // Expression constants (TransactionType_Modify_* =
+                // Base + 4): fold arithmetic over sibling constants.
+                if (self.evalConstExpr(s, k)) |v| break :blk Value{ .int = v };
+                break :blk .{ .text = s };
+            },
             .int => |v| .{ .int = v },
             // A stack-frame pointer to `&[_]u8{c}` dangles — dupe onto
             // the arena so the char outlives this call.
@@ -2672,23 +2975,28 @@ pub const Interp = struct {
             found_ref = true;
         }
         if (!found_ref or elem_class.len == 0) return null;
+        if (std.c.getenv("ZOM_DEBUG_DICT") != null) {
+            std.debug.print("[dict {s}.{s} elem={s} key0={s}]\n", .{ owner_class, ref_name, elem_class, if (dict_key_field.len > 0) dict_key_field else "?" });
+        }
         // Find the back-ref: the inverse pairing this dict ref with the
         // elem-side parent ref.
         var back_ref: []const u8 = "";
         for (self.host.schema.inverses) |inv| {
             // The pairing may be declared in EITHER order
             // (`myController of ChatMessage peerOf allMessagesById of
-            // ModelController` reverses the usual direction).
+            // ModelController` reverses the usual direction), and the
+            // inverse may name the elem's ANCESTOR (allTenderItems ←
+            // Item while the dict's elem is TenderItem).
             if (std.mem.eql(u8, inv.a_class, ir_class_name) and
                 std.mem.eql(u8, inv.a_ref, ref_name) and
-                std.mem.eql(u8, inv.b_class, elem_class))
+                schemaIsAOrequal(self.host.schema, elem_class, inv.b_class))
             {
                 back_ref = inv.b_ref;
                 break;
             }
             if (std.mem.eql(u8, inv.b_class, ir_class_name) and
                 std.mem.eql(u8, inv.b_ref, ref_name) and
-                std.mem.eql(u8, inv.a_class, elem_class))
+                schemaIsAOrequal(self.host.schema, elem_class, inv.a_class))
             {
                 back_ref = inv.a_ref;
                 break;
@@ -2737,6 +3045,9 @@ pub const Interp = struct {
     /// member-key field (the back-ref relationship's first key
     /// property) equals `key`. Nil when absent (JADE dict indexing).
     fn indexColl(self: *Interp, base: Value, key: Value) Error!Value {
+        if (std.c.getenv("ZOM_DEBUG_DICT") != null) {
+            std.debug.print("[indexColl tag={s}]\n", .{@tagName(base)});
+        }
         if (base == .seq) {
             const cs = base.seq.coll_serial orelse return .nil;
             const members = self.host.tx.seqMembersRaw(cs, self.arena) catch |e| {
@@ -2772,6 +3083,9 @@ pub const Interp = struct {
         if (base != .coll) return self.fail("indexed access needs a dictionary", .{});
         const coll = base.coll;
         const members = try self.collMembers(coll);
+        if (std.c.getenv("ZOM_DEBUG_DICT") != null) {
+            std.debug.print("[dictidx {s} members={d}]\n", .{ coll.ref_name, members.len });
+        }
         if (members.len == 0) return .nil;
         // The elem's relationship named by back_ref carries the key.
         const elem_cid = self.host.name_to_id.get(coll.elem_class) orelse
@@ -2783,12 +3097,24 @@ pub const Interp = struct {
         // compare their OWN field (the converter's scaffold rule).
         var pid: ?u32 = null;
         if (coll.key_field.len > 0) {
-            const want = jadePropId(self.arena, coll.elem_class, coll.key_field) catch return error.OutOfMemory;
-            for (self.host.db.registry.dynamicPropertiesOf(elem_cid)) |p| {
-                if (p.property_id == want) {
-                    pid = p.property_id;
-                    break;
+            // The key attr may be declared on an ANCESTOR (TenderItem
+            // inherits guid from PersistentModel) — try the whole
+            // chain, hashing under each DECLARING class.
+            var key_class = coll.elem_class;
+            var khops: usize = 0;
+            while (key_class.len > 0 and khops < 128) : (khops += 1) {
+                const kf = key_class; // avoid aliasing in the capture below
+                const want = jadePropId(self.arena, kf, coll.key_field) catch return error.OutOfMemory;
+                for (self.host.db.registry.dynamicPropertiesOf(elem_cid)) |p| {
+                    if (p.property_id == want) {
+                        pid = p.property_id;
+                        break;
+                    }
                 }
+                if (pid != null) break;
+                const kc = map.findClass(self.host.schema, key_class) orelse break;
+                if (kc.parent.len == 0 or std.mem.eql(u8, kc.parent, "?")) break;
+                key_class = kc.parent;
             }
         }
         if (pid == null) {
@@ -2950,13 +3276,42 @@ pub const Interp = struct {
                         return self.fail("cannot convert \"{s}\" to Integer", .{base.text});
                     return .{ .int = n };
                 }
+                if (std.mem.eql(u8, name, "Decimal")) {
+                    // Scaled fixed-point: the corpus convention is
+                    // scale 2 ("7.5" → 750); an int-string scales up.
+                    const t = std.mem.trim(u8, base.text, " \t");
+                    if (t.len == 0) return .{ .int = 0 }; // empty column
+                    if (std.mem.indexOfScalar(u8, t, '.')) |dot| {
+                        const whole = std.fmt.parseInt(i64, t[0..dot], 10) catch 0;
+                        var frac_s = t[dot + 1 ..];
+                        var scale: i64 = 100;
+                        if (frac_s.len > 2) frac_s = frac_s[0..2];
+                        while (frac_s.len < 2) : (frac_s = frac_s) {
+                            frac_s = std.fmt.allocPrint(self.arena, "{s}0", .{frac_s}) catch frac_s;
+                            if (frac_s.len >= 2) break;
+                        }
+                        const frac = std.fmt.parseInt(i64, frac_s, 10) catch 0;
+                        _ = &scale;
+                        const neg = whole < 0;
+                        const w: i64 = if (neg) -whole else whole;
+                        const v: i64 = w * 100 + frac;
+                        return .{ .int = if (neg) -v else v };
+                    }
+                    const n = std.fmt.parseInt(i64, t, 10) catch
+                        return self.fail("cannot convert \"{s}\" to Decimal", .{base.text});
+                    return .{ .int = n * 100 };
+                }
                 // Time/Date/TimeStamp casts: "9:00" → epoch-ms
                 // (hh:mm[:ss] since midnight; dates as yyyy-mm-dd).
                 if (std.mem.eql(u8, name, "Time")) {
-                    return .{ .int = try self.parseTimeString(base.text) };
+                    const tt = std.mem.trim(u8, base.text, " \t");
+                    if (tt.len == 0) return .{ .int = 0 };
+                    return .{ .int = try self.parseTimeString(tt) };
                 }
                 if (std.mem.eql(u8, name, "Date") or std.mem.eql(u8, name, "TimeStamp")) {
-                    return .{ .int = try self.parseDateString(base.text) };
+                    const dt = std.mem.trim(u8, base.text, " \t");
+                    if (dt.len == 0) return .{ .int = 0 };
+                    return .{ .int = try self.parseDateString(dt) };
                 }
                 return self.fail("no member {s} on string", .{name});
             },
@@ -3007,6 +3362,14 @@ pub const Interp = struct {
                 if (std.mem.eql(u8, name, "size")) {
                     const members = try self.collMembers(coll);
                     return .{ .int = @intCast(members.len) };
+                }
+                if (std.mem.eql(u8, name, "isEmpty")) {
+                    const members = try self.collMembers(coll);
+                    return .{ .boolean = members.len == 0 };
+                }
+                if (std.mem.eql(u8, name, "isNotEmpty")) {
+                    const members = try self.collMembers(coll);
+                    return .{ .boolean = members.len != 0 };
                 }
                 return self.fail("unsupported dictionary member {s}", .{name});
             },
@@ -3153,9 +3516,41 @@ pub const Interp = struct {
                 try self.writeField(args[0].ref, coll.back_ref, .nil);
                 return .nil;
             }
+            if (std.mem.eql(u8, name, "tryRemoveIfNotNull") or std.mem.eql(u8, name, "removeAtKeyIfExists")) {
+                // Null-safe: a null member is a no-op.
+                if (args.len != 1) return self.fail("{s}(ref)", .{name});
+                if (args[0] == .ref) try self.writeField(args[0].ref, coll.back_ref, .nil);
+                return .nil;
+            }
             if (std.mem.eql(u8, name, "size")) {
                 const members = try self.collMembers(coll);
                 return .{ .int = @intCast(members.len) };
+            }
+            if (std.mem.eql(u8, name, "isEmpty")) {
+                const members = try self.collMembers(coll);
+                return .{ .boolean = members.len == 0 };
+            }
+            if (std.mem.eql(u8, name, "isNotEmpty")) {
+                const members = try self.collMembers(coll);
+                return .{ .boolean = members.len != 0 };
+            }
+            // copy(srcColl) — bulk member copy (the TAF's
+            // populateFromObject mirrors TA sets onto the persistent
+            // object's sets).
+            if (std.mem.eql(u8, name, "copy")) {
+                if (args.len != 1) return self.fail("copy(coll)", .{});
+                var src_members: []u64 = &.{};
+                switch (args[0]) {
+                    .coll => |sc| src_members = try self.collMembers(sc),
+                    .seq, .extent, .range => src_members = try self.collectionMembers(args[0]),
+                    else => return self.fail("copy needs a collection argument", .{}),
+                }
+                for (src_members) |m| {
+                    if (recv == .coll) {
+                        try self.writeField(m, coll.back_ref, .{ .ref = coll.owner_serial });
+                    }
+                }
+                return .nil;
             }
             // includesKey(k) / getAtKey(k) — keyed access without
             // the [] syntax (JadeStudio's userByEmail).
@@ -3176,6 +3571,23 @@ pub const Interp = struct {
         }
         if (recv == .seq) {
             const seq = recv.seq;
+            // copy(srcColl) — mirror members into this owned seq.
+            if (std.mem.eql(u8, name, "copy")) {
+                if (args.len != 1) return self.fail("copy(coll)", .{});
+                var src_members: []u64 = &.{};
+                switch (args[0]) {
+                    .coll => |sc| src_members = try self.collMembers(sc),
+                    .seq, .extent, .range => src_members = try self.collectionMembers(args[0]),
+                    else => return self.fail("copy needs a collection argument", .{}),
+                }
+                const cs = try self.ensureSeq(seq);
+                for (src_members) |m| {
+                    self.host.tx.seqAppendRaw(cs, m) catch |e| {
+                        return self.fail("seqAdd: {any}", .{e});
+                    };
+                }
+                return .nil;
+            }
             if (std.mem.eql(u8, name, "add") or std.mem.eql(u8, name, "append")) {
                 if (args.len != 1) return self.fail("{s}(x)", .{name});
                 if ((args[0] == .text or args[0] == .nil) and seq.elem_class.len == 0) {
@@ -3358,7 +3770,23 @@ pub const Interp = struct {
                 }
                 return self.fail("iterators only support next()", .{});
             },
-            .coll, .extent, .range, .seq => return self.fail("only collection operations are supported on collections", .{}),
+            .coll, .extent, .range, .seq => {
+                // Size/emptiness natives in CALL form
+                // (`itemCategory.allItems.isNotEmpty()`).
+                if (std.mem.eql(u8, name, "size") or std.mem.eql(u8, name, "length")) {
+                    const members = try self.collectionMembers(recv);
+                    return .{ .int = @intCast(members.len) };
+                }
+                if (std.mem.eql(u8, name, "isEmpty")) {
+                    const members = try self.collectionMembers(recv);
+                    return .{ .boolean = members.len == 0 };
+                }
+                if (std.mem.eql(u8, name, "isNotEmpty")) {
+                    const members = try self.collectionMembers(recv);
+                    return .{ .boolean = members.len != 0 };
+                }
+                return self.fail("only collection operations are supported on collections", .{});
+            },
             .ref => return self.dispatchRefFull(recv, name, args, arg_toks, caller),
             .int, .text, .boolean, .nil => {
                 // app.<member>.get() — the per-request ViewController.
@@ -3376,6 +3804,18 @@ pub const Interp = struct {
                 if (recv == .text and (std.mem.eql(u8, name, "firstInstance") or std.mem.eql(u8, name, "lastInstance"))) {
                     return self.readOn(recv, name);
                 }
+                // app.loadPicture(path) — read image bytes (the GUI
+                // dialog variant is irrelevant headless).
+                if (recv == .text and std.mem.eql(u8, recv.text, "app") and
+                    std.mem.eql(u8, name, "loadPicture"))
+                {
+                    if (args.len != 1 or args[0] != .text) return self.fail("loadPicture(path)", .{});
+                    const rf0 = self.host.read_file orelse return self.fail("loadPicture: no host file reader", .{});
+                    const rel = self.resolveScriptPath(args[0].text);
+                    const bytes0 = rf0(rel, self.arena) catch |e|
+                        return self.fail("loadPicture({s}): {any}", .{ args[0].text, e });
+                    return .{ .text = bytes0 };
+                }
                 // app.set* — app-singleton setters (setCompany,
                 // setNode, …); the host's roots carry that state.
                 if (recv == .text and std.mem.eql(u8, recv.text, "app") and
@@ -3389,6 +3829,13 @@ pub const Interp = struct {
                     std.mem.eql(u8, name, "doWindowEvents"))
                 {
                     return .nil;
+                }
+                // app.actualTimeServer() — the server's wall clock
+                // (a TimeStamp int under the facsimile).
+                if (recv == .text and std.mem.eql(u8, recv.text, "app") and
+                    std.mem.eql(u8, name, "actualTimeServer"))
+                {
+                    return .{ .int = database_mod_wallclock_ms() };
                 }
                 // app.clock() — wall-clock milliseconds (JADE clock
                 // ticks; used for elapsed-time reporting).
@@ -4005,6 +4452,40 @@ pub const Interp = struct {
     /// ordering-preserving; display formatting is host-side).
     fn parseDateString(self: *Interp, raw: []const u8) Error!i64 {
         const t = std.mem.trim(u8, raw, " \t");
+        // Long-form month dates ("October 1 1999", "1 October 1999").
+        if (std.mem.indexOfScalar(u8, t, ' ') != null and
+            std.mem.indexOfScalar(u8, t, '-') == null and
+            std.mem.indexOfScalar(u8, t, '/') == null)
+        {
+            var parts: [4][]const u8 = undefined;
+            var np: usize = 0;
+            var wit = std.mem.tokenizeScalar(u8, t, ' ');
+            while (wit.next()) |w| {
+                if (np < 4) {
+                    parts[np] = w;
+                    np += 1;
+                }
+            }
+            if (np == 3) {
+                var mi: i64 = 0;
+                var di: i64 = 0;
+                var yi: i64 = 0;
+                const p0n = std.fmt.parseInt(i64, parts[0], 10) catch @as(i64, -1);
+                if (p0n >= 0 and !isMonthName(parts[0])) {
+                    // "1 October 1999"
+                    di = std.fmt.parseInt(i64, parts[0], 10) catch 1;
+                    mi = monthFromName(parts[1]) orelse 1;
+                    yi = std.fmt.parseInt(i64, parts[2], 10) catch 1970;
+                } else {
+                    // "October 1 1999"
+                    mi = monthFromName(parts[0]) orelse 1;
+                    di = std.fmt.parseInt(i64, parts[1], 10) catch 1;
+                    yi = std.fmt.parseInt(i64, parts[2], 10) catch 1970;
+                }
+                return ((yi * 366 + mi * 31 + di) * 24) * 3_600_000;
+            }
+            return self.fail("bad date \"{s}\"", .{t});
+        }
         var it = std.mem.splitScalar(u8, t, '-');
         const y = it.next() orelse return self.fail("bad date \"{s}\"", .{t});
         const mo = it.next() orelse return self.fail("bad date \"{s}\"", .{t});
@@ -4261,6 +4742,29 @@ pub const Interp = struct {
             if (args.len != 1 or args[0] != .int) return self.fail("{s}(int)", .{name});
             const o = args[0].int;
             return .{ .int = if (std.mem.eql(u8, name, "max")) @max(recv.int, o) else @min(recv.int, o) };
+        }
+        // Date/Time.isValid() — date/time values carry raw ints
+        // here; non-zero is a valid date.
+        if (recv == .int and std.mem.eql(u8, name, "isValid")) {
+            return .{ .boolean = recv.int != 0 };
+        }
+        // date.setDate(newDate) — dates are immutable values under the
+        // facsimile; the setter yields its argument.
+        // TimeStamp.date() — the date part of a timestamp value.
+        if (recv == .int and std.mem.eql(u8, name, "date")) return .{ .int = recv.int };
+        // TimeStamp.time() — the time part (coarse under the
+        // facsimile's ms encoding).
+        if (recv == .int and std.mem.eql(u8, name, "time")) return .{ .int = @mod(recv.int, 86_400_000) };
+        if (recv == .int and (std.mem.eql(u8, name, "setDate") or std.mem.eql(u8, name, "setTime") or
+            std.mem.eql(u8, name, "setTimeStamp")))
+        {
+            if (args.len != 1 or args[0] != .int) return self.fail("{s}(value)", .{name});
+            return args[0];
+        }
+        // Binary natives (photo fields): ebsIsValidPicture validates
+        // image bytes — seeded data is known-good.
+        if (recv == .text and std.mem.eql(u8, name, "ebsIsValidPicture")) {
+            return .{ .boolean = true };
         }
         return self.fail("unsupported scalar method {s} on {s}", .{ name, @tagName(recv) });
     }

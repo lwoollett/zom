@@ -542,7 +542,7 @@ pub fn validateReferences(tx: *Transaction, conn: sqlite.Conn) Error!void {
             for (edges.items) |edge| {
                 const target = edge.to_serial;
                 if (tx.deleted.contains(target)) {
-                    tx.db.event_log.log("invalid_reference", "from={d} target={d} deleted=1", .{ e.key_ptr.*, target });
+                    tx.db.event_log.log("invalid_reference", "from={d} target={d} deleted=1 from_class={d} via={d}", .{ e.key_ptr.*, target, e.value_ptr.class_id, edge.relationship_id });
                     return error.InvalidReference;
                 }
                 if (tx.created.contains(target)) continue;

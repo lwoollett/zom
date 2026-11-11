@@ -601,11 +601,24 @@ const Parser = struct {
                 self.pos += 1;
                 const sz = self.cur() orelse
                     return self.fail("unclosed `[` in vars entry `{s}`", .{n.text});
-                if (sz.kind != .int)
-                    return self.fail("expected size in `{s}[…]`", .{ty.text});
-                array_size = std.fmt.parseInt(u32, sz.text, 10) catch
-                    return self.fail("bad size `{s}`", .{sz.text});
-                self.pos += 1;
+                if (sz.kind == .int) {
+                    array_size = std.fmt.parseInt(u32, sz.text, 10) catch
+                        return self.fail("bad size `{s}`", .{sz.text});
+                    self.pos += 1;
+                } else if (sz.kind == .ident) {
+                    // Symbolic sizes (`Decimal[DecimalPrecision,
+                    // DecimalScaleFactor]` — schema constants).
+                    self.pos += 1;
+                } else return self.fail("expected size in `{s}[…]`", .{ty.text});
+                // Optional second dimension (decimal scale).
+                if (self.isOp(self.pos, ",")) {
+                    self.pos += 1;
+                    const d2 = self.cur() orelse
+                        return self.fail("unclosed `[` in vars entry `{s}`", .{n.text});
+                    if (d2.kind != .int and d2.kind != .ident)
+                        return self.fail("expected scale in `{s}[…]`", .{ty.text});
+                    self.pos += 1;
+                }
                 if (!self.isOp(self.pos, "]"))
                     return self.fail("expected `]` in vars entry `{s}`", .{n.text});
                 self.pos += 1;

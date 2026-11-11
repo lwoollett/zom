@@ -344,10 +344,19 @@ pub fn analyze(alloc: std.mem.Allocator, s: *const ir.Schema) !Analysis {
     // own, parents TAFPersistent, referenced via embedded inverse).
     for (s.classes) |*c| {
         const role = a.roleOf(c);
-        const is_controller_shape = role == .controller or
+        var is_dict_elem = false;
+        for (dicts.items) |*d| {
+            if (std.mem.eql(u8, d.elem, c.name)) is_dict_elem = true;
+        }
+        // A real controller is never a DICTIONARY ELEMENT: Erewhon's
+        // Country/Region own keyed dicts AND live in them (their own
+        // attrs are inherited → attrs.len == 0) — the bare-singleton
+        // heuristic alone would crown Country as the controller and
+        // re-root every region.
+        const is_controller_shape = (role == .controller or
             (role != .dict and role != .dyna_dict and role != .array and
                 role != .framework and role != .imported and
-                c.attrs.len == 0);
+                c.attrs.len == 0)) and !is_dict_elem;
         if (!is_controller_shape) continue;
         for (dicts.items) |*d| {
             if (std.mem.eql(u8, d.owner_class, c.name)) {
@@ -368,6 +377,14 @@ pub fn analyze(alloc: std.mem.Allocator, s: *const ir.Schema) !Analysis {
 // ---------------------------------------------------------------------------
 
 pub fn domainClasses(alloc: std.mem.Allocator, a: *Analysis) ![]const *const ir.Class {
+    return domainClassesSel(alloc, a, false);
+}
+
+/// `for_runtime`: the runtime loader KEEPS concrete classes with no
+/// own fields (Erewhon's RetailItem — everything inherited from Item,
+/// but the TAF instantiates it); the emitter skips them (codegen has
+/// nothing to emit for an empty class — the corpus gate pins this).
+pub fn domainClassesSel(alloc: std.mem.Allocator, a: *Analysis, for_runtime: bool) ![]const *const ir.Class {
     var out: std.ArrayListUnmanaged(*const ir.Class) = .empty;
     for (a.schema.classes) |*c| {
         if (a.roleOf(c) != .domain) continue;
@@ -379,10 +396,17 @@ pub fn domainClasses(alloc: std.mem.Allocator, a: *Analysis) ![]const *const ir.
             try a.decisions.add(alloc, c.name, "skipped", "transient subclass of a domain branch");
             continue;
         }
-        if (c.attrs.len == 0 and c.refs.len == 0) {
+        if (c.attrs.len == 0 and c.refs.len == 0 and !(for_runtime and !c.abstract)) {
             try a.decisions.add(alloc, c.name, "skipped", "empty domain base (no fields)");
             continue;
         }
+        // Multi-schema merges can list the same framework class twice
+        // (JadeXMLCDATA in two schemas' dumps) — one registration.
+        var dup = false;
+        for (out.items) |prev| {
+            if (std.mem.eql(u8, prev.name, c.name)) dup = true;
+        }
+        if (dup) continue;
         try out.append(alloc, c);
     }
     return out.toOwnedSlice(alloc);

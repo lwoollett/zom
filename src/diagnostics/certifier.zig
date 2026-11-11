@@ -113,8 +113,11 @@ pub fn certify(db: anytype, alloc: std.mem.Allocator) !Report {
             // payload implies must exist in the inventory (the extra-edge
             // direction is covered by the edge scan below).
             for (expected.items) |e| {
+                // Dynamic-class edges are stored with
+                // relationship_id 0 (keyed by property id) — the
+                // (from, property, to) triple is the identity.
                 var found_stmt = try conn.prepare(
-                    "SELECT 1 FROM reference_edges WHERE from_serial = ? AND property_id = ? AND to_serial = ? AND relationship_id = ?;",
+                    "SELECT 1 FROM reference_edges WHERE from_serial = ? AND property_id = ? AND to_serial = ? AND (relationship_id = ? OR relationship_id = 0);",
                 );
                 defer found_stmt.finalize();
                 try found_stmt.bindInt(1, @intCast(serial));
@@ -376,23 +379,34 @@ pub fn certify(db: anytype, alloc: std.mem.Allocator) !Report {
                 continue;
             }
             const vt = db.registry.classFor(@intCast(@max(fobj.columnInt(0), 0))) orelse continue;
-            const payload_key = (vt.key_of(vt, fobj.columnBlob(1), rel.member_key_property_ids, db.certifier_scratch.allocator()) catch continue) orelse {
-                try problems.append(alloc, .{ .kind = .member_key_index_mismatch, .serial = member });
+            const payload_key = (vt.key_of(vt, fobj.columnBlob(1), rel.member_key_property_ids, db.certifier_scratch.allocator()) catch |ke| {
+                const detail = try std.fmt.allocPrint(alloc, "key_of error {any} rel={d}", .{ ke, rel_id });
+                try problems.append(alloc, .{ .kind = .member_key_index_mismatch, .serial = member, .detail = detail });
+                continue;
+            }) orelse {
+                const detail = try std.fmt.allocPrint(alloc, "key_of null rel={d} owner={d}", .{ rel_id, owner });
+                try problems.append(alloc, .{ .kind = .member_key_index_mismatch, .serial = member, .detail = detail });
                 continue;
             };
             if (!std.mem.eql(u8, payload_key, key)) {
-                try problems.append(alloc, .{ .kind = .member_key_index_mismatch, .serial = member });
+                const detail = try std.fmt.allocPrint(alloc, "stored={x} derived={x} rel={d} owner={d}", .{ key, payload_key, rel_id, owner });
+                try problems.append(alloc, .{ .kind = .member_key_index_mismatch, .serial = member, .detail = detail });
                 continue;
             }
+            // Dynamic-class edges are stored as relationship_id 0
+            // keyed by PROPERTY id (which IS the relationship id in
+            // the loader's convention).
             var est = try conn.prepare(
-                "SELECT 1 FROM reference_edges WHERE relationship_id = ? AND from_serial = ? AND to_serial = ?;",
+                "SELECT 1 FROM reference_edges WHERE (relationship_id = ? OR (relationship_id = 0 AND property_id = ?)) AND from_serial = ? AND to_serial = ?;",
             );
             defer est.finalize();
             try est.bindInt(1, @intCast(rel_id));
-            try est.bindInt(2, @intCast(member));
-            try est.bindInt(3, @intCast(owner));
+            try est.bindInt(2, @intCast(rel_id));
+            try est.bindInt(3, @intCast(member));
+            try est.bindInt(4, @intCast(owner));
             if (try est.step() != .row) {
-                try problems.append(alloc, .{ .kind = .member_key_index_mismatch, .serial = member });
+                const detail = try std.fmt.allocPrint(alloc, "edge missing rel={d} owner={d}", .{ rel_id, owner });
+                try problems.append(alloc, .{ .kind = .member_key_index_mismatch, .serial = member, .detail = detail });
             }
         }
 
