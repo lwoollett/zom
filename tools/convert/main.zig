@@ -20,6 +20,7 @@ const lex = @import("scm").lex;
 const ir = @import("scm").ir;
 const parse = @import("scm").parse;
 const map = @import("scm").map;
+const front = @import("scm");
 const emit = @import("emit.zig");
 const scaffold = @import("scaffold.zig");
 const xlate = @import("xlate.zig");
@@ -34,6 +35,8 @@ const usage =
     \\                                     emit routes.generated.zig (P2)
     \\  diff  <file.scm> --golden <path> [--report <path>]
     \\  corpus <dir> [--golden-root <dir>] [--out <dir>] [--report <path>]
+    \\  forms <a.scm> [b.scm ..] --out <dir>
+    \\                                     .ddx forms \u2192 HTML pages
     \\
 ;
 
@@ -363,6 +366,86 @@ fn run(
             try out.print("report: {s}\n", .{p});
         }
         try out.print("{s}", .{rep.items});
+        return;
+    }
+    if (std.mem.eql(u8, mode, "forms")) {
+        // .ddx form definitions \u2192 web pages. The .scm chain
+        // carries the form-inheritance parents; sibling .ddx files
+        // (same basename, then every .ddx in each schema directory)
+        // carry the layouts.
+        var out_dir: ?[]const u8 = null;
+        var scm_files: [16][]const u8 = undefined;
+        var nscm: usize = 0;
+        var skip_flag: ?[]const u8 = null;
+        for (args) |a| {
+            if (skip_flag) |f| {
+                if (std.mem.eql(u8, f, "--out")) out_dir = a;
+                skip_flag = null;
+                continue;
+            }
+            if (std.mem.eql(u8, a, "--out")) {
+                skip_flag = a;
+                continue;
+            }
+            if (std.mem.endsWith(u8, a, ".scm") and nscm < scm_files.len) {
+                scm_files[nscm] = a;
+                nscm += 1;
+            }
+        }
+        const dir = out_dir orelse return usageErr(err_out);
+        if (nscm == 0) return usageErr(err_out);
+
+        // Merge the schema chain for form-inheritance parents.
+        const first = try readFileAlloc(arena, io, scm_files[0]);
+        var schema = parse.parse(arena, scm_files[0], first) catch |e| return parseFail(err_out, e);
+        for (scm_files[1..nscm]) |sp| {
+            const msrc = readFileAlloc(arena, io, sp) catch continue;
+            const more = parse.parse(arena, sp, msrc) catch continue;
+            schema = try ir.merge(arena, schema, more);
+        }
+
+        var doc = front.ddx.Doc{};
+        for (scm_files[0..nscm]) |sp| {
+            const dpath = try std.fmt.allocPrintSentinel(arena, "{s}dx", .{sp[0 .. sp.len - 3]}, 0);
+            const dsrc = readFileAlloc(arena, io, dpath) catch continue;
+            const more = front.ddx.parse(arena, dsrc) catch continue;
+            for (more.forms.items) |f| try doc.appendForm(arena, f);
+        }
+        for (scm_files[0..nscm]) |sp| {
+            const dir_path = if (std.mem.lastIndexOfScalar(u8, sp, '/')) |p| sp[0..p] else ".";
+            const ddir = std.Io.Dir.cwd().openDir(io, dir_path, .{ .iterate = true }) catch continue;
+            var d = ddir;
+            defer d.close(io);
+            var dit = d.iterate();
+            while (dit.next(io) catch null) |entry| {
+                if (entry.kind == .directory) continue;
+                if (!std.mem.endsWith(u8, entry.name, ".ddx")) continue;
+                const dpath2 = std.fmt.allocPrintSentinel(arena, "{s}/{s}", .{ dir_path, entry.name }, 0) catch continue;
+                const dsrc2 = readFileAlloc(arena, io, dpath2) catch continue;
+                const more2 = front.ddx.parse(arena, dsrc2) catch continue;
+                for (more2.forms.items) |f| try doc.appendForm(arena, f);
+            }
+        }
+        const parent_ctx = struct {
+            fn parentOf(ctx: ?*anyopaque, name: []const u8) ?[]const u8 {
+                const sch: *const ir.Schema = @ptrCast(@alignCast(ctx.?));
+                const c = map.findClass(sch, name) orelse return null;
+                if (c.parent.len == 0 or std.mem.eql(u8, c.parent, "?")) return null;
+                return c.parent;
+            }
+        };
+        try doc.inheritControls(parent_ctx.parentOf, @ptrCast(&schema));
+
+        std.Io.Dir.cwd().createDirPath(io, dir) catch {};
+        const index_html = try front.ddx.renderIndexHtml(arena, &doc);
+        const ipath = try std.fmt.allocPrintSentinel(arena, "{s}/index.html", .{dir}, 0);
+        try writeFile(io, ipath, index_html);
+        for (doc.forms.items) |*f| {
+            const html = try front.ddx.renderFormHtml(arena, f);
+            const p = try std.fmt.allocPrintSentinel(arena, "{s}/{s}.html", .{ dir, f.name }, 0);
+            try writeFile(io, p, html);
+        }
+        try out.print("forms: {d} pages emitted to {s}\n", .{ doc.forms.items.len, dir });
         return;
     }
     if (std.mem.eql(u8, mode, "corpus")) {

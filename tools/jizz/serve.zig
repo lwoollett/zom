@@ -27,6 +27,8 @@ pub const Server = struct {
     db: *zom.Database,
     schema: *const zom.scm.ir.Schema,
     classes: []const zom.DynamicClassDesc,
+    /// Parsed sibling .ddx form exports (may be empty) — /forms pages.
+    ddx_forms: ?*const zom.scm.ddx.Doc = null,
     by_name: std.StringHashMapUnmanaged(u64) = .empty,
     controller: []const u8,
     routes: []const zom.scm.ir.Route,
@@ -59,6 +61,7 @@ pub const Server = struct {
         db: *zom.Database,
         schema: *const zom.scm.ir.Schema,
         classes: []const zom.DynamicClassDesc,
+        /// Parsed sibling .ddx form exports (may be empty) — /forms pages.
         controller: []const u8,
         routes: []const zom.scm.ir.Route,
         templates_dir: []const u8,
@@ -813,6 +816,22 @@ pub const Server = struct {
         // Static assets.
         if (std.mem.startsWith(u8, path, "/assets/")) {
             return self.serveAsset(conn, path);
+        }
+        // .ddx form pages: /forms (index) and /forms/<FormName> —
+        // the converted GUI layouts as absolute-positioned HTML.
+        if (self.ddx_forms) |doc| {
+            if (std.mem.eql(u8, path, "/forms")) {
+                const html = try zom.scm.ddx.renderIndexHtml(self.alloc, doc);
+                return respond(conn, 200, "text/html; charset=utf-8", html, null);
+            }
+            if (std.mem.startsWith(u8, path, "/forms/") and path.len > 7) {
+                const fname = path[7..];
+                if (doc.find(fname)) |f| {
+                    const html = try zom.scm.ddx.renderFormHtml(self.alloc, f);
+                    return respond(conn, 200, "text/html; charset=utf-8", html, null);
+                }
+                return respond(conn, 404, "text/plain", "no such form", null);
+            }
         }
         // Route match: JADE "VIEW" ≙ GET; params bind from the query.
         // Parameterized routes (addViewWithParameters("/content", …,

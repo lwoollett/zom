@@ -99,6 +99,7 @@ pub fn main(init: std.process.Init) !void {
     var db_path: []const u8 = "jizz.db";
     var exec_script: ?[]const u8 = null;
     var serve_dir: ?[]const u8 = null;
+    var emit_forms: ?[]const u8 = null;
     var serve_port: u16 = 8123;
     var i: usize = 1;
     while (i < nargs) : (i += 1) {
@@ -116,6 +117,9 @@ pub fn main(init: std.process.Init) !void {
         } else if (std.mem.eql(u8, args[i], "--port") and i + 1 < nargs) {
             i += 1;
             serve_port = std.fmt.parseInt(u16, args[i], 10) catch 8123;
+        } else if (std.mem.eql(u8, args[i], "--emit-forms") and i + 1 < nargs) {
+            i += 1;
+            emit_forms = args[i];
         }
     }
 
@@ -142,6 +146,70 @@ pub fn main(init: std.process.Init) !void {
             }
         }
     }
+    // Sibling .ddx form exports: same basename as each .scm (the
+    // JADE round-trip convention). Parsed once, shared by serve mode
+    // (/forms pages) and --emit-forms.
+    var ddx_doc = zom.scm.ddx.Doc{};
+    {
+        var si: usize = 0;
+        var scm_paths: [16][]const u8 = undefined;
+        var nscm: usize = 0;
+        if (std.mem.endsWith(u8, scm_path, ".scm") and nscm < scm_paths.len) {
+            scm_paths[nscm] = scm_path;
+            nscm += 1;
+        }
+        while (si < nargs) : (si += 1) {
+            if (std.mem.endsWith(u8, args[si], ".scm") and nscm < scm_paths.len) {
+                scm_paths[nscm] = args[si];
+                nscm += 1;
+            }
+        }
+        for (scm_paths[0..nscm]) |sp| {
+            if (sp.len < 4) continue;
+            var dbuf: [512]u8 = undefined;
+            if (sp.len + 1 > dbuf.len) continue;
+            @memcpy(dbuf[0 .. sp.len - 4], sp[0 .. sp.len - 4]);
+            @memcpy(dbuf[sp.len - 4 .. sp.len], ".ddx");
+            const dpath = dbuf[0..sp.len];
+            const dsrc = std.Io.Dir.cwd().readFileAlloc(io, dpath, arena, Io.Limit.limited(64 << 20)) catch continue;
+            const more = zom.scm.ddx.parse(arena, dsrc) catch continue;
+            for (more.forms.items) |f| try ddx_doc.appendForm(arena, f);
+        }
+        // Every OTHER .ddx sibling in each schema directory too: form
+        // layouts can live in a schema the scm chain doesn't include
+        // (Erewhon's View schema carries all forms; the REST chain
+        // loads 4 schemas).
+        for (scm_paths[0..nscm]) |sp| {
+            const dir_path = if (std.mem.lastIndexOfScalar(u8, sp, '/')) |p| sp[0..p] else ".";
+            const ddir = std.Io.Dir.cwd().openDir(io, dir_path, .{ .iterate = true }) catch continue;
+            var d = ddir;
+            defer d.close(io);
+            var dit = d.iterate();
+            while (dit.next(io) catch null) |entry| {
+                if (entry.kind == .directory) continue;
+                if (!std.mem.endsWith(u8, entry.name, ".ddx")) continue;
+                const dpath2 = std.fmt.allocPrintSentinel(arena, "{s}/{s}", .{ dir_path, entry.name }, 0) catch continue;
+                // Same-basename sibling already parsed above.
+                if (sp.len >= dpath2.len and std.mem.eql(u8, sp[0 .. sp.len - 4], dpath2[0..dpath2.len])) continue;
+                const dsrc2 = std.Io.Dir.cwd().readFileAlloc(io, dpath2, arena, Io.Limit.limited(64 << 20)) catch continue;
+                const more2 = zom.scm.ddx.parse(arena, dsrc2) catch continue;
+                for (more2.forms.items) |f| try ddx_doc.appendForm(arena, f);
+            }
+        }
+    }
+
+    // Form inheritance: an empty subclass layout adopts its parent
+    // form's controls (the schema class chain carries subclassOf).
+    const ddx_parent_ctx = struct {
+        fn parentOf(ctx: ?*anyopaque, name: []const u8) ?[]const u8 {
+            const sch: *const zom.scm.ir.Schema = @ptrCast(@alignCast(ctx.?));
+            const c = zom.scm.map.findClass(sch, name) orelse return null;
+            if (c.parent.len == 0 or std.mem.eql(u8, c.parent, "?")) return null;
+            return c.parent;
+        }
+    };
+    try ddx_doc.inheritControls(ddx_parent_ctx.parentOf, @ptrCast(&schema));
+
     // The web layer registers in BOTH modes: serve needs routes, exec
     // needs transient parser/controller classes (seeding scripts).
     const loaded = try zom.scm.load.loadOptions(arena, &schema, .{ .include_web = true });
@@ -285,10 +353,28 @@ pub fn main(init: std.process.Init) !void {
         }
     }
 
+    // --emit-forms DIR: write one HTML page per form + an index (the
+    // conversion artifact for .ddx form definitions).
+    if (emit_forms) |dir| {
+        std.Io.Dir.cwd().createDirPath(io, dir) catch {};
+        const index_html = try zom.scm.ddx.renderIndexHtml(arena, &ddx_doc);
+        {
+            const p = try std.fmt.allocPrintSentinel(arena, "{s}/index.html", .{dir}, 0);
+            try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = p, .data = index_html });
+        }
+        for (ddx_doc.forms.items) |*f| {
+            const html = try zom.scm.ddx.renderFormHtml(arena, f);
+            const p = try std.fmt.allocPrintSentinel(arena, "{s}/{s}.html", .{ dir, f.name }, 0);
+            try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = p, .data = html });
+        }
+        try out.print("emitted {d} forms to {s}\n", .{ ddx_doc.forms.items.len, dir });
+        try out.flush();
+    }
     if (serve_dir) |dir| {
         // Stage 3: serve the app over HTTP (routes from the scm IR,
         // templates from the app dir, sessions via cookie).
         var server = try serve_mod.Server.open(init.gpa, io, db, &schema, host_classes, loaded.controller, schema.routes, dir, serve_port, session_class_id);
+        server.ddx_forms = &ddx_doc;
         if (server.by_name.get("Root")) |rc| {
             const vt = db.registry.classFor(rc).?;
             std.debug.print("jizz serve: Root class {d}: {d} props, {d} colls, {d} rels\n", .{ rc, db.registry.dynamicPropertiesOf(rc).len, vt.collection_props.len, vt.rels.len });
