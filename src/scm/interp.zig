@@ -1905,6 +1905,16 @@ pub const Interp = struct {
                             return self.interp.callOn(.{ .ref = s }, t.text, bargs.items);
                         }
                     }
+                    // Orb template context: an unresolved bare name
+                    // falls back to the app ROOT — the controller's
+                    // dictionaries fold into the synthetic Root as
+                    // COLLECTIONS (`allAgendaItemsByTime` in `<$$
+                    // dynamicagendaitem … $$>`).
+                    if (self.frame.template and self.interp.host.root_serial != 0) {
+                        if (self.interp.readField(self.interp.host.root_serial, t.text)) |v| {
+                            return v;
+                        } else |_| {}
+                    }
                     // Framework enum constants (UUID variants et al.)
                     // live outside the scm — bare markers.
                     if (std.mem.startsWith(u8, t.text, "Variant")) {

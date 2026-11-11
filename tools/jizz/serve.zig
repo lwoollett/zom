@@ -132,6 +132,21 @@ pub const Server = struct {
         // JVSummit-style built-output layout keeps templates in dist/.
         const dist_dir = try std.fmt.allocPrintSentinel(alloc, "{s}/dist", .{tdir}, 0);
         try self.loadTemplates(io, alloc, dist_dir);
+        // App-named export layouts (AnyList keeps its templates under
+        // AnyList/AnyList/): one more discovery level — every
+        // immediate subdirectory, both stems and table-relative
+        // paths (`new`/`dist` are already loaded).
+        if (std.Io.Dir.cwd().openDir(io, tdir, .{ .iterate = true }) catch null) |root_handle| {
+            var root_dir = root_handle;
+            defer root_dir.close(io);
+            var rit = root_dir.iterate();
+            while (rit.next(io) catch null) |entry| {
+                if (entry.kind != .directory) continue;
+                if (std.mem.eql(u8, entry.name, "new") or std.mem.eql(u8, entry.name, "dist")) continue;
+                const sub = try std.fmt.allocPrintSentinel(alloc, "{s}/{s}", .{ tdir, entry.name }, 0);
+                try self.loadTemplates(io, alloc, sub);
+            }
+        }
         self.listener = try net.Listener.open(port);
         return self;
     }
@@ -632,6 +647,18 @@ pub const Server = struct {
         // redirects must carry Set-Cookie).
         var set_cookie: ?[]const u8 = null;
         if (req_ctx.new_session) |user_serial| {
+            // A login REPLACES the request's own cookie session: the
+            // old token's rows die now (register → login on one
+            // browser must not orphan the register-time session VC
+            // row). Other browsers keep their own cookies/sessions.
+            if (session_token.len > 0) {
+                if (self.vc_rows.get(session_token)) |old_vc| tx.deleteBySerial(old_vc) catch {};
+                _ = self.vc_rows.remove(session_token);
+                if (self.session_rows.get(session_token)) |old_row| tx.deleteBySerial(old_row) catch {};
+                _ = self.session_rows.remove(session_token);
+                _ = self.sessions.remove(session_token);
+                req_ctx.vc_working = false; // the old session's working copy must not copy onto the new row
+            }
             var token_buf: [16]u8 = undefined;
             zom.fillRandomBytes(&token_buf);
             const token = std.fmt.allocPrint(arena, "{x}", .{&token_buf}) catch "";
@@ -1087,22 +1114,54 @@ pub const Server = struct {
                 // DYNAMIC template (Orb@addDynamicTemplate): the
                 // schema binds the name to a class whose render(object)
                 // decides the fragment (state- and session-dependent).
+                // The include's expr selects the object(s): a
+                // collection runs the handler ONCE PER MEMBER
+                // (`<$$ dynamicagendaitem allAgendaItemsByTime $$>` —
+                // the handler returns empty for out-of-stream items);
+                // no expr → the outer bound object.
                 var dynamic_done = false;
                 if (ctx != null and ctx.?.interp != null) {
                     for (self.schema.templates) |t| {
                         if (t.handler_class.len == 0 or !std.mem.eql(u8, t.name, tmpl_name)) continue;
-                        const r = ctx.?.interp.?.runMethod(t.handler_class, "render", null, &.{
-                            .{ .name = "object", .value = .{ .ref = serial } },
-                        }) catch |e| {
-                            std.debug.print("jizz serve: dynamic template {s} failed: {any}: {s}\n", .{ tmpl_name, e, ctx.?.interp.?.err orelse "?" });
-                            try out.appendSlice(self.alloc, "<!-- dynamic template failed -->");
-                            dynamic_done = true;
-                            break;
-                        };
-                        switch (r) {
-                            .text => |html| try out.appendSlice(self.alloc, html),
-                            .nil => {},
-                            else => try out.appendSlice(self.alloc, "(non-html dynamic template)"),
+                        var one = [_]u64{serial};
+                        var targets: []u64 = &one;
+                        if (expr.len != 0) {
+                            const val = ctx.?.interp.?.evalTemplateExpr(serial, expr) catch {
+                                try out.appendSlice(self.alloc, "<!-- dynamic template failed -->");
+                                dynamic_done = true;
+                                break;
+                            };
+                            switch (val) {
+                                .ref => |m| one[0] = m,
+                                .coll, .seq, .extent => {
+                                    targets = self.evalMembers(val, ctx.?) catch {
+                                        try out.appendSlice(self.alloc, "<!-- dynamic template failed -->");
+                                        dynamic_done = true;
+                                        break;
+                                    };
+                                },
+                                else => {
+                                    try out.appendSlice(self.alloc, "<!-- dynamic template: not an object -->");
+                                    dynamic_done = true;
+                                    break;
+                                },
+                            }
+                        }
+                        if (dynamic_done) break;
+                        for (targets) |m| {
+                            const r = ctx.?.interp.?.runMethod(t.handler_class, "render", null, &.{
+                                .{ .name = "object", .value = .{ .ref = m } },
+                            }) catch |e| {
+                                std.debug.print("jizz serve: dynamic template {s} failed: {any}: {s}\n", .{ tmpl_name, e, ctx.?.interp.?.err orelse "?" });
+                                try out.appendSlice(self.alloc, "<!-- dynamic template failed -->");
+                                dynamic_done = true;
+                                break;
+                            };
+                            switch (r) {
+                                .text => |html| try out.appendSlice(self.alloc, html),
+                                .nil => {},
+                                else => try out.appendSlice(self.alloc, "(non-html dynamic template)"),
+                            }
                         }
                         dynamic_done = true;
                         break;
