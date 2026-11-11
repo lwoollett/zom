@@ -229,7 +229,64 @@ journey_jadestudio() {
     step "certifier green" "certified" "$(grep -ao 'certified: .*' "$TMP/alb.log" | head -1)" || return 1
 }
 
-for app in anylist dealer jvsummit jadestudio; do
+# --------------------------------------------------------------- Erewhon
+# The full-stack capstone: TAF-seeded database + the JadeRestService
+# DTO surface (JSON serialization, httpStatusCode, compound dict keys).
+journey_erewhon() {
+    EREWHON="${JADE_EREWHON:-$HOME/repos/JADE-Erewhon}/Erewhon"
+    rm -f "$TMP/eh.db"*
+    # Seed via the TAF loader (exec mode), 4 model schemas.
+    "$JIZZ" "$EREWHON/CardSchema.scm" \
+        "$EREWHON/ErewhonBaseSchema.scm" \
+        "$EREWHON/ErewhonModelSchema.scm" \
+        "$EREWHON/ErehwhonExternalInterfacesSchema.scm" \
+        --db "$TMP/eh.db" \
+        --exec "create InitialDataLoader; call InitialDataLoader.loadData last directoryPath=\"$EREWHON/DataFiles\"; commit" > "$TMP/eh-seed.log" 2>&1
+    step "seed committed" "committed" "$(grep -ao committed "$TMP/eh-seed.log" | head -1)" || return 1
+    serve eh "$EREWHON" \
+        "$EREWHON/CardSchema.scm" \
+        "$EREWHON/ErewhonBaseSchema.scm" \
+        "$EREWHON/ErewhonModelSchema.scm" \
+        "$EREWHON/ErehwhonExternalInterfacesSchema.scm"
+    # ~900 classes register on boot — poll until the socket answers.
+    _i=0
+    while [ "$_i" -lt 60 ]; do
+        curl -s -m 2 -o /dev/null "localhost:$PORT/" && break
+        sleep 1
+        _i=$((_i + 1))
+    done
+    # DTO serialization + httpStatusCode.
+    curl -s -m 30 "localhost:$PORT/rest/Agent?pName=Peter%20Smallsmith" > "$TMP/eh-agent.json"
+    step "getAgent JSON" '"name":"Peter Smallsmith"' "$(grep -ao '"name":"Peter Smallsmith"' "$TMP/eh-agent.json" | head -1)" || return 1
+    curl -s -m 30 -o /dev/null -w "%{http_code}" "localhost:$PORT/rest/Agent?pName=Nobody" > "$TMP/eh-r2"
+    step "getAgent 404 (httpStatusCode)" "404" "$(cat "$TMP/eh-r2")" || return 1
+    curl -s -m 30 "localhost:$PORT/rest/AllAgents" > "$TMP/eh-agents.json"
+    step "getAllAgents array" '"name":"Angela Bettersfield"' "$(grep -ao '"name":"Angela Bettersfield"' "$TMP/eh-agents.json" | head -1)" || return 1
+    # Nested DTO + compound qualified member-key lookup (myItem.
+    # myItemCategory.prefix + myItem.codeNumber).
+    curl -s -m 30 "localhost:$PORT/rest/Sale?pCodePrefix=DEST&pCodeNumber=18" > "$TMP/eh-sale.json"
+    step "getSale nested client DTO" '"name":"Elaine Lee"' "$(grep -ao '"name":"Elaine Lee"' "$TMP/eh-sale.json" | head -1)" || return 1
+    # POST creates through the full TAF (persistEntity over HTTP).
+    curl -s -m 60 -o "$TMP/eh-create.json" -w "%{http_code}" -X POST \
+        "localhost:$PORT/rest/CreateAgent" \
+        --data "name=Journey Agent&street=1 Gate Rd&city=Christchurch&country=New Zealand&email=j@x.nz" > "$TMP/eh-r5"
+    step "postCreateAgent 201" "201" "$(cat "$TMP/eh-r5")" || return 1
+    step "DTOResult JSON" '"statusCode":201' "$(grep -ao '"statusCode":201' "$TMP/eh-create.json" | head -1)" || return 1
+    # Round-trip: the created agent is immediately queryable.
+    curl -s -m 30 "localhost:$PORT/rest/Agent?pName=Journey%20Agent" > "$TMP/eh-agent2.json"
+    step "created agent queryable" '"name":"Journey Agent"' "$(grep -ao '"name":"Journey Agent"' "$TMP/eh-agent2.json" | head -1)" || return 1
+    pkill -f "zom-jizz.*--serve" 2>/dev/null; sleep 0.5
+    # No DTO pollution + certifier green on the final state.
+    "$JIZZ" "$EREWHON/CardSchema.scm" \
+        "$EREWHON/ErewhonBaseSchema.scm" \
+        "$EREWHON/ErewhonModelSchema.scm" \
+        "$EREWHON/ErehwhonExternalInterfacesSchema.scm" \
+        --db "$TMP/eh.db" --exec 'list DTOResult; list DTOAgentArray; certify' > "$TMP/eh-cert.log" 2>&1
+    step "no DTO rows leaked" "(none)" "$(grep -ao '(none)' "$TMP/eh-cert.log" | head -1)" || return 1
+    step "certifier green" "certified" "$(grep -ao 'certified: .*' "$TMP/eh-cert.log" | head -1)" || return 1
+}
+
+for app in anylist dealer jvsummit jadestudio erewhon; do
     echo "== $app"
     if "journey_$app"; then PASS=$((PASS + 1)); else FAIL=$((FAIL + 1)); fi
     pkill -f "zom-jizz.*--serve" 2>/dev/null; sleep 0.3

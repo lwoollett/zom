@@ -230,25 +230,41 @@ pub fn loadOptions(alloc: std.mem.Allocator, s: *const ir.Schema, opts: Options)
             // JadeRestService descendants: the REST surface — verb-
             // prefix methods (get*/post*/…) served by the HTTP host.
             var is_rest = false;
+            // JADE Array roots (ObjectArray…): fieldless but creatable
+            // runtime types — `create x transient` targets whose
+            // membership the interpreter tracks (the DTO-array
+            // surface).
+            var is_array = false;
+            // Fieldless subclass of a propertied registered family
+            // (DTORetailItem under DTOItem): creatable create-transient
+            // targets that inherit props.
+            var has_attr_ancestor = false;
             {
                 var rc: ?*const ir.Class = c;
                 var rhops: usize = 0;
                 while (rc != null and rhops < 128) : (rhops += 1) {
+                    if (rhops > 0 and (rc.?.attrs.len > 0 or rc.?.refs.len > 0)) has_attr_ancestor = true;
                     if (std.mem.eql(u8, rc.?.name, "JadeRestService")) {
                         is_rest = true;
                         break;
+                    }
+                    if (std.mem.eql(u8, rc.?.name, "ObjectArray") or
+                        std.mem.eql(u8, rc.?.name, "Array") or
+                        std.mem.endsWith(u8, rc.?.name, "ObjArray"))
+                    {
+                        is_array = true;
                     }
                     if (rc.?.parent.len == 0 or std.mem.eql(u8, rc.?.parent, "?")) break;
                     rc = a.classByName(rc.?.parent);
                 }
             }
-            const is_web = is_ta or is_rest or role == .route or role == .web or
+            const is_web = is_ta or is_rest or is_array or has_attr_ancestor or role == .route or role == .web or
                 (role == .controller and !std.mem.eql(u8, c.name, a.controller)) or
                 (role == .transient and c.attrs.len > 0);
             if (!is_web) continue;
             // Route classes instantiate even when empty (methods
             // only); skip only empty non-route chrome.
-            if (c.attrs.len == 0 and c.refs.len == 0 and role != .route and !is_ta and !is_rest) continue;
+            if (c.attrs.len == 0 and c.refs.len == 0 and role != .route and !is_ta and !is_rest and !is_array and !has_attr_ancestor) continue;
             try web_classes.append(alloc, c);
             try a.decisions.add(alloc, c.name, "registered (web)", "serve mode: route/view class registered for interpreter dispatch");
         }

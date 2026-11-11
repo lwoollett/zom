@@ -247,6 +247,11 @@ pub const Interp = struct {
     /// Response headers accumulated by addResponseHeaderField (the
     /// REST service surface) — read by the HTTP host after the call.
     resp_headers: std.ArrayListUnmanaged([2][]const u8) = .empty,
+    /// httpStatusCode set by rest-service bodies (200 default).
+    rest_status: u16 = 200,
+    /// ObjectArray membership (JADE Array objects: serial → member
+    /// serials in add order) — the REST DTO-array surface.
+    array_members: std.AutoHashMapUnmanaged(u64, std.ArrayListUnmanaged(u64)) = .empty,
     /// Source line of the statement being executed (error context).
     cur_line: []const u8 = "",
     /// Statement budget: hard cap per top-level runMethod — a bug or a
@@ -1299,6 +1304,10 @@ pub const Interp = struct {
     /// Read one field by NAME (dynamic property, relationship ref,
     /// or class constant). Host-facing.
     pub fn readField(self: *Interp, serial: u64, name: []const u8) Error!Value {
+        // Rest-service framework property: the response status.
+        if (std.mem.eql(u8, name, "httpStatusCode")) {
+            return .{ .int = self.rest_status };
+        }
         const cid = try self.serialClassId(serial);
         // Host-injected framework classes: a niladic member read in
         // PROPERTY form (`inputFile.readLine`) delegates to the
@@ -1554,6 +1563,11 @@ pub const Interp = struct {
     /// Write one field by NAME (dynamic property via setDynamic;
     /// relationship ref via canonical payload splice). Host-facing.
     pub fn writeField(self: *Interp, serial: u64, name: []const u8, value: Value) Error!void {
+        // Rest-service framework property: the response status.
+        if (std.mem.eql(u8, name, "httpStatusCode")) {
+            if (value == .int) self.rest_status = @intCast(@min(@max(value.int, 100), 599));
+            return;
+        }
         if (std.c.getenv("ZOM_DEBUG_WALL") != null) {
             std.debug.print("[W {d}.{s}={s}]\n", .{ serial, name, switch (value) {
                 .ref => "ref",
@@ -2185,6 +2199,19 @@ pub const Interp = struct {
                 return .{ .text = v.text[@intCast(ci1 - 1)..@intCast(ci1)] };
             }
             const key = try self.expr();
+            // Compound member key: `dict[a, b]` — collect all key
+            // parts before the bracket closes.
+            if (self.peek() != null and self.peek().?.kind == .op and
+                std.mem.eql(u8, self.peek().?.text, ","))
+            {
+                var parts: std.ArrayListUnmanaged(Value) = .empty;
+                try parts.append(self.interp.arena, key);
+                while (self.expectOp(",")) {
+                    try parts.append(self.interp.arena, try self.expr());
+                }
+                if (!self.expectOp("]")) return self.interp.fail("unclosed [", .{});
+                return try self.interp.indexCollMulti(v, parts.items);
+            }
             if (!self.expectOp("]")) return self.interp.fail("unclosed [", .{});
             // 1-based seq member index.
             if (v == .seq and key == .int) {
@@ -3068,6 +3095,105 @@ pub const Interp = struct {
     /// Single-key dictionary lookup: the member of `coll` whose
     /// member-key field (the back-ref relationship's first key
     /// property) equals `key`. Nil when absent (JADE dict indexing).
+    /// Direct Value equality for compound-key component comparison
+    /// (text/int/boolean; refs and nils compare by tag+payload).
+    fn valEql(a: Value, b: Value) bool {
+        return switch (a) {
+            .text => |t| b == .text and std.mem.eql(u8, t, b.text),
+            .int => |n| b == .int and n == b.int,
+            .boolean => |v| b == .boolean and v == b.boolean,
+            .nil => b == .nil,
+            else => false,
+        };
+    }
+
+    /// Compound member-key lookup `dict[a, b, …]`: the elem's root
+    /// relationship keyed by exactly parts.len QUALIFIED field paths
+    /// (`myItem.myItemCategory.prefix`) — each path walks ref hops
+    /// from the member, then compares component values.
+    fn indexCollMulti(self: *Interp, base: Value, parts: []const Value) Error!Value {
+        if (base != .coll) return self.fail("compound indexed access needs a dictionary", .{});
+        const coll = base.coll;
+        const members = try self.collMembers(coll);
+        if (members.len == 0) return .nil;
+        const elem_cid = self.host.name_to_id.get(coll.elem_class) orelse
+            return self.fail("dict elem {s} not registered", .{coll.elem_class});
+        const vt = self.host.db.registry.classFor(elem_cid) orelse
+            return self.fail("class {d} not registered", .{elem_cid});
+        var rel_fields: ?[]const []const u8 = null;
+        for (vt.rels) |rel| {
+            if (rel.member_key_fields.len != parts.len) continue;
+            rel_fields = rel.member_key_fields;
+            break;
+        }
+        // Fall back to the DICT TYPE's declared key paths
+        // (`SalesByItemDict completeDefinition (myItem.…; …)`): the
+        // root rel may be unkeyed while the dict type carries the
+        // schema's qualified paths.
+        if (rel_fields == null) {
+            if (self.classNameOf(coll.owner_serial)) |owner_cname| {
+                if (map.findClass(self.host.schema, owner_cname)) |owner_cls| {
+                    for (owner_cls.refs) |r| {
+                        if (!std.mem.eql(u8, r.name, coll.ref_name)) continue;
+                        if (map.findClass(self.host.schema, r.target)) |dt| {
+                            if (dt.member_key_fields.len == parts.len) {
+                                rel_fields = dt.member_key_fields;
+                            }
+                        }
+                        break;
+                    }
+                }
+            } else |_| {}
+        }
+        const fields = rel_fields orelse
+            return self.fail("dictionary {s} is not {d}-keyed", .{ coll.ref_name, parts.len });
+        if (std.c.getenv("ZOM_DEBUG_DICT") != null) {
+            std.debug.print("[multi {s} members={d} fields={d}]\n", .{ coll.ref_name, members.len, fields.len });
+            if (members.len > 0) {
+                for (fields) |f| {
+                    var dbg_it = std.mem.splitScalar(u8, f, '.');
+                    var dbg_node = members[0];
+                    var dbg_got: Value = .nil;
+                    while (dbg_it.next()) |hop| {
+                        dbg_got = self.readField(dbg_node, hop) catch break;
+                        if (dbg_got != .ref) break;
+                        dbg_node = dbg_got.ref;
+                    }
+                    const dv = switch (dbg_got) {
+                        .text => |t| t,
+                        .int => |v| std.fmt.allocPrint(self.arena, "i{d}", .{v}) catch "?",
+                        else => "?",
+                    };
+                    std.debug.print("[multi first {s} = {s}]\n", .{ f, dv });
+                }
+            }
+        }
+        for (members) |serial| {
+            var all = true;
+            for (fields, parts) |path, pk| {
+                // Walk the qualified path from the member.
+                var node = serial;
+                var it = std.mem.splitScalar(u8, path, '.');
+                var got: Value = .nil;
+                while (it.next()) |hop| {
+                    got = self.readField(node, hop) catch {
+                        all = false;
+                        break;
+                    };
+                    if (got != .ref) break;
+                    node = got.ref;
+                }
+                if (!all) break;
+                if (!valEql(got, pk)) {
+                    all = false;
+                    break;
+                }
+            }
+            if (all) return .{ .ref = serial };
+        }
+        return .nil;
+    }
+
     fn indexColl(self: *Interp, base: Value, key: Value) Error!Value {
         if (std.c.getenv("ZOM_DEBUG_DICT") != null) {
             std.debug.print("[indexColl tag={s}]\n", .{@tagName(base)});
@@ -4063,6 +4189,39 @@ pub const Interp = struct {
             // mutex — always granted.
             return .{ .boolean = true };
         }
+        // isKindOf/isMemberOf: class-membership tests. The argument
+        // is a class reference — extent values carry the class name.
+        if ((std.mem.eql(u8, name, "isKindOf") or std.mem.eql(u8, name, "isMemberOf")) and args.len == 1) {
+            const want_class = switch (args[0]) {
+                .extent => |e| e,
+                .text => |t| t,
+                else => "",
+            };
+            if (want_class.len > 0) {
+                if (std.mem.eql(u8, name, "isMemberOf")) {
+                    const cn = self.classNameOf(serial) catch "?";
+                    return .{ .boolean = std.mem.eql(u8, cn, want_class) };
+                }
+                return .{ .boolean = self.chainHasClass(serial, want_class) };
+            }
+        }
+        // ObjectArray natives (the REST DTO-array surface):
+        // add(dto)/size() with membership kept on the interpreter.
+        if ((std.mem.eql(u8, name, "add") or std.mem.eql(u8, name, "append")) and
+            args.len == 1 and args[0] == .ref and
+            (self.chainHasClass(serial, "ObjectArray") or self.chainHasClass(serial, "Array")))
+        {
+            const gop = try self.array_members.getOrPut(self.arena, serial);
+            if (!gop.found_existing) gop.value_ptr.* = .empty;
+            try gop.value_ptr.append(self.arena, args[0].ref);
+            return .nil;
+        }
+        if (std.mem.eql(u8, name, "size") and
+            (self.chainHasClass(serial, "ObjectArray") or self.chainHasClass(serial, "Array")))
+        {
+            if (self.array_members.get(serial)) |ms| return .{ .int = @intCast(ms.items.len) };
+            return .{ .int = 0 };
+        }
         // Virtual dispatch through the runtime class chain; the
         // synthetic Root dispatches as the CONTROLLER class (the
         // loader's mapping).
@@ -4804,10 +4963,15 @@ pub const Interp = struct {
 
     fn compare(self: *Interp, op: []const u8, l: Value, r: Value) Error!Value {
         if (l == .nil or r == .nil) {
-            // JADE nil comparisons: = / <> only.
+            // JADE nil comparisons: = / <> exact; ORDERING compares
+            // coerce null to 0 (an unset Decimal reads null and
+            // `commission < 0` must behave as 0 < 0, not fail).
             if (std.mem.eql(u8, op, "=")) return .{ .boolean = l.isNil() and r.isNil() };
             if (std.mem.eql(u8, op, "<>")) return .{ .boolean = !(l.isNil() and r.isNil()) };
-            return self.fail("ordering comparison on null", .{});
+            const zero = Value{ .int = 0 };
+            const l2 = if (l == .nil) zero else l;
+            const r2 = if (r == .nil) zero else r;
+            return self.compare(op, l2, r2);
         }
         if (l == .int and r == .int) {
             return .{ .boolean = switch (op[0]) {
