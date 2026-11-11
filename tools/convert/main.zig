@@ -434,7 +434,7 @@ fn run(
                 return c.parent;
             }
         };
-        try doc.inheritControls(parent_ctx.parentOf, @ptrCast(&schema));
+        try doc.inheritControls(arena, parent_ctx.parentOf, @ptrCast(&schema));
 
         std.Io.Dir.cwd().createDirPath(io, dir) catch {};
         const index_html = try front.ddx.renderIndexHtml(arena, &doc);
