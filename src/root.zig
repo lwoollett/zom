@@ -54,6 +54,8 @@ pub const scm = struct {
     pub const ir = front.ir;
     pub const parse = front.parse;
     pub const map = front.map;
+    /// .ddx form-definition parser + HTML renderer.
+    pub const ddx = front.ddx;
     /// Runtime schema loader: ir.Schema → DynamicClassDesc set.
     pub const load = @import("scm/load.zig");
     /// Tree-walking method interpreter (Stage 2).
@@ -145,5 +147,6 @@ pub const FaultPoint = database_mod.FaultPoint;
 test {
     std.testing.refAllDecls(@This());
     _ = @import("model/codec.zig"); // codec-internal tests
+    _ = front.ddx; // ddx form-parser tests
     _ = @import("model/auto_id.zig"); // auto-id golden-vector tests
 }

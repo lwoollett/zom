@@ -275,6 +275,16 @@ journey_erewhon() {
     # Round-trip: the created agent is immediately queryable.
     curl -s -m 30 "localhost:$PORT/rest/Agent?pName=Journey%20Agent" > "$TMP/eh-agent2.json"
     step "created agent queryable" '"name":"Journey Agent"' "$(grep -ao '"name":"Journey Agent"' "$TMP/eh-agent2.json" | head -1)" || return 1
+    # .ddx form conversion: the View schema's GUI layouts serve as
+    # HTML pages (directory-wide .ddx discovery — the REST chain
+    # loads only 4 schemas).
+    curl -s -m 30 -o "$TMP/eh-form.html" -w "%{http_code}" "localhost:$PORT/forms/AgentCommissionRatesForm" > "$TMP/eh-r6"
+    step "form page 200" "200" "$(cat "$TMP/eh-r6")" || return 1
+    step "form caption" 'data-form="AgentCommissionRatesForm"' "$(grep -ao 'data-form="AgentCommissionRatesForm"' "$TMP/eh-form.html" | head -1)" || return 1
+    step "form Save button" '>Save</button>' "$(grep -ao '>Save</button>' "$TMP/eh-form.html" | head -1)" || return 1
+    step "form combo + list" 'data-name="lstRates"' "$(grep -ao 'data-name="lstRates"' "$TMP/eh-form.html" | head -1)" || return 1
+    curl -s -m 30 "localhost:$PORT/forms" > "$TMP/eh-forms-idx.html"
+    step "forms index" '/forms/AgentCommissionRatesForm' "$(grep -ao '/forms/AgentCommissionRatesForm' "$TMP/eh-forms-idx.html" | head -1)" || return 1
     pkill -f "zom-jizz.*--serve" 2>/dev/null; sleep 0.5
     # No DTO pollution + certifier green on the final state.
     "$JIZZ" "$EREWHON/CardSchema.scm" \

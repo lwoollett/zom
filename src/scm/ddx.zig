@@ -1,0 +1,494 @@
+//! JADE `.ddx` form-definition parsing + HTML rendering.
+//!
+//! A `.ddx` is the XML form export sitting beside its `.scm` (same
+//! basename): `<Form>` blocks carry the form caption/client size and a
+//! `<controlList>` of typed controls — name, caption, geometry
+//! (PARENT-relative pixels), table column counts and the parent
+//! control reference. Behavior lives in the .scm's form-class methods;
+//! the .ddx is layout only.
+//!
+//! Rendering nests child controls inside their parent element, so
+//! parent-relative coordinates map directly to CSS
+//! `position:absolute` nesting. Captions decode XML entities and drop
+//! the JADE `&X` mnemonic marker.
+
+const std = @import("std");
+
+pub const Control = struct {
+    tag: []const u8 = "",
+    name: []const u8 = "",
+    caption: []const u8 = "",
+    left: i32 = 0,
+    top: i32 = 0,
+    width: i32 = 0,
+    height: i32 = 0,
+    columns: u32 = 0,
+    /// Parent control name; "" = direct child of the form.
+    parent: []const u8 = "",
+    /// Indices into Form.controls (built by link()).
+    children: std.ArrayListUnmanaged(u32) = .empty,
+};
+
+pub const Form = struct {
+    name: []const u8 = "",
+    caption: []const u8 = "",
+    client_width: i32 = 0,
+    client_height: i32 = 0,
+    controls: std.ArrayListUnmanaged(Control) = .empty,
+    /// Indices of form-level controls (parent == "").
+    children: std.ArrayListUnmanaged(u32) = .empty,
+};
+
+pub const Doc = struct {
+    forms: std.ArrayListUnmanaged(Form) = .empty,
+
+    pub fn find(self: *const Doc, name: []const u8) ?*const Form {
+        for (self.forms.items) |*f| {
+            if (std.mem.eql(u8, f.name, name)) return f;
+        }
+        return null;
+    }
+
+    /// Append with locale-variant dedupe: same-name forms collapse
+    /// to the instance carrying the MOST controls (the empty locale
+    /// placeholder never overwrites a populated layout).
+    pub fn appendForm(self: *Doc, alloc: std.mem.Allocator, f: Form) !void {
+        for (self.forms.items) |*e| {
+            if (!std.mem.eql(u8, e.name, f.name)) continue;
+            if (f.controls.items.len > e.controls.items.len) e.* = f;
+            return;
+        }
+        try self.forms.append(alloc, f);
+    }
+
+    /// JADE form inheritance: a subclass form with an empty
+    /// controlList renders its PARENT form's layout (the schema
+    /// carries the subclassOf chain). Walk `parentOf(name)` upward
+    /// until a form with controls is found and adopt its controls
+    /// (shallow copy: indices/children already resolved).
+    pub fn inheritControls(self: *Doc, parentOf: *const fn (ctx: ?*anyopaque, name: []const u8) ?[]const u8, ctx: ?*anyopaque) !void {
+        for (self.forms.items) |*f| {
+            if (f.controls.items.len > 0) continue;
+            var cur = parentOf(ctx, f.name);
+            var hops: usize = 0;
+            while (cur != null and hops < 32) : (hops += 1) {
+                if (self.find(cur.?)) |p| {
+                    if (p.controls.items.len > 0) {
+                        f.controls = p.controls;
+                        f.children = p.children;
+                        if (f.client_width == 0) f.client_width = p.client_width;
+                        if (f.client_height == 0) f.client_height = p.client_height;
+                        break;
+                    }
+                }
+                cur = parentOf(ctx, cur.?);
+            }
+        }
+    }
+};
+
+const Tag = struct {
+    name: []const u8,
+    /// value of the name="…" attribute, "" when absent
+    attr_name: []const u8 = "",
+    text: []const u8 = "",
+    self_close: bool = false,
+    closing: bool = false,
+    /// byte index just past the '>'
+    end: usize = 0,
+};
+
+fn nextTag(src: []const u8, from: usize) ?Tag {
+    const open = std.mem.indexOfScalarPos(u8, src, from, '<') orelse return null;
+    if (open + 1 >= src.len) return null;
+    const close = std.mem.indexOfScalarPos(u8, src, open, '>') orelse return null;
+    var inner = src[open + 1 .. close];
+    var t = Tag{ .name = "", .end = close + 1 };
+    if (inner.len > 0 and inner[0] == '/') {
+        t.closing = true;
+        inner = inner[1..];
+    }
+    if (inner.len > 0 and inner[inner.len - 1] == '/') {
+        t.self_close = true;
+        inner = inner[0 .. inner.len - 1];
+    }
+    // Tag name = leading run of name chars.
+    var n: usize = 0;
+    while (n < inner.len and (std.ascii.isAlphanumeric(inner[n]) or inner[n] == '_')) n += 1;
+    t.name = inner[0..n];
+    if (std.mem.indexOf(u8, inner, "name=\"")) |i| {
+        const rest = inner[i + 6 ..];
+        if (std.mem.indexOfScalar(u8, rest, '"')) |j| t.attr_name = rest[0..j];
+    }
+    return t;
+}
+
+/// Decode the XML entities the .ddx captions use; then drop a JADE
+/// mnemonic `&X` (the raw text arrives as `&amp;Save`).
+fn decodeCaption(alloc: std.mem.Allocator, raw: []const u8) ![]const u8 {
+    var buf: std.ArrayListUnmanaged(u8) = .empty;
+    var i: usize = 0;
+    while (i < raw.len) {
+        if (raw[i] == '&') {
+            if (std.mem.startsWith(u8, raw[i..], "&amp;")) {
+                try buf.append(alloc, '&');
+                i += 5;
+                continue;
+            }
+            if (std.mem.startsWith(u8, raw[i..], "&lt;")) {
+                try buf.append(alloc, '<');
+                i += 4;
+                continue;
+            }
+            if (std.mem.startsWith(u8, raw[i..], "&gt;")) {
+                try buf.append(alloc, '>');
+                i += 4;
+                continue;
+            }
+            if (std.mem.startsWith(u8, raw[i..], "&quot;")) {
+                try buf.append(alloc, '"');
+                i += 6;
+                continue;
+            }
+            if (std.mem.startsWith(u8, raw[i..], "&apos;")) {
+                try buf.append(alloc, '\'');
+                i += 6;
+                continue;
+            }
+        }
+        try buf.append(alloc, raw[i]);
+        i += 1;
+    }
+    // Mnemonic: '&' followed by a word char marks the access key.
+    var out: std.ArrayListUnmanaged(u8) = .empty;
+    i = 0;
+    const s = buf.items;
+    while (i < s.len) : (i += 1) {
+        if (s[i] == '&' and i + 1 < s.len and
+            (std.ascii.isAlphanumeric(s[i + 1]) or s[i + 1] == ' '))
+        {
+            continue;
+        }
+        try out.append(alloc, s[i]);
+    }
+    return out.items;
+}
+
+fn tagText(src: []const u8, tag: Tag) []const u8 {
+    // `<k>v</k>` — text between this open tag and its close.
+    const close_start = std.mem.indexOfPos(u8, src, tag.end, "</") orelse return "";
+    return std.mem.trim(u8, src[tag.end..close_start], " \t\r\n");
+}
+
+fn parseNum(s: []const u8) i32 {
+    return std.fmt.parseInt(i32, std.mem.trim(u8, s, " \t\r\n"), 10) catch 0;
+}
+
+/// Parse a `.ddx` document. Unknown elements are skipped; parse never
+/// fails on content (only on allocation).
+pub fn parse(alloc: std.mem.Allocator, src: []const u8) !Doc {
+    var doc = Doc{};
+    var i: usize = 0;
+    while (nextTag(src, i)) |t| {
+        i = t.end;
+        if (t.closing or t.self_close) continue;
+        if (std.mem.eql(u8, t.name, "Form") and t.attr_name.len > 0) {
+            var form = Form{ .name = try alloc.dupe(u8, t.attr_name) };
+            try parseFormBlock(alloc, src, &i, &form);
+            try link(alloc, &form);
+            try doc.forms.append(alloc, form);
+        }
+    }
+    return doc;
+}
+
+fn parseFormBlock(alloc: std.mem.Allocator, src: []const u8, ip: *usize, form: *Form) !void {
+    var in_controls = false;
+    while (nextTag(src, ip.*)) |t| {
+        ip.* = t.end;
+        if (t.closing) {
+            if (std.mem.eql(u8, t.name, "Form") or std.mem.eql(u8, t.name, "controlList")) {
+                if (std.mem.eql(u8, t.name, "Form")) return;
+                in_controls = false;
+            }
+            continue;
+        }
+        if (std.mem.eql(u8, t.name, "controlList") and !t.self_close) {
+            in_controls = true;
+            if (std.c.getenv("ZOM_DEBUG_DDX") != null)
+                std.debug.print("[ddx controlList {s}]\n", .{form.name});
+            continue;
+        }
+        if (t.self_close) continue;
+        if (in_controls and t.attr_name.len > 0) {
+            // A typed control block: <ErewhonButton name="btnSave"> …
+            var c = Control{ .tag = try alloc.dupe(u8, t.name), .name = try alloc.dupe(u8, t.attr_name) };
+            try parseControlBlock(alloc, src, ip, &c);
+            if (std.c.getenv("ZOM_DEBUG_DDX") != null)
+                std.debug.print("[ddx ctrl {s}.{s}]\n", .{ form.name, c.name });
+            try form.controls.append(alloc, c);
+            continue;
+        }
+        if (!in_controls) {
+            // Form-level property.
+            const val = tagText(src, t);
+            if (std.mem.eql(u8, t.name, "caption")) {
+                form.caption = try decodeCaption(alloc, val);
+            } else if (std.mem.eql(u8, t.name, "clientWidth")) {
+                form.client_width = parseNum(val);
+            } else if (std.mem.eql(u8, t.name, "clientHeight")) {
+                form.client_height = parseNum(val);
+            } else if (std.mem.eql(u8, t.name, "width") and form.client_width == 0) {
+                form.client_width = parseNum(val);
+            } else if (std.mem.eql(u8, t.name, "height") and form.client_height == 0) {
+                form.client_height = parseNum(val);
+            }
+        }
+    }
+}
+
+fn parseControlBlock(alloc: std.mem.Allocator, src: []const u8, ip: *usize, c: *Control) !void {
+    while (nextTag(src, ip.*)) |t| {
+        ip.* = t.end;
+        if (t.closing) {
+            if (std.mem.eql(u8, t.name, c.tag)) return;
+            continue;
+        }
+        if (t.self_close) {
+            // <parent name="ccButtonBar" /> — the nesting reference.
+            if (std.mem.eql(u8, t.name, "parent") and t.attr_name.len > 0) {
+                c.parent = try alloc.dupe(u8, t.attr_name);
+            }
+            continue;
+        }
+        const val = tagText(src, t);
+        if (std.mem.eql(u8, t.name, "caption")) {
+            c.caption = try decodeCaption(alloc, val);
+        } else if (std.mem.eql(u8, t.name, "left")) {
+            c.left = parseNum(val);
+        } else if (std.mem.eql(u8, t.name, "top")) {
+            c.top = parseNum(val);
+        } else if (std.mem.eql(u8, t.name, "width")) {
+            c.width = parseNum(val);
+        } else if (std.mem.eql(u8, t.name, "height")) {
+            c.height = parseNum(val);
+        } else if (std.mem.eql(u8, t.name, "columns")) {
+            c.columns = @intCast(@max(parseNum(val), 0));
+        }
+    }
+}
+
+/// Resolve parent references into child index lists. A missing parent
+/// name falls back to form level (never orphan a control).
+fn link(alloc: std.mem.Allocator, form: *Form) !void {
+    for (form.controls.items, 0..) |*c, idx| {
+        if (c.parent.len == 0) {
+            try form.children.append(alloc, @intCast(idx));
+            continue;
+        }
+        var placed = false;
+        for (form.controls.items) |*p| {
+            if (!std.mem.eql(u8, p.name, c.parent)) continue;
+            try p.children.append(alloc, @intCast(idx));
+            placed = true;
+            break;
+        }
+        if (!placed) try form.children.append(alloc, @intCast(idx));
+    }
+}
+
+fn esc(alloc: std.mem.Allocator, s: []const u8) ![]const u8 {
+    var buf: std.ArrayListUnmanaged(u8) = .empty;
+    for (s) |ch| {
+        switch (ch) {
+            '&' => try buf.appendSlice(alloc, "&amp;"),
+            '<' => try buf.appendSlice(alloc, "&lt;"),
+            '>' => try buf.appendSlice(alloc, "&gt;"),
+            '"' => try buf.appendSlice(alloc, "&quot;"),
+            else => try buf.append(alloc, ch),
+        }
+    }
+    return buf.items;
+}
+
+fn boxStyle(alloc: std.mem.Allocator, c: *const Control) ![]const u8 {
+    return std.fmt.allocPrint(alloc, "position:absolute;left:{d}px;top:{d}px;width:{d}px;height:{d}px", .{
+        c.left, c.top, @max(c.width, 1), @max(c.height, 1),
+    });
+}
+
+fn endsWithTag(tag: []const u8, suffix: []const u8) bool {
+    return std.mem.endsWith(u8, tag, suffix);
+}
+
+fn renderControl(alloc: std.mem.Allocator, w: *std.Io.Writer, form: *const Form, c: *const Control) anyerror!void {
+    const style = try boxStyle(alloc, c);
+    const cap = try esc(alloc, c.caption);
+    if (endsWithTag(c.tag, "Button")) {
+        try w.print("<button type=\"button\" class=\"jc jc-btn\" data-name=\"{s}\" style=\"{s}\">{s}</button>", .{ c.name, style, cap });
+        return;
+    }
+    if (endsWithTag(c.tag, "TextBox")) {
+        try w.print("<input class=\"jc jc-txt\" data-name=\"{s}\" style=\"{s}\" value=\"{s}\">", .{ c.name, style, cap });
+        return;
+    }
+    if (endsWithTag(c.tag, "ComboBox")) {
+        try w.print("<select class=\"jc jc-cmb\" data-name=\"{s}\" style=\"{s}\"></select>", .{ c.name, style });
+        return;
+    }
+    if (endsWithTag(c.tag, "ListBox")) {
+        try w.print("<select class=\"jc jc-lst\" data-name=\"{s}\" style=\"{s}\" size=\"5\" multiple></select>", .{ c.name, style });
+        return;
+    }
+    if (endsWithTag(c.tag, "CheckBox")) {
+        try w.print("<label class=\"jc jc-chk\" data-name=\"{s}\" style=\"{s}\"><input type=\"checkbox\"> {s}</label>", .{ c.name, style, cap });
+        return;
+    }
+    if (endsWithTag(c.tag, "OptionButton")) {
+        try w.print("<label class=\"jc jc-opt\" data-name=\"{s}\" style=\"{s}\"><input type=\"radio\"> {s}</label>", .{ c.name, style, cap });
+        return;
+    }
+    if (endsWithTag(c.tag, "Table")) {
+        var t: std.ArrayListUnmanaged(u8) = .empty;
+        try t.appendSlice(alloc, "<table class=\"jc jc-table\" data-name=\"");
+        try t.appendSlice(alloc, c.name);
+        try t.appendSlice(alloc, "\" style=\"");
+        try t.appendSlice(alloc, style);
+        try t.appendSlice(alloc, "\"><thead><tr>");
+        var n: u32 = 0;
+        while (n < @max(c.columns, 1)) : (n += 1) {
+            try t.appendSlice(alloc, "<th></th>");
+        }
+        try t.appendSlice(alloc, "</tr></thead><tbody></tbody></table>");
+        try w.writeAll(t.items);
+        return;
+    }
+    if (endsWithTag(c.tag, "Picture")) {
+        try w.print("<div class=\"jc jc-pic\" data-name=\"{s}\" style=\"{s}\"></div>", .{ c.name, style });
+        return;
+    }
+    if (endsWithTag(c.tag, "Label")) {
+        try w.print("<span class=\"jc jc-lbl\" data-name=\"{s}\" style=\"{s}\">{s}</span>", .{ c.name, style, cap });
+        return;
+    }
+    if (endsWithTag(c.tag, "GroupBox") or endsWithTag(c.tag, "Frame")) {
+        try w.print("<fieldset class=\"jc jc-grp\" data-name=\"{s}\" style=\"{s}\"><legend>{s}</legend>", .{ c.name, style, cap });
+        try renderChildren(alloc, w, form, c);
+        try w.writeAll("</fieldset>");
+        return;
+    }
+    // Containers and unknown typed controls: a positioned div that
+    // carries its children (coordinates are parent-relative).
+    try w.print("<div class=\"jc jc-cc\" data-name=\"{s}\" style=\"{s}\">", .{ c.name, style });
+    try renderChildren(alloc, w, form, c);
+    try w.writeAll("</div>");
+}
+
+fn renderChildList(alloc: std.mem.Allocator, w: *std.Io.Writer, form: *const Form, children: []const u32) anyerror!void {
+    for (children) |idx| {
+        try renderControl(alloc, w, form, &form.controls.items[idx]);
+    }
+}
+
+fn renderChildren(alloc: std.mem.Allocator, w: *std.Io.Writer, form: *const Form, parent: *const Control) anyerror!void {
+    return renderChildList(alloc, w, form, parent.children.items);
+}
+
+const page_css =
+    \\body{margin:0;background:#3a6ea5;font:12px Tahoma,"MS Sans Serif",sans-serif}
+    \\.jade-form{background:#d4d0c8;border:2px outset #fff;box-sizing:border-box;margin:16px auto}
+    \\.jade-titlebar{background:#0a246a;color:#fff;padding:3px 8px;font-weight:bold}
+    \\.jade-client{position:relative}
+    \\.jc{position:absolute;box-sizing:border-box;font:inherit}
+    \\.jc-btn{background:#d4d0c8;border:2px outset #fff;padding:0 8px}
+    \\.jc-btn:active{border-style:inset}
+    \\.jc-txt,.jc-cmb,.jc-lst{background:#fff;border:2px inset #d4d0c8;padding:0 2px}
+    \\.jc-lbl{color:#000}
+    \\.jc-grp{border:1px solid #808080;margin:0}
+    \\.jc-grp legend{font:inherit;padding:0 4px}
+    \\.jc-table{background:#fff;border:2px inset #d4d0c8;border-collapse:collapse}
+    \\.jc-table th,.jc-table td{border:1px solid #d4d0c8;padding:1px 4px;text-align:left}
+    \\.jc-pic{background:#fff;border:1px solid #808080}
+;
+
+/// One self-contained HTML page per form.
+pub fn renderFormHtml(alloc: std.mem.Allocator, form: *const Form) ![]const u8 {
+    var aw: std.Io.Writer.Allocating = .init(alloc);
+    const w = &aw.writer;
+    const title = if (form.caption.len > 0) form.caption else form.name;
+    try w.print("<!doctype html><html><head><meta charset=\"utf-8\"><title>{s}</title><style>{s}</style></head><body>", .{ try esc(alloc, title), page_css });
+    try w.print("<div class=\"jade-form\" data-form=\"{s}\" style=\"width:{d}px\"><div class=\"jade-titlebar\">{s}</div>", .{
+        form.name, @max(form.client_width, 200), try esc(alloc, title),
+    });
+    try w.print("<div class=\"jade-client\" style=\"width:{d}px;height:{d}px\">", .{
+        @max(form.client_width, 200), @max(form.client_height, 100),
+    });
+    try renderChildList(alloc, w, form, form.children.items);
+    try w.writeAll("</div></div></body></html>");
+    return try aw.toOwnedSlice();
+}
+
+/// The /forms index: one link per form.
+pub fn renderIndexHtml(alloc: std.mem.Allocator, doc: *const Doc) ![]const u8 {
+    var aw: std.Io.Writer.Allocating = .init(alloc);
+    const w = &aw.writer;
+    try w.print("<!doctype html><html><head><meta charset=\"utf-8\"><title>JADE forms</title><style>{s}</style></head><body>", .{page_css});
+    try w.writeAll("<div class=\"jade-form\" style=\"width:420px\"><div class=\"jade-titlebar\">Forms</div><div class=\"jade-client\" style=\"padding:8px;position:static\">");
+    for (doc.forms.items) |*f| {
+        const label = if (f.caption.len > 0) f.caption else f.name;
+        try w.print("<div style=\"position:static;padding:2px\"><a href=\"/forms/{s}\">{s}</a></div>", .{ f.name, try esc(alloc, label) });
+    }
+    try w.writeAll("</div></div></body></html>");
+    return try aw.toOwnedSlice();
+}
+
+test "ddx: form parse + render" {
+    const alloc = std.testing.allocator;
+    const src =
+        \\<Form locale="5129" name="DemoForm">
+        \\  <caption>Demo &amp;Form</caption>
+        \\  <clientWidth>400</clientWidth>
+        \\  <clientHeight>300</clientHeight>
+        \\  <controlList>
+        \\    <ErewhonLabel name="lblName">
+        \\      <caption>&amp;Name:</caption>
+        \\      <left>10</left><top>12</top><width>60</width><height>16</height>
+        \\      <parent name="ccBody" />
+        \\      <form name="DemoForm" />
+        \\    </ErewhonLabel>
+        \\    <ErewhonTextBox name="txtName">
+        \\      <left>80</left><top>10</top><width>200</width><height>20</height>
+        \\      <parent name="ccBody" />
+        \\    </ErewhonTextBox>
+        \\    <ErewhonContainerControl name="ccBody">
+        \\      <left>0</left><top>0</top><width>400</width><height>260</height>
+        \\    </ErewhonContainerControl>
+        \\    <ErewhonButton name="btnSave">
+        \\      <caption>&amp;Save</caption>
+        \\      <left>10</left><top>268</top><width>80</width><height>24</height>
+        \\    </ErewhonButton>
+        \\  </controlList>
+        \\</Form>
+    ;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const doc = try parse(arena_state.allocator(), src);
+    try std.testing.expectEqual(@as(usize, 1), doc.forms.items.len);
+    const f = doc.find("DemoForm").?;
+    try std.testing.expectEqualStrings("Demo Form", f.caption);
+    try std.testing.expectEqual(@as(i32, 400), f.client_width);
+    try std.testing.expectEqual(@as(usize, 4), f.controls.items.len);
+    // btnSave parents at form level; lblName/txtName under ccBody.
+    try std.testing.expectEqual(@as(usize, 2), f.children.items.len);
+    const cc = &f.controls.items[2];
+    try std.testing.expectEqualStrings("ccBody", cc.name);
+    try std.testing.expectEqual(@as(usize, 2), cc.children.items.len);
+    const html = try renderFormHtml(arena_state.allocator(), f);
+    try std.testing.expect(std.mem.indexOf(u8, html, "<button") != null);
+    try std.testing.expect(std.mem.indexOf(u8, html, ">Save</button>") != null);
+    try std.testing.expect(std.mem.indexOf(u8, html, "Name:") != null);
+    // Children nested inside the container element.
+    const cc_at = std.mem.indexOf(u8, html, "data-name=\"ccBody\"").?;
+    const txt_at = std.mem.indexOf(u8, html, "data-name=\"txtName\"").?;
+    try std.testing.expect(cc_at < txt_at);
+}
