@@ -372,6 +372,14 @@ fn renderControl(alloc: std.mem.Allocator, w: *std.Io.Writer, form: *const Form,
         return;
     }
     if (endsWithTag(c.tag, "GroupBox") or endsWithTag(c.tag, "Frame")) {
+        // Thin frames are 3D separator lines, not captioned boxes.
+        if (c.caption.len == 0 and c.height > 0 and c.height <= 6) {
+            try w.print("<div class=\"jc jc-line\" data-name=\"{s}\" style=\"{s}\"></div>", .{ c.name, style });
+            return;
+        }
+        // Children coordinates are measured from the group's
+        // top-left with the caption OVERLAYING the top edge — the
+        // legend floats on the border, padding stays zero.
         try w.print("<fieldset class=\"jc jc-grp\" data-name=\"{s}\" style=\"{s}\"><legend>{s}</legend>", .{ c.name, style, cap });
         try renderChildren(alloc, w, form, c);
         try w.writeAll("</fieldset>");
@@ -396,16 +404,19 @@ fn renderChildren(alloc: std.mem.Allocator, w: *std.Io.Writer, form: *const Form
 
 const page_css =
     \\body{margin:0;background:#3a6ea5;font:12px Tahoma,"MS Sans Serif",sans-serif}
-    \\.jade-form{background:#d4d0c8;border:2px outset #fff;box-sizing:border-box;margin:16px auto}
+    \\*{box-sizing:border-box}
+    \\.jade-form{background:#d4d0c8;border:2px outset #fff;margin:16px auto}
     \\.jade-titlebar{background:#0a246a;color:#fff;padding:3px 8px;font-weight:bold}
-    \\.jade-client{position:relative}
+    \\.jade-client{position:relative;overflow:hidden}
     \\.jc{position:absolute;box-sizing:border-box;font:inherit}
-    \\.jc-btn{background:#d4d0c8;border:2px outset #fff;padding:0 8px}
+    \\.jc-btn{background:#d4d0c8;border:2px outset #fff;padding:0 8px;display:flex;align-items:center;justify-content:center}
     \\.jc-btn:active{border-style:inset}
     \\.jc-txt,.jc-cmb,.jc-lst{background:#fff;border:2px inset #d4d0c8;padding:0 2px}
-    \\.jc-lbl{color:#000}
-    \\.jc-grp{border:1px solid #808080;margin:0}
-    \\.jc-grp legend{font:inherit;padding:0 4px}
+    \\.jc-lbl{color:#000;display:flex;align-items:center}
+    \\.jc-chk,.jc-opt{display:flex;align-items:center;gap:4px}
+    \\fieldset.jc-grp{border:1px solid #808080;margin:0;padding:0}
+    \\fieldset.jc-grp>legend{position:absolute;top:-8px;left:8px;background:#d4d0c8;padding:0 4px;font:inherit;width:auto}
+    \\.jc-line{border-top:1px solid #808080;border-bottom:1px solid #fff}
     \\.jc-table{background:#fff;border:2px inset #d4d0c8;border-collapse:collapse}
     \\.jc-table th,.jc-table td{border:1px solid #d4d0c8;padding:1px 4px;text-align:left}
     \\.jc-pic{background:#fff;border:1px solid #808080}
@@ -417,8 +428,9 @@ pub fn renderFormHtml(alloc: std.mem.Allocator, form: *const Form) ![]const u8 {
     const w = &aw.writer;
     const title = if (form.caption.len > 0) form.caption else form.name;
     try w.print("<!doctype html><html><head><meta charset=\"utf-8\"><title>{s}</title><style>{s}</style></head><body>", .{ try esc(alloc, title), page_css });
+    const cw = @max(form.client_width, 200);
     try w.print("<div class=\"jade-form\" data-form=\"{s}\" style=\"width:{d}px\"><div class=\"jade-titlebar\">{s}</div>", .{
-        form.name, @max(form.client_width, 200), try esc(alloc, title),
+        form.name, cw + 4, try esc(alloc, title),
     });
     try w.print("<div class=\"jade-client\" style=\"width:{d}px;height:{d}px\">", .{
         @max(form.client_width, 200), @max(form.client_height, 100),
