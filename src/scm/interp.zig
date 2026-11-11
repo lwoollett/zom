@@ -1939,6 +1939,12 @@ pub const Interp = struct {
                     // binds its argument lvalue.
                     if ((std.mem.eql(u8, name_tok.text, "next") or std.mem.eql(u8, name_tok.text, "back")) and arg_toks.items.len == 1) {
                         v = try self.interp.iterNext(v, arg_toks.items[0], self.frame, std.mem.eql(u8, name_tok.text, "back"));
+                    } else if (v == .ref) {
+                        // Ref receivers dispatch WITH io-param writeback
+                        // (self.getNextToken(line, pos) — the postfix
+                        // path every explicit receiver takes); the
+                        // shared tail keeps the framework intercepts.
+                        v = try self.interp.callOnTail(v, name_tok.text, args.items, arg_toks.items, self.frame);
                     } else {
                         v = try self.interp.callOn(v, name_tok.text, args.items);
                     }
@@ -2164,7 +2170,7 @@ pub const Interp = struct {
                                             }
                                         }
                                         if (!self.expectOp(")")) return self.interp.fail("unclosed call args", .{});
-                                        return self.interp.dispatchRefFull(.{ .ref = sserial }, t.text, args.items, stoks2.items, self.frame);
+                                        return self.interp.callOnTail(.{ .ref = sserial }, t.text, args.items, stoks2.items, self.frame);
                                     }
                                 }
                             }
@@ -2982,6 +2988,14 @@ pub const Interp = struct {
     }
 
     fn callOn(self: *Interp, recv: Value, name: []const u8, args: []const Value) Error!Value {
+        return self.callOnTail(recv, name, args, null, null);
+    }
+
+    /// The shared call path: framework intercepts first, then
+    /// parseFile/orb/statics, then IR dispatch (with io writeback when
+    /// the caller context is present). EVERY route — postfix calls,
+    /// bare self-calls, runMethod — funnels here.
+    fn callOnTail(self: *Interp, recv: Value, name: []const u8, args: []const Value, arg_toks: ?[]const []const jtok.Tok, caller: ?*Frame) Error!Value {
         // TAF persistEntity facsimile (JadeStudio): a TA object
         // (AlbumTA → Album by name) persists by copying same-named
         // fields + type-matched refs onto the target (create when no
@@ -3003,6 +3017,10 @@ pub const Interp = struct {
         {
             return try self.taPersist(recv.ref, &.{.{ .int = 0 }});
         }
+        return self.callOnCore(recv, name, args, arg_toks, caller);
+    }
+
+    fn callOnCore(self: *Interp, recv: Value, name: []const u8, args: []const Value, arg_toks: ?[]const []const jtok.Tok, caller: ?*Frame) Error!Value {
         // parseFile(path) — the JADE XML parser protocol: tokenize the
         // file and dispatch startElement/characters/endElement on the
         // parser object (schema-defined state machines).
@@ -3281,7 +3299,7 @@ pub const Interp = struct {
                 return self.fail("iterators only support next()", .{});
             },
             .coll, .extent, .range, .seq => return self.fail("only collection operations are supported on collections", .{}),
-            .ref => return self.dispatchRef(recv, name, args),
+            .ref => return self.dispatchRefFull(recv, name, args, arg_toks, caller),
             .int, .text, .boolean, .nil => {
                 // app.<member>.get() — the per-request ViewController.
                 if (recv == .text and std.mem.eql(u8, name, "get")) {
@@ -3457,23 +3475,24 @@ pub const Interp = struct {
         // bases, not the app schema).
         if (std.mem.endsWith(u8, fname, "TA")) {
             if (std.mem.eql(u8, name, "getModelObject")) {
-                // The TA's persistent target: myPersistentObject when
-                // set, else the target class's first instance
-                // (Company-shaped singletons).
+                // THIS TA's persistent target: myPersistentObject /
+                // myModelObject when set — null otherwise (JADE
+                // semantics; a firstInstance fallback would wrongly
+                // adopt a sibling's object — the agent AddressTA
+                // finding the company Address).
                 if (self.readField(serial, "myPersistentObject")) |po| {
                     if (po == .ref) return po;
                 } else |_| {
-                    // Absent on this TA (ancestor refs don't flow) —
-                    // clear the stale diagnostic a swallowed fail
-                    // leaves behind.
                     self.err = null;
                     self.cur_line = "";
                 }
-                const tname = fname[0 .. fname.len - 2];
-                const tid = self.host.name_to_id.get(tname) orelse return .nil;
-                const inst = self.host.tx.allInstancesRaw(tid, self.arena) catch return .nil;
-                if (inst.len == 0) return .nil;
-                return .{ .ref = inst[0] };
+                if (self.readField(serial, "myModelObject")) |po| {
+                    if (po == .ref) return po;
+                } else |_| {
+                    self.err = null;
+                    self.cur_line = "";
+                }
+                return .nil;
             }
             if (std.mem.eql(u8, name, "hasNoErrors")) return .{ .boolean = true };
             if (std.mem.eql(u8, name, "hasErrors")) return .{ .boolean = false };
