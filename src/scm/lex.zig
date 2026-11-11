@@ -58,6 +58,25 @@ pub const Lexer = struct {
         while (self.peek()) |c| {
             if (c == ' ' or c == '\t' or c == '\r' or c == '\n') {
                 _ = self.bump();
+            } else if (c == '/' and self.peekAt(1) == '/') {
+                // Line comment — skip to end of line.
+                while (self.peek()) |ch| {
+                    if (ch == '\n') break;
+                    _ = self.bump();
+                }
+            } else if (c == '/' and self.peekAt(1) == '*') {
+                // Block comment (the `/* JADE RPS MAPPING FILE … */`
+                // headers Erewhon carries) — skip to `*/`.
+                _ = self.bump(); // /
+                _ = self.bump(); // *
+                while (self.peek()) |ch| {
+                    if (ch == '*' and self.peekAt(1) == '/') {
+                        _ = self.bump(); // *
+                        _ = self.bump(); // /
+                        break;
+                    }
+                    _ = self.bump();
+                }
             } else break;
         }
     }
@@ -90,6 +109,44 @@ pub const Lexer = struct {
             }
             const text = self.src[start..self.pos];
             const v = std.fmt.parseInt(i64, text, 10) catch 0;
+            return .{ .kind = .number, .text = text, .int = v, .line = line };
+        }
+        // Hex literal: #RRGGBB / #80000000-style constants
+        // (SystemColor tables), and #"XX" char codes.
+        if (c == '#') {
+            _ = self.bump(); // #
+            if (self.peek() == '[') {
+                // Binary literal: #[hex pairs with spaces] — the RAW
+                // text (spaces included), Binary-typed constants.
+                _ = self.bump(); // [
+                while (self.peek()) |ch| {
+                    if (ch == ']') break;
+                    _ = self.bump();
+                }
+                if (self.peek() == null) return Error.UnterminatedString;
+                const text = self.src[start..self.pos];
+                _ = self.bump(); // ]
+                return .{ .kind = .string, .text = text, .line = line };
+            }
+            if (self.peek() == '"') {
+                _ = self.bump(); // "
+                const s = self.pos;
+                while (self.peek()) |ch| {
+                    if (ch == '"') break;
+                    _ = self.bump();
+                }
+                if (self.peek() == null) return Error.UnterminatedString;
+                const text = self.src[s..self.pos];
+                _ = self.bump(); // closing "
+                const v = std.fmt.parseInt(i64, std.mem.trim(u8, text, " \t"), 16) catch 0;
+                return .{ .kind = .number, .text = text, .int = v, .line = line };
+            }
+            while (self.peek()) |ch| {
+                if (!std.ascii.isHex(ch)) break;
+                _ = self.bump();
+            }
+            const text = self.src[start..self.pos];
+            const v = std.fmt.parseInt(i64, text[1..], 16) catch 0;
             return .{ .kind = .number, .text = text, .int = v, .line = line };
         }
         switch (c) {
@@ -140,13 +197,20 @@ pub const Lexer = struct {
                 return Error.UnterminatedString;
             },
             '\'' => {
-                _ = self.bump();
-                if (self.pos + 1 < self.src.len and self.src[self.pos + 1] == '\'') {
+                _ = self.bump(); // opening '
+                const s = self.pos;
+                while (self.peek()) |ch| {
+                    if (ch == '\'') break;
                     _ = self.bump();
-                    _ = self.bump();
-                    return .{ .kind = .char, .text = self.src[start + 1 .. self.pos - 1], .line = line };
                 }
-                return Error.UnexpectedChar;
+                if (self.peek() == null) return Error.UnterminatedString;
+                const text = self.src[s..self.pos];
+                _ = self.bump(); // closing '
+                // JADE single-quoted literals: one char is a char
+                // literal, more (or none) is a string ('   ', '').
+                if (text.len == 1)
+                    return .{ .kind = .char, .text = text, .line = line };
+                return .{ .kind = .string, .text = text, .line = line };
             },
             else => {
                 if (std.mem.indexOfScalar(u8, punct_chars, c) != null) {

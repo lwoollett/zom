@@ -48,10 +48,12 @@ pub const Parser = struct {
         self.tok = self.lx.next() catch |e| switch (e) {
             error.UnexpectedChar => {
                 self.err_msg = std.fmt.allocPrint(self.alloc, "{s}:{d}: unexpected character", .{ self.src_name, self.lx.line }) catch "oom";
+                last_error = self.err_msg;
                 return Error.UnexpectedChar;
             },
             error.UnterminatedString => {
                 self.err_msg = std.fmt.allocPrint(self.alloc, "{s}:{d}: unterminated string literal", .{ self.src_name, self.lx.line }) catch "oom";
+                last_error = self.err_msg;
                 return Error.UnterminatedString;
             },
         };
@@ -196,6 +198,19 @@ pub const Parser = struct {
                 }
                 continue;
             }
+            if (c == '/' and self.lx.pos + 1 < self.lx.src.len and self.lx.src[self.lx.pos + 1] == '*') {
+                // Block comment (Erewhon bodies carry them) — same
+                // rule: contents never open literals.
+                self.lx.pos += 2;
+                while (self.lx.pos + 1 < self.lx.src.len and
+                    !(self.lx.src[self.lx.pos] == '*' and self.lx.src[self.lx.pos + 1] == '/'))
+                {
+                    if (self.lx.src[self.lx.pos] == '\n') self.lx.line += 1;
+                    self.lx.pos += 1;
+                }
+                self.lx.pos = @min(self.lx.pos + 2, self.lx.src.len);
+                continue;
+            }
             if (c == '"') {
                 self.lx.pos += 1;
                 while (self.lx.pos < self.lx.src.len and self.lx.src[self.lx.pos] != '"') {
@@ -267,6 +282,20 @@ pub fn parse(alloc: std.mem.Allocator, src_name: []const u8, src: []const u8) Er
         s.parent_schema = (try p.expectIdent()).text;
     }
     if (p.isIdent("completeDefinition")) try p.advance();
+    // Schema-level modifiers (`… completeDefinition, formsManagement = 2;`)
+    // — no mapping effect; absorb `ident [= value]` pairs.
+    while (p.isPunct(',')) {
+        try p.advance();
+        _ = try p.expectIdent();
+        if (p.isPunct('=')) {
+            try p.advance();
+            if (p.tok.kind == .string) {
+                try p.advance();
+            } else {
+                _ = try p.expectNumber();
+            }
+        }
+    }
     try p.expectPunct(';');
 
     var classes: std.ArrayListUnmanaged(ir.Class) = .empty;
@@ -282,6 +311,16 @@ pub fn parse(alloc: std.mem.Allocator, src_name: []const u8, src: []const u8) Er
 
     while (true) {
         try p.skipNoise();
+        // Schema-level documentation blocks (CardSchema's header
+        // docs sit between sections).
+        if (p.tok.kind == .backtick) {
+            try p.advance();
+            continue;
+        }
+        if (p.isIdent("documentationText")) {
+            try p.advance();
+            continue;
+        }
         if (p.tok.kind != .ident) return p.fail("expected section keyword, got {s}", .{tokDesc(p.tok)});
         const sec = p.tok.text;
         try p.advance();
@@ -294,10 +333,27 @@ pub fn parse(alloc: std.mem.Allocator, src_name: []const u8, src: []const u8) Er
         if (std.mem.eql(u8, sec, "importedPackageDefinitions")) {
             try parseImports(&p, alloc, &imports);
         } else if (std.mem.eql(u8, sec, "localeDefinitions")) {
-            _ = try p.expectNumber();
-            s.locale = try p.expectString();
-            _ = try p.expectIdent(); // schemaDefaultLocale
-            try p.expectPunct(';');
+            while (true) {
+                try p.skipNoise();
+                if (p.tok.kind != .number) break;
+                _ = try p.expectNumber();
+                const loc_name = try p.expectString();
+                if (p.isPunct(';')) {
+                    // Bare locale row (`1025 "Arabic (Saudi Arabia)";`).
+                    try p.advance();
+                    continue;
+                }
+                if (p.isIdent("_cloneOf")) {
+                    // Locale clone (`10249 "English (Belize)" _cloneOf 5129;`)
+                    // — the default locale is the schemaDefaultLocale row.
+                    try p.advance();
+                    _ = try p.expectNumber();
+                } else {
+                    _ = try p.expectIdent(); // schemaDefaultLocale
+                    s.locale = loc_name;
+                }
+                try p.expectPunct(';');
+            }
         } else if (std.mem.eql(u8, sec, "translatableStringDefinitions")) {
             _ = try p.expectNumber();
             _ = try p.expectString();
@@ -308,6 +364,17 @@ pub fn parse(alloc: std.mem.Allocator, src_name: []const u8, src: []const u8) Er
             var consts: std.ArrayListUnmanaged(ir.Const) = .empty;
             while (true) {
                 try p.skipNoise();
+                // Category-level documentation blocks — absorbed
+                // like the in-class parseConsts path (checked BEFORE
+                // the section break: a backtick is not an ident).
+                if (p.tok.kind == .backtick) {
+                    try p.advance();
+                    continue;
+                }
+                if (p.isIdent("documentationText")) {
+                    try p.advance();
+                    continue;
+                }
                 if (p.tok.kind != .ident or isSectionKeyword(p.tok.text)) break;
                 if (p.isIdent("categoryDefinition")) {
                     try p.advance();
@@ -317,6 +384,74 @@ pub fn parse(alloc: std.mem.Allocator, src_name: []const u8, src: []const u8) Er
                 try parseOneConst(&p, alloc, &consts);
             }
             s.consts = try consts.toOwnedSlice(alloc);
+        } else if (std.mem.eql(u8, sec, "exportedPackageDefinitions")) {
+            // Package export metadata — `Name ( … )` groups.
+            while (p.tok.kind == .ident and !isSectionKeyword(p.tok.text)) {
+                try p.skipNoise();
+                if (isSectionKeyword(p.tok.text) or p.tok.kind != .ident) break;
+                _ = try p.expectIdent();
+                try p.skipBalancedParens();
+            }
+        } else if (std.mem.eql(u8, sec, "libraryDefinitions")) {
+            // External library names ("cnldap"; …) — skipped.
+            while (p.tok.kind == .string) {
+                try p.advance();
+                try p.expectPunct(';');
+            }
+        } else if (std.mem.eql(u8, sec, "localeFormatDefinitions")) {
+            // Date/number format constructors (`CnCCYYMMDD:
+            // DateFormat(true, …);`) — presentation-layer, skipped.
+            while (p.tok.kind == .ident and !isSectionKeyword(p.tok.text)) {
+                try p.skipNoise();
+                if (isSectionKeyword(p.tok.text) or p.tok.kind != .ident) break;
+                _ = try p.expectIdent();
+                try p.expectPunct(':');
+                _ = try p.expectIdent();
+                try p.skipBalancedParens();
+                try p.expectPunct(';');
+            }
+        } else if (std.mem.eql(u8, sec, "externalFunctionDefinitions")) {
+            // External C functions (`cnCopyToClipboard(…) is "…" in
+            // "karma" …;`) — native bindings, skipped.
+            while (p.tok.kind == .ident and !isSectionKeyword(p.tok.text)) {
+                try p.skipNoise();
+                if (isSectionKeyword(p.tok.text) or p.tok.kind != .ident) break;
+                _ = try p.expectIdent();
+                try p.skipBalancedParens();
+                try p.skipToSemi();
+            }
+        } else if (std.mem.eql(u8, sec, "_exposedListDefinitions")) {
+            // Language-exposure metadata groups — skipped.
+            while (p.tok.kind == .ident and !isSectionKeyword(p.tok.text)) {
+                try p.skipNoise();
+                if (isSectionKeyword(p.tok.text) or p.tok.kind != .ident) break;
+                _ = try p.expectIdent();
+                while (!p.isPunct('(')) {
+                    // Modifier pairs (`version=0, registryId="…"`).
+                    try p.advance();
+                }
+                try p.skipBalancedParens();
+            }
+        } else if (std.mem.eql(u8, sec, "schemaViewDefinitions")) {
+            // Schema-browser view lists (`Name ( Class; Class; … )`)
+            // — tooling metadata, skipped.
+            while (p.tok.kind == .ident and !isSectionKeyword(p.tok.text)) {
+                try p.skipNoise();
+                if (isSectionKeyword(p.tok.text) or p.tok.kind != .ident) break;
+                _ = try p.expectIdent();
+                try p.skipBalancedParens();
+            }
+        } else if (std.mem.eql(u8, sec, "externalFunctionSources")) {
+            // External-function bodies (`name { body }`) — native
+            // code, skipped verbatim (string/brace aware). Entered
+            // with tok = first name; the lexer sits just past it, so
+            // readBody finds the `{` directly; advance() resyncs tok
+            // to the next entry name or section keyword.
+            while (true) {
+                if (p.tok.kind != .ident or isSectionKeyword(p.tok.text)) break;
+                _ = try p.readBody();
+                p.advance() catch break;
+            }
         } else if (std.mem.eql(u8, sec, "typeHeaders")) {
             try parseTypeHeaders(&p, alloc, &classes, &by_name);
         } else if (std.mem.eql(u8, sec, "interfaceDefs")) {
@@ -397,6 +532,32 @@ fn parseTypeHeaders(p: *Parser, alloc: std.mem.Allocator, classes: *std.ArrayLis
             {
                 // transient-family flags; the base `transient` flag is
                 // what the mapping layer reads.
+            } else if (std.mem.eql(u8, mod, "webService")) {
+                // SOAP-exposed classes (Erewhon's HTTP_DTO* family) —
+                // consumed by JADE's web-service layer.
+            } else if (std.mem.eql(u8, mod, "wsdlName")) {
+                try p.expectPunct('=');
+                _ = try p.expectString();
+            } else if (std.mem.eql(u8, mod, "maxLogicalBlockSize") or std.mem.eql(u8, mod, "blockSize")) {
+                try p.expectPunct('=');
+                _ = try p.expectNumber();
+            } else if (std.mem.eql(u8, mod, "subschemaHidden")) {
+                // Schema-browser visibility flag.
+            } else if (std.mem.eql(u8, mod, "protected")) {
+                // Visibility-only flag.
+            } else if (std.mem.eql(u8, mod, "objectVolatility")) {
+                try p.expectPunct('=');
+                _ = try p.expectString();
+            } else if (std.mem.eql(u8, mod, "memberTypeWSDLName")) {
+                try p.expectPunct('=');
+                _ = try p.expectString();
+            } else if (std.mem.eql(u8, mod, "number") or std.mem.eql(u8, mod, "highestOrdinal") or
+                std.mem.eql(u8, mod, "highestSubId"))
+            {
+                // JADE class-number/ordinal bookkeeping — no mapping
+                // effect.
+                try p.expectPunct('=');
+                _ = try p.expectNumber();
             } else {
                 return p.fail("unknown typeHeaders modifier '{s}' on '{s}'", .{ mod, c.name });
             }
@@ -410,10 +571,13 @@ fn parseTypeHeaders(p: *Parser, alloc: std.mem.Allocator, classes: *std.ArrayLis
 
 fn isSectionKeyword(name: []const u8) bool {
     const keywords = [_][]const u8{
-        "importedPackageDefinitions", "localeDefinitions",    "translatableStringDefinitions",
-        "typeHeaders",                "interfaceDefs",        "membershipDefinitions",
-        "typeDefinitions",            "memberKeyDefinitions", "inverseDefinitions",
-        "databaseDefinitions",        "typeSources",
+        "importedPackageDefinitions",  "localeDefinitions",       "translatableStringDefinitions",
+        "constantDefinitions",         "typeHeaders",             "interfaceDefs",
+        "membershipDefinitions",       "typeDefinitions",         "memberKeyDefinitions",
+        "inverseDefinitions",          "databaseDefinitions",     "typeSources",
+        "localeFormatDefinitions",     "libraryDefinitions",      "exportedPackageDefinitions",
+        "externalFunctionDefinitions", "_exposedListDefinitions", "schemaViewDefinitions",
+        "externalFunctionSources",
     };
     for (keywords) |k| {
         if (std.mem.eql(u8, name, k)) return true;
@@ -462,8 +626,44 @@ fn parseInterfaceDefs(p: *Parser, interfaces: *std.ArrayListUnmanaged(ir.Interfa
         try p.skipNoise();
         if (isSectionKeyword(p.tok.text) or p.tok.kind != .ident) break;
         var ifc = ir.Interface{ .name = (try p.expectIdent()).text };
+        // Interface modifiers (`DocumentInterface number = 1292 (…)`)
+        // — ordinal bookkeeping, no mapping effect.
+        while (p.tok.kind == .ident and !p.isPunct('(')) {
+            try p.advance();
+            if (p.isPunct('=')) {
+                try p.advance();
+                if (p.tok.kind == .string) {
+                    try p.advance();
+                } else {
+                    _ = try p.expectNumber();
+                }
+            }
+        }
         try p.expectPunct('(');
         while (!p.isPunct(')')) {
+            // Documentation blocks inside interface bodies.
+            if (p.tok.kind == .backtick) {
+                try p.advance();
+                continue;
+            }
+            if (p.isIdent("documentationText")) {
+                try p.advance();
+                continue;
+            }
+            if (p.isIdent("setModifiedTimeStamp")) {
+                try p.skipToSemi();
+                continue;
+            }
+            if (p.isIdent("jadeMethodDefinitions")) {
+                // Interfaces may declare methods (SelfDocumentor's
+                // DocumentInterface) — consumed by implementors.
+                try p.advance();
+                while (!p.isPunct(')')) {
+                    if (p.tok.kind == .ident and isSectionKeyword(p.tok.text)) break;
+                    try p.skipToSemi();
+                }
+                continue;
+            }
             const kw = (try p.expectIdent()).text;
             if (std.mem.eql(u8, kw, "subInterfaceOf")) {
                 ifc.parent = (try p.expectIdent()).text;
@@ -490,6 +690,12 @@ fn parseMemberships(p: *Parser, alloc: std.mem.Allocator, classes: *std.ArrayLis
         if (!p.isIdent("of")) return p.fail("expected 'of' in membershipDefinitions", .{});
         try p.advance();
         const elem = (try p.expectIdent()).text;
+        // Sized element memberships (`… of String [128];`).
+        if (p.isPunct('[')) {
+            try p.advance();
+            _ = try p.expectNumber();
+            try p.expectPunct(']');
+        }
         try p.expectPunct(';');
         const c = try classAt(classes, by_name, alloc, coll);
         c.elem_class = elem;
@@ -509,14 +715,27 @@ fn parseMemberKeys(p: *Parser, alloc: std.mem.Allocator, classes: *std.ArrayList
             try p.skipNoise();
             if (p.isPunct(')')) break;
             const field = (try p.expectIdent()).text;
-            // Optional type spelling (`name Latin1;`) and/or sort
-            // direction (`rank descending;` — key expressions).
-            if (p.tok.kind == .ident and !p.isIdent("ascending") and !p.isIdent("descending")) {
+            // Qualified key path (`myItemCategory.name;`) — the dotted
+            // text; resolvable fields resolve, paths skip at load.
+            var full_field = field;
+            if (p.isPunct('.')) {
+                var acc: std.ArrayListUnmanaged(u8) = .empty;
+                try acc.appendSlice(p.alloc, field);
+                while (p.isPunct('.')) {
+                    try p.advance();
+                    try acc.append(p.alloc, '.');
+                    try acc.appendSlice(p.alloc, (try p.expectIdent()).text);
+                }
+                full_field = acc.items;
+            }
+            // Optional type spellings (`name Latin1;`, `prefix
+            // caseInsensitive Latin1;`) and/or sort direction.
+            while (p.tok.kind == .ident and !p.isIdent("ascending") and !p.isIdent("descending")) {
                 try p.advance();
             }
             if (p.isIdent("ascending") or p.isIdent("descending")) try p.advance();
             try p.expectPunct(';');
-            try fields.append(alloc, field);
+            try fields.append(alloc, full_field);
         }
         try p.expectPunct(')');
         const c = try classAt(classes, by_name, alloc, name);
@@ -624,6 +843,39 @@ fn parseTypeDefinitions(p: *Parser, alloc: std.mem.Allocator, classes: *std.Arra
             } else if (std.mem.eql(u8, p.tok.text, "documentationText")) {
                 try p.advance();
                 // handled by the backtick branch on the next loop pass
+            } else if (std.mem.eql(u8, p.tok.text, "webServicesClassProperties")) {
+                // SOAP exposure config (Erewhon's JadeWebService): a
+                // `key = value;` group — consumed by JADE's web-service
+                // layer, no mapping effect.
+                try p.advance();
+                try p.skipBalancedParens();
+            } else if (std.mem.eql(u8, p.tok.text, "eventMethodMappings")) {
+                // GUI event wiring (`load = load of Form;`) — the
+                // widget layer's concern.
+                try p.advance();
+                while (!p.atSubsectionEnd()) {
+                    try p.skipToSemi();
+                }
+            } else if (std.mem.eql(u8, p.tok.text, "webServicesMethodDefinitions")) {
+                // SOAP-exposed method declarations (with INTERLEAVED
+                // webServicesMethodProperties groups) — the web-service
+                // layer's concern. NOTE: webServicesMethodProperties is
+                // itself a subsection keyword, so the loop guard checks
+                // it BEFORE the subsection terminator.
+                try p.advance();
+                while (p.tok.kind == .ident) {
+                    if (p.isIdent("webServicesMethodProperties")) {
+                        try p.advance();
+                        try p.skipBalancedParens();
+                        continue;
+                    }
+                    if (isSubsectionKeyword(p.tok.text)) break;
+                    try p.skipToSemi();
+                }
+            } else if (std.mem.eql(u8, p.tok.text, "webServicesMethodProperties")) {
+                // Standalone SOAP method properties group.
+                try p.advance();
+                try p.skipBalancedParens();
             } else {
                 return p.fail("unknown subsection '{s}' in class '{s}'", .{ p.tok.text, name_tok.text });
             }
@@ -714,6 +966,30 @@ fn parseAttrs(p: *Parser, alloc: std.mem.Allocator, attrs: *std.ArrayListUnmanag
                 a.virtual_ = true;
             } else if (std.mem.eql(u8, flag, "keepLatest")) {
                 // load-factor-adjacent modifier; no mapping effect
+            } else if (std.mem.eql(u8, flag, "number") or std.mem.eql(u8, flag, "ordinal") or
+                std.mem.eql(u8, flag, "subId") or std.mem.eql(u8, flag, "highestSubId"))
+            {
+                // JADE property ordinal bookkeeping — no mapping effect.
+                try p.expectPunct('=');
+                _ = try p.expectNumber();
+            } else if (std.mem.eql(u8, flag, "required")) {
+                // SOAP request-shape flag on DTO attributes.
+            } else if (std.mem.eql(u8, flag, "subId") or std.mem.eql(u8, flag, "highestSubId")) {
+                try p.expectPunct('=');
+                _ = try p.expectNumber();
+            } else if (std.mem.eql(u8, flag, "webService")) {
+                // SOAP-exposed attribute (Erewhon's HTTP_DTO* family).
+            } else if (std.mem.eql(u8, flag, "subschemaHidden")) {
+                // Schema-browser visibility flag.
+            } else if (std.mem.eql(u8, flag, "wsdlName")) {
+                try p.expectPunct('=');
+                _ = try p.expectString();
+            } else if (std.mem.eql(u8, flag, "_xmlType") or std.mem.eql(u8, flag, "_xmlName") or
+                std.mem.eql(u8, flag, "_xmlNamespace"))
+            {
+                // SOAP XML bookkeeping on DTO attributes.
+                try p.expectPunct('=');
+                _ = try p.expectString();
             } else {
                 return p.fail("unknown attribute modifier '{s}' on '{s}'", .{ flag, a.name });
             }
@@ -743,6 +1019,13 @@ fn parseRefs(p: *Parser, alloc: std.mem.Allocator, refs: *std.ArrayListUnmanaged
         var r = ir.Ref{ .name = (try p.expectIdent()).text, .target = "" };
         try p.expectPunct(':');
         r.target = (try p.expectIdent()).text;
+        // Qualified target (imported package): `DocumentorPackage::DocumentHub`
+        // — the local (last) segment resolves.
+        if (p.isPunct(':')) {
+            try p.advance();
+            try p.expectPunct(':');
+            r.target = (try p.expectIdent()).text;
+        }
         if (p.isIdent("where")) {
             try p.advance();
             r.where_class = (try p.expectIdent()).text;
@@ -762,6 +1045,19 @@ fn parseRefs(p: *Parser, alloc: std.mem.Allocator, refs: *std.ArrayListUnmanaged
                 r.protected = true;
             } else if (std.mem.eql(u8, flag, "readonly")) {
                 r.readonly = true;
+            } else if (std.mem.eql(u8, flag, "required") or std.mem.eql(u8, flag, "subschemaHidden")) {
+                // SOAP request-shape flag on DTO references.
+            } else if (std.mem.eql(u8, flag, "xmlNillable") or std.mem.eql(u8, flag, "webService")) {
+                // SOAP shape flags on DTO references.
+            } else if (std.mem.eql(u8, flag, "wsdlName")) {
+                try p.expectPunct('=');
+                _ = try p.expectString();
+            } else if (std.mem.eql(u8, flag, "number") or std.mem.eql(u8, flag, "ordinal") or
+                std.mem.eql(u8, flag, "subId") or std.mem.eql(u8, flag, "highestSubId"))
+            {
+                // JADE property ordinal bookkeeping — no mapping effect.
+                try p.expectPunct('=');
+                _ = try p.expectNumber();
             } else {
                 return p.fail("unknown reference modifier '{s}' on '{s}'", .{ flag, r.name });
             }
@@ -772,7 +1068,10 @@ fn parseRefs(p: *Parser, alloc: std.mem.Allocator, refs: *std.ArrayListUnmanaged
     }
 }
 
-/// One `name : Type = value ;` constant (handles negative ints).
+/// One `name : Type = value ;` constant. Values: strings ("…",
+/// '…', backtick), ints (decimal, #-hex), booleans (true/false →
+/// 1/0), decimals (`0.00` → raw text), chars, and binary literals
+/// (`#[hex…] & #[hex…]` → the raw text, Binary-typed).
 fn parseOneConst(p: *Parser, alloc: std.mem.Allocator, consts: *std.ArrayListUnmanaged(ir.Const)) Error!void {
     var c = ir.Const{ .name = (try p.expectIdent()).text, .jade_type = "", .value = .{ .int = 0 } };
     try p.expectPunct(':');
@@ -783,16 +1082,227 @@ fn parseOneConst(p: *Parser, alloc: std.mem.Allocator, consts: *std.ArrayListUnm
         c.value = .{ .int = -try p.expectNumber() };
     } else switch (p.tok.kind) {
         .string => c.value = .{ .string = try p.expectString() },
-        .number => c.value = .{ .int = try p.expectNumber() },
+        .backtick => {
+            const t = p.tok.text;
+            try p.advance();
+            c.value = .{ .string = t };
+        },
+        .number => {
+            const n_text = p.tok.text;
+            const n_int = try p.expectNumber();
+            if (p.isPunct('.')) {
+                // Decimal literal (`0.00`) — the raw text, the
+                // scale is a per-field convention. A NON-number after
+                // the dot is a cast (`179.Character`): the value keeps
+                // the raw text for the expression tail.
+                try p.advance();
+                if (p.tok.kind == .number) {
+                    const frac = try p.expectNumber();
+                    c.value = .{ .string = try std.fmt.allocPrint(alloc, "{s}.{d}", .{ n_text, frac }) };
+                } else {
+                    c.value = .{ .string = try std.fmt.allocPrint(alloc, "{s} .", .{n_text}) };
+                }
+            } else if (n_text.len > 0 and n_text[0] == '#') {
+                // Hex constant (#80000000) — the parsed value.
+                c.value = .{ .int = n_int };
+            } else {
+                c.value = .{ .int = n_int };
+            }
+        },
         .char => {
             const ch = p.tok.text;
             try p.advance();
             c.value = .{ .char = if (ch.len > 0) ch[0] else 0 };
         },
+        .ident => {
+            // Boolean literals, null, and SYMBOLIC references — a
+            // bare ident is the first token of a constant expression
+            // (`Erewhon_Event_BaseEvent + 3`), resolved by consumers
+            // that can see sibling constants.
+            if (p.isIdent("true")) {
+                try p.advance();
+                c.value = .{ .int = 1 };
+            } else if (p.isIdent("false")) {
+                try p.advance();
+                c.value = .{ .int = 0 };
+            } else if (p.isIdent("null")) {
+                try p.advance();
+                c.value = .{ .int = 0 };
+            } else {
+                c.value = .{ .string = p.tok.text };
+                try p.advance();
+            }
+        },
         else => return p.fail("bad constant value for '{s}'", .{c.name}),
+    }
+    // Value tail: `&`-joined binary literals, or a constant
+    // expression (`Erewhon_Event_BaseEvent + 3`, `231 + 231 * 256`).
+    if (p.isPunct('&')) {
+        var joined: std.ArrayListUnmanaged(u8) = .empty;
+        switch (c.value) {
+            .string => |sv| try joined.appendSlice(alloc, sv),
+            .int => |iv| {
+                const s = try std.fmt.allocPrint(alloc, "{d}", .{iv});
+                try joined.appendSlice(alloc, s);
+            },
+            .char => |cv| try joined.append(alloc, cv),
+        }
+        while (p.isPunct('&')) {
+            try p.advance();
+            try joined.appendSlice(alloc, " & ");
+            switch (p.tok.kind) {
+                .number => {
+                    try joined.appendSlice(alloc, p.tok.text);
+                    try p.advance();
+                },
+                .string => {
+                    try joined.appendSlice(alloc, p.tok.text);
+                    try p.advance();
+                },
+                .ident => {
+                    // Symbolic reference (`… & Charset_ISO_8859_1_only`) —
+                    // resolved by consumers that see sibling constants.
+                    try joined.appendSlice(alloc, p.tok.text);
+                    try p.advance();
+                },
+                else => return p.fail("bad binary literal continuation for '{s}'", .{c.name}),
+            }
+        }
+        c.value = .{ .string = joined.items };
+    } else if (!p.isPunct(';')) {
+        // Constant expression: tokens to `;`. Pure numeric arithmetic
+        // folds to the value; symbolic references keep the raw text
+        // (resolved by consumers that can see sibling constants).
+        var toks_txt: std.ArrayListUnmanaged([]const u8) = .empty;
+        var numeric = switch (c.value) {
+            .int => true,
+            else => false,
+        };
+        const primary_text = switch (c.value) {
+            .string => |sv| sv,
+            .int => |iv| try std.fmt.allocPrint(alloc, "{d}", .{iv}),
+            .char => |cv| try std.fmt.allocPrint(alloc, "{d}", .{cv}),
+        };
+        try toks_txt.append(alloc, primary_text);
+        while (!p.isPunct(';')) {
+            // Trailing constant modifiers (`400 number = 1002;`) —
+            // ordinal bookkeeping, absorbed.
+            if (p.tok.kind == .ident and
+                (std.mem.eql(u8, p.tok.text, "number") or std.mem.eql(u8, p.tok.text, "ordinal") or
+                    std.mem.eql(u8, p.tok.text, "subId")))
+            {
+                try p.advance();
+                try p.expectPunct('=');
+                _ = try p.expectNumber();
+                continue;
+            }
+            switch (p.tok.kind) {
+                .number => {
+                    try toks_txt.append(alloc, p.tok.text);
+                    try p.advance();
+                },
+                .ident => {
+                    numeric = false;
+                    try toks_txt.append(alloc, p.tok.text);
+                    try p.advance();
+                },
+                .punct => {
+                    const pc = p.tok.punct;
+                    if (pc != '+' and pc != '-' and pc != '*' and pc != '/' and pc != '(' and pc != ')' and pc != '.')
+                        return p.fail("bad constant expression for '{s}'", .{c.name});
+                    // `.` = a numeric cast tail (179.Character) —
+                    // symbolic, never folded.
+                    if (pc == '.') numeric = false;
+                    try toks_txt.append(alloc, try std.fmt.allocPrint(alloc, "{c}", .{pc}));
+                    try p.advance();
+                },
+                else => return p.fail("bad constant expression for '{s}'", .{c.name}),
+            }
+        }
+        if (numeric) {
+            if (foldConstExpr(toks_txt.items)) |v| {
+                c.value = .{ .int = v };
+            } else {
+                numeric = false;
+            }
+        }
+        if (!numeric) {
+            var raw: std.ArrayListUnmanaged(u8) = .empty;
+            for (toks_txt.items, 0..) |t, ti| {
+                if (ti > 0) try raw.append(alloc, ' ');
+                try raw.appendSlice(alloc, t);
+            }
+            c.value = .{ .string = raw.items };
+        }
+    }
+    // Trailing constant modifiers (`… number = 1001;`) — ordinal
+    // bookkeeping, absorbed (after binary literals too).
+    while (p.tok.kind == .ident and
+        (std.mem.eql(u8, p.tok.text, "number") or std.mem.eql(u8, p.tok.text, "ordinal") or
+            std.mem.eql(u8, p.tok.text, "subId")))
+    {
+        try p.advance();
+        try p.expectPunct('=');
+        _ = try p.expectNumber();
     }
     try p.expectPunct(';');
     try consts.append(alloc, c);
+}
+
+/// Fold a pure-numeric constant expression (numbers, + - * /,
+/// parens; precedence climbing). Returns null when any token is not
+/// numeric/known.
+fn foldConstExpr(toks: []const []const u8) ?i64 {
+    var i: usize = 0;
+    const v = foldExpr(toks, &i, 0) orelse return null;
+    if (i != toks.len) return null;
+    return v;
+}
+
+fn foldExpr(toks: []const []const u8, i: *usize, min_prec: u8) ?i64 {
+    var lhs: i64 = undefined;
+    if (i.* < toks.len and std.mem.eql(u8, toks[i.*], "-")) {
+        i.* += 1;
+        lhs = -(foldExpr(toks, i, 9) orelse return null);
+    } else if (i.* < toks.len and std.mem.eql(u8, toks[i.*], "(")) {
+        i.* += 1;
+        lhs = foldExpr(toks, i, 0) orelse return null;
+        if (i.* >= toks.len or !std.mem.eql(u8, toks[i.*], ")")) return null;
+        i.* += 1;
+    } else {
+        if (i.* >= toks.len) return null;
+        lhs = std.fmt.parseInt(i64, toks[i.*], 10) catch return null;
+        i.* += 1;
+    }
+    while (i.* < toks.len) {
+        const op = toks[i.*];
+        var prec: u8 = 0;
+        if (std.mem.eql(u8, op, "+")) {
+            prec = 1;
+        } else if (std.mem.eql(u8, op, "-")) {
+            prec = 1;
+        } else if (std.mem.eql(u8, op, "*")) {
+            prec = 2;
+        } else if (std.mem.eql(u8, op, "/")) {
+            prec = 2;
+        } else {
+            return null;
+        }
+        if (prec < min_prec) break;
+        i.* += 1;
+        const rhs = foldExpr(toks, i, prec + 1) orelse return null;
+        if (op[0] == '+') {
+            lhs += rhs;
+        } else if (op[0] == '-') {
+            lhs -= rhs;
+        } else if (op[0] == '*') {
+            lhs *= rhs;
+        } else {
+            if (rhs == 0) return null;
+            lhs = @divTrunc(lhs, rhs);
+        }
+    }
+    return lhs;
 }
 
 fn parseConsts(p: *Parser, alloc: std.mem.Allocator, consts: *std.ArrayListUnmanaged(ir.Const), doc: *std.ArrayListUnmanaged(u8)) Error!void {
@@ -883,10 +1393,19 @@ fn parseMethods(p: *Parser, alloc: std.mem.Allocator, methods: *std.ArrayListUnm
             } else if (std.mem.eql(u8, flag, "protected") or std.mem.eql(u8, flag, "readonly") or
                 std.mem.eql(u8, flag, "final") or std.mem.eql(u8, flag, "separate") or
                 std.mem.eql(u8, flag, "abstract") or std.mem.eql(u8, flag, "initialise") or
-                std.mem.eql(u8, flag, "subscriberCanUpdate") or std.mem.eql(u8, flag, "bpelNeutral"))
+                std.mem.eql(u8, flag, "subschemaHidden") or
+                std.mem.eql(u8, flag, "subscriberCanUpdate") or std.mem.eql(u8, flag, "bpelNeutral") or
+                std.mem.eql(u8, flag, "unitTestBefore") or std.mem.eql(u8, flag, "unitTestAfter") or
+                std.mem.eql(u8, flag, "unitTestBeforeClass") or std.mem.eql(u8, flag, "unitTest") or
+                std.mem.eql(u8, flag, "unitTestAfterClass") or
+                std.mem.eql(u8, flag, "clientExecution") or std.mem.eql(u8, flag, "serverExecution"))
             {
                 // visibility/finality flags: recorded nowhere, mapped to
                 // engine-enforced conventions (documented divergence)
+            } else if (std.mem.eql(u8, flag, "number")) {
+                // Method ordinal bookkeeping — no mapping effect.
+                try p.expectPunct('=');
+                _ = try p.expectNumber();
             } else {
                 return p.fail("unknown method modifier '{s}' on '{s}'", .{ flag, m.name });
             }
@@ -899,8 +1418,22 @@ fn parseMethods(p: *Parser, alloc: std.mem.Allocator, methods: *std.ArrayListUnm
 
 fn parseExternalMethods(p: *Parser, alloc: std.mem.Allocator, methods: *std.ArrayListUnmanaged(ir.Method)) Error!void {
     while (!p.atSubsectionEnd()) {
+        // Documentation blocks between entries.
+        if (p.tok.kind == .backtick) {
+            try p.advance();
+            continue;
+        }
+        if (p.isIdent("documentationText")) {
+            try p.advance();
+            continue;
+        }
         var m = ir.Method{ .name = (try p.expectIdent()).text };
         m.params = try parseParams(p, alloc);
+        // Optional return type (`…: Binary is "…" in "…"`).
+        if (p.isPunct(':')) {
+            try p.advance();
+            m.ret = (try p.expectIdent()).text;
+        }
         if (!p.isIdent("is")) return p.fail("expected 'is' in externalMethodDefinitions '{s}'", .{m.name});
         try p.advance();
         m.external_name = try p.expectString();
@@ -912,8 +1445,15 @@ fn parseExternalMethods(p: *Parser, alloc: std.mem.Allocator, methods: *std.Arra
             const flag = (try p.expectIdent()).text;
             if (std.mem.eql(u8, flag, "typeMethod")) {
                 m.type_method = true;
-            } else if (std.mem.eql(u8, flag, "protected")) {
-                // visibility only
+            } else if (std.mem.eql(u8, flag, "protected") or std.mem.eql(u8, flag, "updating") or
+                std.mem.eql(u8, flag, "presentationClientExecution") or
+                std.mem.eql(u8, flag, "clientExecution") or std.mem.eql(u8, flag, "serverExecution"))
+            {
+                // visibility/exec-location only
+            } else if (std.mem.eql(u8, flag, "number")) {
+                // Method ordinal bookkeeping — no mapping effect.
+                try p.expectPunct('=');
+                _ = try p.expectNumber();
             } else {
                 return p.fail("unknown external method modifier '{s}'", .{flag});
             }
@@ -946,8 +1486,10 @@ fn isSubsectionKeyword(name: []const u8) bool {
     // consumes the keyword and captures the following backtick block.
     // setModifiedTimeStamp is likewise handled in-loop as noise.
     const keywords = [_][]const u8{
-        "attributeDefinitions",  "referenceDefinitions",      "constantDefinitions",
-        "jadeMethodDefinitions", "externalMethodDefinitions", "implementInterfaces",
+        "attributeDefinitions",        "referenceDefinitions",      "constantDefinitions",
+        "jadeMethodDefinitions",       "externalMethodDefinitions", "implementInterfaces",
+        "webServicesClassProperties",  "eventMethodMappings",       "webServicesMethodDefinitions",
+        "webServicesMethodProperties",
     };
     for (keywords) |k| {
         if (std.mem.eql(u8, name, k)) return true;
@@ -990,7 +1532,9 @@ fn parseTypeSources(
         if (p.peekChar() != '(') return p.fail("expected '(' after '{s}' in typeSources", .{class});
         p.lx.pos += 1;
         const kw = try p.readIdentChars();
-        if (!std.mem.eql(u8, kw, "jadeMethodSources"))
+        // webServicesMethodSources: SOAP-exposed method bodies — the
+        // same `name { body }` shape, carried as ordinary sources.
+        if (!std.mem.eql(u8, kw, "jadeMethodSources") and !std.mem.eql(u8, kw, "webServicesMethodSources"))
             return p.fail("expected 'jadeMethodSources' in '{s}', got '{s}'", .{ class, kw });
         while (true) {
             p.skipWsChars();
