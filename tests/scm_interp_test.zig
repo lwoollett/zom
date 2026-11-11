@@ -1266,3 +1266,55 @@ test "interp: framework File/JadeRegex facsimile + multi-decl vars" {
     const result = try tx.commit();
     try std.testing.expect(result == .committed);
 }
+
+test "interp: REST-surface semantics — compound dict keys, isKindOf, Array add/size, null-compare coercion" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var tdb = try TestDb.init();
+    defer tdb.deinit();
+    const env = try tdb.open(arena);
+    defer env.db.close();
+
+    var session = env.db.session();
+    defer session.deinit();
+    var tx = try session.begin(.read_write);
+    defer tx.deinit();
+
+    const root_class = classIdOf(env.classes, "Root");
+    const root = try tx.createRaw(root_class, 1, "");
+    var host = try zom.scm.interp.Host.init(arena, env.db, &tx, &env.schema, env.classes);
+    host.root_serial = root.serial;
+    host.controller = "ModelController";
+    var interp = zom.scm.interp.Interp{ .arena = arena, .host = &host };
+
+    const widget_class = classIdOf(env.classes, "Widget");
+    const gadget_class = classIdOf(env.classes, "Gadget");
+    const widget = try tx.createRaw(widget_class, 1, "");
+    _ = try interp.runMethod("Widget", "init", widget.serial, &.{
+        .{ .name = "setId", .value = .{ .text = "w1" } },
+        .{ .name = "setKind", .value = .{ .text = "a" } },
+        .{ .name = "setScore", .value = .{ .int = 0 } },
+    });
+    const Label = struct { label: []const u8, active: bool };
+    const gadgets = [_]Label{
+        .{ .label = "aa", .active = true },
+        .{ .label = "bb", .active = false },
+    };
+    for (gadgets) |g| {
+        const created = try tx.createRaw(gadget_class, 1, "");
+        try interpWriteField(arena, &host, created.serial, "label", .{ .text = g.label });
+        try interpWriteField(arena, &host, created.serial, "active", .{ .boolean = g.active });
+        try interpWriteField(arena, &host, created.serial, "myWidget", .{ .ref = widget.serial });
+    }
+
+    // Compound qualified member-key lookup (myWidget.id + label),
+    // isKindOf, null→0 ordering coercion (rank unset), Array
+    // add/size natives.
+    const v = try interp.runMethod("Widget", "restSemantics", widget.serial, &.{});
+    try std.testing.expectEqualStrings("2", v.text);
+
+    const result = try tx.commit();
+    try std.testing.expect(result == .committed);
+}

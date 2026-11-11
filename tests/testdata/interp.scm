@@ -12,10 +12,13 @@ typeHeaders
 	Gadget subclassOf Items;
 	ContentByID subclassOf MemberKeyDictionary loadFactor = 66;
 	Gadgets subclassOf MemberKeyDictionary loadFactor = 66;
+	GadgetKeys subclassOf MemberKeyDictionary loadFactor = 66;
 	Parts subclassOf Array;
+	Array subclassOf Object;
 membershipDefinitions
 	ContentByID of Widget;
 	Gadgets of Gadget;
+	GadgetKeys of Gadget;
 	Parts of Gadget;
 typeDefinitions
 	RootSchemaApp completeDefinition
@@ -46,6 +49,7 @@ typeDefinitions
 	referenceDefinitions
 		myController:                  ModelController   explicitEmbeddedInverse, protected;
 		allGadgets:                    Gadgets   explicitInverse;
+		gadgetsByKey:                  GadgetKeys   explicitInverse;
 		allActive:                     Gadgets  where Gadget::isActive explicitInverse;
 		parts:                         Parts;
 	jadeMethodDefinitions
@@ -57,6 +61,7 @@ typeDefinitions
 		bump(
 			by: Integer) updating;
 		gadgetCount(): Integer;
+		restSemantics(): StringUtf8;
 		countActive(): Integer;
 		labelCount(
 			lbl: StringUtf8): Integer;
@@ -86,6 +91,7 @@ typeDefinitions
 	attributeDefinitions
 		label:                         StringUtf8;
 		active:                        Boolean;
+		rank:                          Integer;
 	referenceDefinitions
 		myWidget:                      Widget   explicitEmbeddedInverse;
 	jadeMethodDefinitions
@@ -101,9 +107,15 @@ memberKeyDefinitions
 	(
 		label;
 	)
+	GadgetKeys completeDefinition
+	(
+		myWidget.id;
+		label;
+	)
 inverseDefinitions
 	contentByID of ModelController automatic peerOf myController of Widget manual;
 	allGadgets of Widget automatic parentOf myWidget of Gadget manual;
+	gadgetsByKey of Widget automatic peerOf myWidget of Gadget manual;
 	allActive of Widget automatic parentOf myWidget of Gadget manual;
 typeSources
 	Widget (
@@ -198,6 +210,31 @@ begin
 		self.score += by;
 		i += 1;
 	endwhile;
+end;
+}
+restSemantics
+{
+restSemantics(): StringUtf8;
+
+vars
+	g : Gadget;
+	gadgetSeq : Parts;
+
+begin
+	g := self.gadgetsByKey[ self.id, "bb" ];
+	if g = null then
+		return "nogadget";
+	endif;
+	if not g.isKindOf( Gadget ) then
+		return "notkind";
+	endif;
+	if g.rank < 0 then
+		return "neg";
+	endif;
+	create gadgetSeq transient;
+	gadgetSeq.add( g );
+	gadgetSeq.add( g );
+	return gadgetSeq.size().String;
 end;
 }
 gadgetCount

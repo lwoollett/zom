@@ -444,6 +444,43 @@ pub const Server = struct {
         .liveUpdate = orbLiveUpdate,
     };
 
+    /// JADE primitive type names (the corpus mirrors some as builtin
+    /// classes — String/Integer objects must never bind as DTO params).
+    fn isScalarTypeName(t: []const u8) bool {
+        const names = [_][]const u8{
+            "String",  "StringUtf8", "Integer",   "Real",      "Boolean",
+            "Decimal", "Date",       "Time",      "TimeStamp", "Timestamp",
+            "Binary",  "Blob",       "Character", "Money",     "PriceType",
+        };
+        for (names) |n| if (std.ascii.eqlIgnoreCase(n, t)) return true;
+        return false;
+    }
+
+    /// JSON-encode a string (quotes, backslash, control chars).
+    fn jsonEscape(arena: std.mem.Allocator, s: []const u8) ![]const u8 {
+        var buf: std.ArrayListUnmanaged(u8) = .empty;
+        try buf.append(arena, '"');
+        for (s) |c| {
+            switch (c) {
+                '"' => try buf.appendSlice(arena, "\\\""),
+                '\\' => try buf.appendSlice(arena, "\\\\"),
+                '\n' => try buf.appendSlice(arena, "\\n"),
+                '\r' => try buf.appendSlice(arena, "\\r"),
+                '\t' => try buf.appendSlice(arena, "\\t"),
+                else => {
+                    if (c < 0x20) {
+                        var hex: [8]u8 = undefined;
+                        try buf.appendSlice(arena, std.fmt.bufPrint(&hex, "\\u{x:0>4}", .{c}) catch unreachable);
+                    } else {
+                        try buf.append(arena, c);
+                    }
+                },
+            }
+        }
+        try buf.append(arena, '"');
+        return buf.items;
+    }
+
     /// JadeRestService dispatch: verb-prefix methods
     /// (getCreateAlbum ← GET /rest/CreateAlbum). Params bind from the
     /// query string + urlencoded body by name; the String return is
@@ -527,7 +564,10 @@ pub const Server = struct {
         var interp = zom.scm.interp.Interp{ .arena = arena, .host = &host };
 
         // Bind params: query string + urlencoded body, by name.
+        // Class-typed params (DTOAgent) bind as a transient object
+        // with the DTO's props set from matching form fields.
         var args: std.ArrayListUnmanaged(zom.scm.interp.Interp.Arg) = .empty;
+        var dto_serials: std.ArrayListUnmanaged(u64) = .empty;
         for (service_method.?.method.params) |p| {
             var val: ?[]const u8 = null;
             var srcs = [_][]const u8{ query, body };
@@ -542,27 +582,105 @@ pub const Server = struct {
                 if (val != null) break;
             }
             if (val) |v| {
-                try args.append(arena, .{ .name = p.name, .value = .{ .text = percentDecode(arena, v) } });
-            } else {
-                try args.append(arena, .{ .name = p.name, .value = .nil });
+                const dv = percentDecode(arena, v);
+                // Type-aware scalar binding: Integer/Boolean params
+                // parse (JADE is typed; the body compares numerically).
+                if (std.ascii.eqlIgnoreCase(p.jade_type, "Integer")) {
+                    const n = std.fmt.parseInt(i64, std.mem.trim(u8, dv, " \t"), 10) catch 0;
+                    try args.append(arena, .{ .name = p.name, .value = .{ .int = n } });
+                } else if (std.ascii.eqlIgnoreCase(p.jade_type, "Boolean")) {
+                    try args.append(arena, .{ .name = p.name, .value = .{ .boolean = std.mem.eql(u8, dv, "true") } });
+                } else {
+                    try args.append(arena, .{ .name = p.name, .value = .{ .text = dv } });
+                }
+                continue;
             }
+            // DTO-typed param: transient instance, props from form
+            // fields by prop name. JADE scalar type names (mirrored
+            // as builtin classes in the corpus) must NOT become
+            // objects — they bind as text above or stay nil.
+            const scalar_type = isScalarTypeName(p.jade_type);
+            if (!scalar_type) {
+                if (self.by_name.get(p.jade_type)) |dto_cid| {
+                    const dto = try tx.createRaw(dto_cid, 1, "");
+                    try dto_serials.append(arena, dto.serial);
+                    for (self.classes) |*desc| {
+                        if (desc.class_id != dto_cid) continue;
+                        for (desc.properties) |prop| {
+                            var pval: ?[]const u8 = null;
+                            for (&srcs) |src| {
+                                var it = std.mem.splitScalar(u8, src, '&');
+                                while (it.next()) |pair| {
+                                    const eq = std.mem.indexOfScalar(u8, pair, '=') orelse continue;
+                                    if (!std.ascii.eqlIgnoreCase(pair[0..eq], prop.name)) continue;
+                                    pval = pair[eq + 1 ..];
+                                    break;
+                                }
+                                if (pval != null) break;
+                            }
+                            if (pval) |pv| {
+                                interp.writeField(dto.serial, prop.name, .{ .text = percentDecode(arena, pv) }) catch {};
+                            }
+                        }
+                        break;
+                    }
+                    try args.append(arena, .{ .name = p.name, .value = .{ .ref = dto.serial } });
+                    continue;
+                }
+            }
+            try args.append(arena, .{ .name = p.name, .value = .nil });
         }
 
+        if (std.c.getenv("ZOM_DEBUG_REST") != null) {
+            for (args.items) |a| std.debug.print("[rest-arg {s}={s}]\n", .{ a.name, switch (a.value) {
+                .text => |t| t,
+                .int => "INT",
+                .ref => "REF",
+                else => "?",
+            } });
+        }
         const result = interp.runMethod(service_cls.?.name, service_method.?.method.name, svc_obj.serial, args.items) catch {
             const msg = interp.err orelse "rest method failed";
             const body_out = try std.fmt.allocPrint(arena, "{s}", .{msg});
+            // Error path leaks too: kill the service object + DTO
+            // params before responding (staged rows die at rollback).
+            tx.abort();
             return respond(conn, 500, "text/plain", body_out, null);
         };
-        const r = tx.commit() catch {
-            return respond(conn, 500, "text/plain", "commit failed", null);
-        };
-        _ = r;
+        // Serialize BEFORE commit: DTO returns read transient
+        // object state through the still-open transaction.
+        var content_type: []const u8 = "text/plain";
         const out: []const u8 = switch (result) {
             .text => |t| t,
             .int => |v| try std.fmt.allocPrint(arena, "{d}", .{v}),
             .nil => "",
+            .ref => |s| blk: {
+                content_type = "application/json";
+                break :blk try self.serializeDto(arena, &interp, s, 0);
+            },
             else => "",
         };
+        const status: u16 = interp.rest_status;
+        // Request-scoped cleanup: the service object, DTO params, and
+        // the returned DTO graph die with the request (transient in
+        // JADE) — delete them before commit or every REST call
+        // pollutes the db. Only DTO-prefixed classes in the result
+        // graph — a durable object returned by a body stays put.
+        var garbage: std.ArrayListUnmanaged(u64) = .empty;
+        if (result == .ref) {
+            try self.collectDtoGraph(arena, &interp, result.ref, &garbage, 0);
+        }
+        try garbage.append(arena, svc_obj.serial);
+        for (dto_serials.items) |s| try garbage.append(arena, s);
+        for (garbage.items) |s| {
+            const cname = interp.classNameOf(s) catch continue;
+            if (!std.mem.startsWith(u8, cname, "DTO") and s != svc_obj.serial) continue;
+            tx.deleteBySerial(s) catch {};
+        }
+        const r = tx.commit() catch {
+            return respond(conn, 500, "text/plain", "commit failed", null);
+        };
+        _ = r;
         // Extra headers from addResponseHeaderField.
         var extra: [16][2][]const u8 = undefined;
         var nextra: usize = 0;
@@ -571,7 +689,108 @@ pub const Server = struct {
             extra[nextra] = h;
             nextra += 1;
         }
-        return respondWithHeaders(conn, 200, "text/plain", out, extra[0..nextra]);
+        return respondWithHeaders(conn, status, content_type, out, extra[0..nextra]);
+    }
+
+    /// Collect the returned DTO graph (array members + nested ref
+    /// props) for request-scoped cleanup.
+    fn collectDtoGraph(
+        self: *Server,
+        arena: std.mem.Allocator,
+        interp: *zom.scm.interp.Interp,
+        serial: u64,
+        out: *std.ArrayListUnmanaged(u64),
+        depth: usize,
+    ) !void {
+        if (depth > 6) return;
+        try out.append(arena, serial);
+        if (interp.array_members.get(serial)) |ms| {
+            for (ms.items) |m| try self.collectDtoGraph(arena, interp, m, out, depth + 1);
+            return;
+        }
+        const cname = interp.classNameOf(serial) catch return;
+        for (self.classes) |*desc| {
+            if (!std.mem.eql(u8, desc.name, cname)) continue;
+            for (desc.properties) |p| {
+                const v = interp.readField(serial, p.name) catch continue;
+                if (v == .ref) try self.collectDtoGraph(arena, interp, v.ref, out, depth + 1);
+            }
+            break;
+        }
+    }
+
+    /// True when the object's schema class chain roots in an
+    /// ObjectArray (JADE Array) — serializes as a JSON array even
+    /// when empty.
+    fn isArrayClass(self: *Server, cname: []const u8) bool {
+        var rc = self.schemaClass(cname);
+        var hops: usize = 0;
+        while (rc != null and hops < 128) : (hops += 1) {
+            if (std.mem.eql(u8, rc.?.name, "ObjectArray") or
+                std.mem.eql(u8, rc.?.name, "Array") or
+                std.mem.endsWith(u8, rc.?.name, "ObjArray")) return true;
+            if (rc.?.parent.len == 0 or std.mem.eql(u8, rc.?.parent, "?")) break;
+            rc = self.schemaClass(rc.?.parent);
+        }
+        return false;
+    }
+
+    /// Serialize a DTO return: ObjectArray refs become JSON arrays
+    /// (membership from the interpreter's Array map), plain objects
+    /// serialize their registered properties. Refs nest up to depth 4.
+    fn serializeDto(
+        self: *Server,
+        arena: std.mem.Allocator,
+        interp: *zom.scm.interp.Interp,
+        serial: u64,
+        depth: usize,
+    ) ![]const u8 {
+        if (depth > 4) return "null";
+        var buf: std.ArrayListUnmanaged(u8) = .empty;
+        const cname0 = interp.classNameOf(serial) catch "?";
+        const is_arr = self.isArrayClass(cname0);
+        if (is_arr or interp.array_members.get(serial) != null) {
+            const members: std.ArrayListUnmanaged(u64) =
+                if (interp.array_members.get(serial)) |m| m else .empty;
+            try buf.append(arena, '[');
+            for (members.items, 0..) |m, i| {
+                if (i > 0) try buf.append(arena, ',');
+                const elem = try self.serializeDto(arena, interp, m, depth + 1);
+                try buf.appendSlice(arena, elem);
+            }
+            try buf.append(arena, ']');
+            return buf.items;
+        }
+        try buf.append(arena, '{');
+        const cname = interp.classNameOf(serial) catch "?";
+        for (self.classes) |*desc| {
+            if (!std.mem.eql(u8, desc.name, cname)) continue;
+            var first = true;
+            for (desc.properties) |p| {
+                const v = interp.readField(serial, p.name) catch continue;
+                if (!first) try buf.append(arena, ',');
+                first = false;
+                const key = try jsonEscape(arena, p.name);
+                try buf.appendSlice(arena, key);
+                try buf.appendSlice(arena, ":");
+                switch (v) {
+                    .text => |t| try buf.appendSlice(arena, try jsonEscape(arena, t)),
+                    .int => |n| {
+                        var nb: [24]u8 = undefined;
+                        try buf.appendSlice(arena, std.fmt.bufPrint(&nb, "{d}", .{n}) catch unreachable);
+                    },
+                    .boolean => |b| try buf.appendSlice(arena, if (b) "true" else "false"),
+                    .ref => |s| {
+                        const nested = try self.serializeDto(arena, interp, s, depth + 1);
+                        try buf.appendSlice(arena, nested);
+                    },
+                    else => try buf.appendSlice(arena, "null"),
+                }
+            }
+            break;
+        }
+        try buf.append(arena, '}');
+        return buf.items;
     }
 
     fn schemaClass(self: *Server, name: []const u8) ?*const zom.scm.ir.Class {
