@@ -271,7 +271,35 @@ pub const Interp = struct {
             return self.fail("no class {s} in schema", .{class_name});
         const found = self.findMethodOn(cls, method_name) orelse
             return self.fail("no method {s}.{s}", .{ class_name, method_name });
-        return self.runFrame(found.decl_class, found.method, self_serial, args, null);
+        const r = self.runFrame(found.decl_class, found.method, self_serial, args, null) catch |e| {
+            // The transient sweep runs even on failure (JADE
+            // transients die at transaction end regardless).
+            self.sweepTransientTAs(self_serial);
+            return e;
+        };
+        self.sweepTransientTAs(self_serial);
+        return r;
+    }
+
+    /// TAF TRANSIENT LIFECYCLE (top-level method exit ≙ JADE
+    /// transaction end): *TA/*TI objects die here — loop epilogs
+    /// delete their own; subordinate-created ones would leak (an
+    /// AddressTA holding myModelTA to its deleted parent fails commit
+    /// validation).
+    fn sweepTransientTAs(self: *Interp, self_serial: ?u64) void {
+        var cit = self.host.name_to_id.iterator();
+        while (cit.next()) |kv| {
+            const cname = kv.key_ptr.*;
+            if (!std.mem.endsWith(u8, cname, "TA") and !std.mem.endsWith(u8, cname, "TI") and
+                !std.mem.eql(u8, cname, "TransactionImplementor")) continue;
+            const inst = self.host.tx.allInstancesRaw(kv.value_ptr.*, self.arena) catch continue;
+            for (inst) |s| {
+                if (self_serial) |ss| {
+                    if (s == ss) continue;
+                }
+                self.host.tx.deleteBySerial(s) catch {};
+            }
+        }
     }
 
     pub const Arg = struct { name: []const u8, value: Value };
@@ -678,7 +706,32 @@ pub const Interp = struct {
                     };
                     return;
                 }
-                return self.fail("create self.{s} transient: not a collection field", .{toks[3].text});
+                // A REFERENCE field (`create self.myAddressTA
+                // transient` — the TAF subordinate-TA pattern):
+                // instantiate the field's declared type and bind it.
+                const sserial2 = frame.self_serial orelse return self.fail("create self.{s} transient: self is null", .{toks[3].text});
+                const cname2 = self.classNameOf(sserial2) catch return self.fail("create self.{s}: class unknown", .{toks[3].text});
+                var anc2 = map.findClass(self.host.schema, cname2);
+                var hops2: usize = 0;
+                var target_type: []const u8 = "";
+                while (anc2 != null and hops2 < 128) : (hops2 += 1) {
+                    for (anc2.?.attrs) |at2| {
+                        if (std.mem.eql(u8, at2.name, toks[3].text)) target_type = at2.type_name;
+                    }
+                    for (anc2.?.refs) |r2| {
+                        if (std.mem.eql(u8, r2.name, toks[3].text)) target_type = r2.target;
+                    }
+                    if (target_type.len > 0) break;
+                    if (anc2.?.parent.len == 0 or std.mem.eql(u8, anc2.?.parent, "?")) break;
+                    anc2 = map.findClass(self.host.schema, anc2.?.parent);
+                }
+                if (target_type.len == 0) return self.fail("create self.{s} transient: not a field", .{toks[3].text});
+                const class_id2 = self.host.name_to_id.get(target_type) orelse
+                    return self.fail("create self.{s} transient: {s} not registered", .{ toks[3].text, target_type });
+                const created2 = self.host.tx.createRaw(class_id2, 1, "") catch |e|
+                    return self.fail("createRaw({s}): {any}", .{ target_type, e });
+                try self.writeField(sserial2, toks[3].text, .{ .ref = created2.serial });
+                return;
             }
         }
 
@@ -2920,6 +2973,13 @@ pub const Interp = struct {
             .seq => |seq| {
                 // Niladic collection operations in property form
                 // (`self.playersCalled.clear;` — JADE omits parens).
+                if (std.mem.eql(u8, name, "isEmpty")) {
+                    const cs = seq.coll_serial orelse return .{ .boolean = true };
+                    const members = self.host.tx.seqMembersRaw(cs, self.arena) catch |e| {
+                        return self.fail("seqMembers: {any}", .{e});
+                    };
+                    return .{ .boolean = members.len == 0 };
+                }
                 if (std.mem.eql(u8, name, "clear")) {
                     const cs = seq.coll_serial orelse return .nil;
                     self.host.tx.seqClearRaw(cs) catch |e| {
