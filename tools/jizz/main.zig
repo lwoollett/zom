@@ -147,14 +147,30 @@ pub fn main(init: std.process.Init) !void {
     const loaded = try zom.scm.load.loadOptions(arena, &schema, .{ .include_web = true });
 
     const db_path_z = try std.fmt.allocPrintSentinel(arena, "{s}", .{db_path}, 0);
-    const db = zom.Database.open(init.gpa, db_path_z, .{}) catch |e| {
+    const db = zom.Database.open(init.gpa, db_path_z, .{
+        .limits = .{
+            .max_iterators = 5_000_000,
+            .max_reads = 5_000_000,
+            .max_staged_objects = 1_000_000,
+            // Erewhon seeds photo binaries (58 retail + tender items).
+            .max_staged_bytes = 512 << 20,
+        },
+    }) catch |e| {
         try err_out.print("jizz: cannot open db {s}: {any}\n", .{ db_path, e });
         try err_out.flush();
         return e;
     };
     defer db.close();
     var by_name: std.StringHashMapUnmanaged(u64) = .empty;
+    // Host-injected framework classes shadow any same-named schema
+    // class (JADE's File et al. — the host provides the behavior).
+    const host_injected = [_][]const u8{ "File", "JadeRegexResult", "FileFolder", "JizzSession" };
     for (loaded.classes) |desc| {
+        var shadowed = false;
+        for (host_injected) |hn| {
+            if (std.mem.eql(u8, desc.name, hn)) shadowed = true;
+        }
+        if (shadowed) continue;
         db.registerDynamicClass(desc) catch |e| {
             try err_out.print("jizz: registerDynamicClass({s}) failed: {any}\n", .{ desc.name, e });
             try err_out.flush();
@@ -490,7 +506,7 @@ fn runCommand(sh: *Shell, cmd: []const u8) !bool {
         if (report.ok()) {
             try out.print("certified: {d} objects, {d} edges OK\n", .{ report.checked_objects, report.checked_edges });
         } else {
-            for (report.problems) |p| try out.print("PROBLEM: {s}: {s}\n", .{ @tagName(p.kind), p.detail });
+            for (report.problems) |p| try out.print("PROBLEM: {s}: serial={d} {s}\n", .{ @tagName(p.kind), p.serial, p.detail });
         }
         return false;
     }

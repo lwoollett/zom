@@ -125,6 +125,11 @@ pub fn preserveDynamicProps(tx: *Transaction, class_id: u64, old_payload: []cons
     var current = new_payload;
     for (dyns) |desc| {
         if (try codec.readProperty(old_payload, desc.property_id)) |view| {
+            // An explicit part in the NEW payload — including a
+            // deliberate `.null` clear (the interpreter's reference
+            // reset) — wins: only ABSENT ids are carried over (the
+            // static-codec skip case this preservation exists for).
+            if (try codec.readProperty(current, desc.property_id)) |_| continue;
             current = try codec.replaceProperty(tx.arena(), current, desc.property_id, view.tag, view.value);
         }
     }

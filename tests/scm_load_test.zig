@@ -70,15 +70,26 @@ test "scm load: mini.scm maps to the emitted class set with the same shapes" {
     // through the SHARED domain-class selection. The RUNTIME
     // additionally registers the inlined controller class (the emit
     // folds it into Root; real instances may exist at runtime — the
-    // Erewhon dict-element case).
-    try std.testing.expectEqual(@as(usize, 6), loaded.classes.len);
+    // Erewhon dict-element case). The runtime ALSO keeps CONCRETE
+    // classes with no own fields (domainClassesSel(for_runtime)):
+    // mini.scm's empty chrome bases (Controllers, Items, Routes, …) —
+    // the emitter skips them; the loader registers them so the
+    // interpreter can instantiate anything the schema calls concrete.
     try std.testing.expectEqualStrings("Root", loaded.classes[0].name);
+    var named: usize = 0;
     for (loaded.classes) |c| {
         const known = std.mem.eql(u8, c.name, "Root") or std.mem.eql(u8, c.name, "Activity") or
             std.mem.eql(u8, c.name, "Content") or std.mem.eql(u8, c.name, "ContentState") or
             std.mem.eql(u8, c.name, "User") or std.mem.eql(u8, c.name, "ModelController");
-        try std.testing.expect(known);
+        if (known) {
+            named += 1;
+            continue;
+        }
+        // Everything else must be a fieldless concrete class.
+        try std.testing.expectEqual(@as(usize, 0), c.properties.len);
+        try std.testing.expectEqual(@as(usize, 0), c.relationships.len);
     }
+    try std.testing.expectEqual(@as(usize, 6), named);
 
     // User: password/username text props; root relationship keyed
     // username, unique, restrict (controller dict UserByUsername).

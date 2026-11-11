@@ -66,6 +66,9 @@ fn jadeTypeToKind(t: ir.JadeType) ?registry.DynamicValueKind {
         .date => .date,
         .time => .time,
         .decimal_scaled => .decimal,
+        // Decimal[precision] (TAF process ids) — same fixed-point
+        // kind, scale 0.
+        .decimal => .decimal,
         else => null,
     };
 }
@@ -155,7 +158,7 @@ pub fn loadOptions(alloc: std.mem.Allocator, s: *const ir.Schema, opts: Options)
     // still fold to the Root alongside.
     var order_list: std.ArrayListUnmanaged(*const ir.Class) = .empty;
     {
-        const order0 = try map.domainClasses(alloc, &a);
+        const order0 = try map.domainClassesSel(alloc, &a, true);
         try order_list.appendSlice(alloc, order0);
         if (a.controller.len > 0 and a.root_struct) {
             var present = false;
@@ -254,6 +257,14 @@ pub fn loadOptions(alloc: std.mem.Allocator, s: *const ir.Schema, opts: Options)
         try classes.append(alloc, try classDesc(alloc, &a, c, s, order, controller_dicts.items, root_struct));
     }
     for (web_classes.items) |c| {
+        // A web-layer class may already be registered from the domain
+        // selection (multi-schema merges can list one class under two
+        // roles) — one descriptor per class id.
+        var already = false;
+        for (classes.items) |d| {
+            if (std.mem.eql(u8, d.name, c.name)) already = true;
+        }
+        if (already) continue;
         try classes.append(alloc, try webClassDesc(alloc, &a, c, s, c.name, false));
     }
     return .{
@@ -417,6 +428,32 @@ fn classDesc(
             continue;
         }
         if (target_role != .domain) {
+            // PEER-PAIRED dictionary ref on a domain class
+            // (allAgents of CommissionRate peerOf allCommissionRates
+            // of Agent): the membership edge must LAND somewhere —
+            // register it as a peer dynamic reference prop so
+            // add/remove through either side's dict work (each side
+            // stores under its own pid; reads use the same back-ref).
+            var peer_paired = false;
+            if (target_role == .dict or target_role == .dyna_dict) {
+                // PEER-OF pairs only: parentOf owner-side dicts stay
+                // resolveDictRef navigation (allCountries of Company).
+                for (s.inverses) |inv| {
+                    if (inv.kind != .peer_of) continue;
+                    if (std.mem.eql(u8, inv.a_class, c.name) and std.mem.eql(u8, inv.a_ref, r.name)) peer_paired = true;
+                    if (std.mem.eql(u8, inv.b_class, c.name) and std.mem.eql(u8, inv.b_ref, r.name)) peer_paired = true;
+                }
+            }
+            if (peer_paired and target.elem_class.len > 0) {
+                try props.append(alloc, .{
+                    .class_id = cid,
+                    .property_id = try propIdOf(alloc, c.name, r.name),
+                    .name = r.name,
+                    .kind = .reference,
+                    .optional = true,
+                });
+                try a.decisions.add(alloc, c.name, "peer dict ref", try std.fmt.allocPrint(alloc, "{s} → peer reference property ({s} membership edge)", .{ r.name, r.target }));
+            }
             continue;
         }
         if (std.mem.eql(u8, r.target, a.controller)) continue; // root shape, handled above
