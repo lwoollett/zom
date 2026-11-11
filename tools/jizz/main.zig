@@ -231,7 +231,7 @@ pub fn main(init: std.process.Init) !void {
         }
     };
     var ddx_ctx = DdxParentCtx{ .main = &schema, .sides = ddx_side_schemas[0..n_side] };
-    try ddx_doc.inheritControls(DdxParentCtx.parentOf, @ptrCast(&ddx_ctx));
+    try ddx_doc.inheritControls(arena, DdxParentCtx.parentOf, @ptrCast(&ddx_ctx));
 
     // The web layer registers in BOTH modes: serve needs routes, exec
     // needs transient parser/controller classes (seeding scripts).
