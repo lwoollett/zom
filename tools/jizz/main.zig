@@ -233,6 +233,17 @@ pub fn main(init: std.process.Init) !void {
     var ddx_ctx = DdxParentCtx{ .main = &schema, .sides = ddx_side_schemas[0..n_side] };
     try ddx_doc.inheritControls(arena, DdxParentCtx.parentOf, @ptrCast(&ddx_ctx));
 
+    // Interactive forms: merge the GUI subset of each side schema
+    // (form classes + control subclasses) into the runtime schema
+    // so their methods RUN. `ir.merge` would reject the whole file
+    // (`ErewhonRestService` is a domain class in BOTH the View and
+    // ExternalInterfaces schemas), and the GUI-era service families
+    // must never shadow the serving chain — merge class-by-class,
+    // skipping every class whose ancestry roots outside the GUI.
+    for (ddx_side_schemas[0..n_side]) |side| {
+        schema = try mergeGuiSubset(arena, schema, side);
+    }
+
     // The web layer registers in BOTH modes: serve needs routes, exec
     // needs transient parser/controller classes (seeding scripts).
     const loaded = try zom.scm.load.loadOptions(arena, &schema, .{ .include_web = true });
@@ -268,6 +279,24 @@ pub fn main(init: std.process.Init) !void {
             return e;
         };
         try by_name.put(arena, desc.name, desc.class_id);
+    }
+    // GUI control classes (the merged View-schema subset): empty
+    // transients the loader's web pass skips — but forms hold refs
+    // TO them and the HTTP host instantiates them. Bare descriptors;
+    // behavior is interpreter-side control state, zom-level parents
+    // stay 0 (ROM ancestry lives only in the IR).
+    var gui_control_descs: std.ArrayListUnmanaged(zom.DynamicClassDesc) = .empty;
+    for (schema.classes) |*c| {
+        if (by_name.contains(c.name)) continue;
+        if (!rootsAtRomControlBase(&schema, c)) continue;
+        const cid = zom.scm.load.hostClassId(arena, c.name) catch return error.OutOfMemory;
+        db.registerDynamicClass(.{ .class_id = cid, .name = c.name }) catch |e| {
+            try err_out.print("jizz: registerDynamicClass({s}) failed: {any}\n", .{ c.name, e });
+            try err_out.flush();
+            return e;
+        };
+        try by_name.put(arena, c.name, cid);
+        try gui_control_descs.append(arena, .{ .class_id = cid, .name = c.name });
     }
     // Host session class: cookie tokens PERSIST in the db (a restart
     // keeps logged-in users logged in — real JADE stores WebSession
@@ -339,11 +368,12 @@ pub fn main(init: std.process.Init) !void {
     // The interpreter's class list: scm classes + the injected
     // framework classes, so `create x transient` and bare class
     // markers resolve them like schema classes.
-    const host_classes = try arena.alloc(zom.DynamicClassDesc, loaded.classes.len + 3);
+    const host_classes = try arena.alloc(zom.DynamicClassDesc, loaded.classes.len + gui_control_descs.items.len + 3);
     @memcpy(host_classes[0..loaded.classes.len], loaded.classes);
-    host_classes[loaded.classes.len] = file_desc;
-    host_classes[loaded.classes.len + 1] = regex_desc;
-    host_classes[loaded.classes.len + 2] = folder_desc;
+    @memcpy(host_classes[loaded.classes.len .. loaded.classes.len + gui_control_descs.items.len], gui_control_descs.items);
+    host_classes[loaded.classes.len + gui_control_descs.items.len] = file_desc;
+    host_classes[loaded.classes.len + gui_control_descs.items.len + 1] = regex_desc;
+    host_classes[loaded.classes.len + gui_control_descs.items.len + 2] = folder_desc;
     // The .scm's directory (script-rooted data files, addHtmlTemplate
     // fallbacks).
     const scm_dir = if (std.mem.lastIndexOfScalar(u8, scm_path, '/')) |p| scm_path[0..p] else ".";
@@ -649,6 +679,20 @@ fn runCommand(sh: *Shell, cmd: []const u8) !bool {
             return false;
         };
         sh.last_serial = created.serial;
+        // ROM behavior: creating a FORM creates its controls — the
+        // interpreter owns that, so shell creates materialize too
+        // (serve mode reuses the same helper).
+        {
+            var host = try zom.scm.interp.Host.init(sh.arena, sh.db, t, sh.schema, sh.classes);
+            var interp = zom.scm.interp.Interp{ .arena = sh.arena, .host = &host };
+            interp.materializeFormControls(created.serial) catch {
+                try out.print("materialize: {s}\n", .{interp.err orelse "?"});
+            };
+            if (std.c.getenv("ZOM_DEBUG_FORM") != null) {
+                const cn = interp.classNameOf(created.serial) catch "??";
+                try out.print("[form {s} isControl={}]\n", .{ cn, interp.classIsFormControlPub(cn) });
+            }
+        }
         try out.print("created {s} serial={d}", .{ rest[0], created.serial });
         for (created.assigned) |ap| try out.print(" (auto {d}={d})", .{ ap.property_id, ap.value });
         try out.print("\n", .{});
@@ -913,4 +957,159 @@ fn dynamicEql(a: zom.DynamicValue, b: zom.DynamicValue) bool {
         .time => |v| v == b.time,
         .timestamp => |v| v == b.timestamp,
     };
+}
+
+// ----------------------------------------------------------------------
+// Interactive forms: GUI-subset merge of side schemas
+// ----------------------------------------------------------------------
+
+/// Non-GUI ancestry roots: a side-schema class whose ancestor chain
+/// reaches any of these never merges (the serving chain's versions
+/// own those families; `ErewhonRestService` colliding as a DOMAIN
+/// class is the loud case, the rest are app/session/test layers).
+fn isGuiFamilyRoot(name: []const u8) bool {
+    const skipped = [_][]const u8{
+        "JadeRestService",  "JadeWebServiceProvider", "JadeWebConsumer",
+        "JadeWebForms",     "JadeTestCase",           "JadeScript",
+        "JadeSpaceMonitor", "JadeASCIIFile",
+    };
+    for (skipped) |s| {
+        if (std.mem.eql(u8, name, s)) return false;
+    }
+    // Schema App/Global/Session families (ErewhonViewSchemaApp →
+    // ErewhonModelSchemaApp — the db's app instance stays as-is).
+    if (std.mem.endsWith(u8, name, "SchemaApp")) return false;
+    if (std.mem.endsWith(u8, name, "SchemaGlobal")) return false;
+    if (std.mem.endsWith(u8, name, "SchemaSession")) return false;
+    return true;
+}
+
+/// Walk `c`'s ancestor chain across `side` then `base`; false when
+/// any ancestor roots outside the GUI families.
+fn guiAncestryOk(side: *const zom.scm.ir.Schema, base: *const zom.scm.ir.Schema, c: *const zom.scm.ir.Class) bool {
+    var cur: ?*const zom.scm.ir.Class = c;
+    var hops: usize = 0;
+    while (cur != null and hops < 256) : (hops += 1) {
+        const p = cur.?.parent;
+        if (p.len == 0 or std.mem.eql(u8, p, "?")) return true;
+        if (!isGuiFamilyRoot(p)) return false;
+        cur = zom.scm.map.findClass(side, p) orelse zom.scm.map.findClass(base, p);
+        // An unknown parent is a JADE ROM framework class (Button,
+        // Form, …) — exactly the GUI surface we want.
+        if (cur == null) return true;
+    }
+    return true;
+}
+
+/// Merge only the GUI classes of `side` into `base`: new names only,
+/// GUI ancestry only. Routes/templates/vdirs/stylesheets/inverses
+/// stay `base`-only; translatables (string constants like
+/// `$AgentCommissionRates` used by form methods) merge by name.
+fn mergeGuiSubset(alloc: std.mem.Allocator, base: zom.scm.ir.Schema, side: *const zom.scm.ir.Schema) !zom.scm.ir.Schema {
+    var out = base;
+    var seen: std.StringHashMapUnmanaged(void) = .empty;
+    defer seen.deinit(alloc);
+    // Arena-owned: no deinit (freeing would rewind arena memory the
+    // returned schema's slices still point into).
+    var classes: std.ArrayListUnmanaged(zom.scm.ir.Class) = .empty;
+    try classes.appendSlice(alloc, base.classes);
+    for (base.classes) |*c| try seen.put(alloc, c.name, {});
+    var appended: std.ArrayListUnmanaged([]const u8) = .empty;
+    // Base class-name → index into `classes` (for partial defs).
+    var base_idx: std.StringHashMapUnmanaged(usize) = .empty;
+    for (base.classes, 0..) |*c, i| try base_idx.put(alloc, c.name, i);
+    for (side.classes) |*c| {
+        if (seen.contains(c.name)) {
+            // PARTIAL DEFINITION: the side schema bolts extra methods
+            // onto an existing class (the View schema's `display` on
+            // Model CommissionRate). Append methods absent from the
+            // whole base chain, with their sources.
+            if (base_idx.get(c.name)) |bi| {
+                var new_methods: std.ArrayListUnmanaged(zom.scm.ir.Method) = .empty;
+                try new_methods.appendSlice(alloc, classes.items[bi].methods);
+                for (c.methods) |*m| {
+                    if (chainHasMethod(&base, c.name, m.name)) continue;
+                    try new_methods.append(alloc, m.*);
+                    try appended.append(alloc, c.name);
+                }
+                if (new_methods.items.len != classes.items[bi].methods.len) {
+                    classes.items[bi].methods = new_methods.items;
+                }
+            }
+            continue;
+        }
+        if (!guiAncestryOk(side, &base, c)) continue;
+        try classes.append(alloc, c.*);
+        try seen.put(alloc, c.name, {});
+        try appended.append(alloc, c.name);
+    }
+    out.classes = classes.items;
+    // Method SOURCES for exactly the appended classes (method bodies
+    // live in the flat sources list, not on the class).
+    var sources: std.ArrayListUnmanaged(zom.scm.ir.Source) = .empty;
+    try sources.appendSlice(alloc, base.sources);
+    for (side.sources) |*src| {
+        var is_appended = false;
+        for (appended.items) |n| {
+            if (std.mem.eql(u8, n, src.class)) is_appended = true;
+        }
+        if (!is_appended) continue;
+        try sources.append(alloc, src.*);
+    }
+    out.sources = sources.items;
+    var translatables: std.ArrayListUnmanaged(zom.scm.ir.Const) = .empty;
+    try translatables.appendSlice(alloc, base.translatables);
+    for (side.translatables) |*k| {
+        var dup = false;
+        for (base.translatables) |*existing| {
+            if (std.mem.eql(u8, existing.name, k.name)) {
+                dup = true;
+                break;
+            }
+        }
+        if (!dup) try translatables.append(alloc, k.*);
+    }
+    out.translatables = translatables.items;
+    return out;
+}
+
+/// JADE ROM GUI control bases — the unknown-parent anchors that mark
+/// a side-schema class as a GUI control (ErewhonButton → Button).
+const rom_control_bases = [_][]const u8{
+    "Form",         "BaseControl", "Button",      "CheckBox",          "ComboBox",
+    "Frame",        "GroupBox",    "Label",       "ListBox",           "OptionButton",
+    "Picture",      "ProgressBar", "HScroll",     "VScroll",           "Table",
+    "TextBox",      "Control",     "JadeDockBar", "JadeDockContainer", "JadeEditMask",
+    "JadeRichText", "JadeMask",
+};
+
+/// True when `c`'s ancestor chain ends at a ROM control base (the
+/// chain leaves the schema at exactly one of those names).
+fn rootsAtRomControlBase(s: *const zom.scm.ir.Schema, c: *const zom.scm.ir.Class) bool {
+    var cur: ?*const zom.scm.ir.Class = c;
+    var hops: usize = 0;
+    while (cur != null and hops < 128) : (hops += 1) {
+        const p = cur.?.parent;
+        if (p.len == 0 or std.mem.eql(u8, p, "?")) return false;
+        for (rom_control_bases) |b| {
+            if (std.mem.eql(u8, p, b)) return true;
+        }
+        cur = zom.scm.map.findClass(s, p) orelse return false;
+    }
+    return false;
+}
+
+/// True when `class_name`'s ancestor chain (in `base`) declares
+/// `method_name` — partial-definition merge skips known methods.
+fn chainHasMethod(base: *const zom.scm.ir.Schema, class_name: []const u8, method_name: []const u8) bool {
+    var cur = zom.scm.map.findClass(base, class_name);
+    var hops: usize = 0;
+    while (cur != null and hops < 128) : (hops += 1) {
+        for (cur.?.methods) |*m| {
+            if (std.mem.eql(u8, m.name, method_name)) return true;
+        }
+        if (cur.?.parent.len == 0 or std.mem.eql(u8, cur.?.parent, "?")) return false;
+        cur = zom.scm.map.findClass(base, cur.?.parent);
+    }
+    return false;
 }

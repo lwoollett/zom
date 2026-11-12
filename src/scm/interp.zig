@@ -97,6 +97,11 @@ pub const CollInfo = struct {
     /// THIS dictionary's key field on the elem (the root rel is keyed
     /// by a sibling dict's field; scanning dicts compare their own).
     key_field: []const u8 = "",
+    /// Property id under the DECLARING class for this ref — peer-of
+    /// dict pairs store membership as dynamic reference EDGES under
+    /// it (both sides are dicts, so the back-ref scan alone cannot
+    /// see them).
+    owner_prop_id: u32 = 0,
 };
 
 pub const Range = struct {
@@ -239,6 +244,72 @@ fn dumpStmt(s: anytype, indent: usize) void {
     for (s.else_children) |*c| dumpStmt(c, indent + 2);
 }
 
+// ----------------------------------------------------------------------
+// JADE ROM GUI control natives (the interactive-forms surface)
+// ----------------------------------------------------------------------
+
+/// One list/combo entry: the bound object (when populated via
+/// listCollection/findObject) and its display text (addItem).
+pub const ControlEntry = struct { obj: ?u64, text: []const u8 };
+
+/// Interpreter-side control state (ROM behavior — never persisted):
+/// entries in add order, selection, field text, enablement. The HTTP
+/// host snapshots this after running form methods to render.
+pub const ControlState = struct {
+    entries: std.ArrayListUnmanaged(ControlEntry) = .empty,
+    selected: ?usize = null,
+    text: []const u8 = "",
+    enabled: bool = true,
+    checked: bool = false,
+    modal_result: ?i64 = null,
+};
+
+/// The ROM bases that mark a schema class as a GUI control (its
+/// chain leaves the schema at exactly one of these names).
+const rom_control_bases = [_][]const u8{
+    "Form",         "BaseControl", "Button",      "CheckBox",          "ComboBox",
+    "Frame",        "GroupBox",    "Label",       "ListBox",           "OptionButton",
+    "Picture",      "ProgressBar", "HScroll",     "VScroll",           "Table",
+    "TextBox",      "Control",     "JadeDockBar", "JadeDockContainer", "JadeEditMask",
+    "JadeRichText", "JadeMask",
+};
+
+fn isRomControlBase(name: []const u8) bool {
+    for (rom_control_bases) |b| {
+        if (std.mem.eql(u8, name, b)) return true;
+    }
+    return false;
+}
+
+/// ROM constants the form bodies reference as bare identifiers
+/// (JADE defines them on the framework, not the schema).
+fn frameworkConstValue(name: []const u8) ?i64 {
+    // ROM key/accelerator constants (register-key plumbing — values
+    // unused by the facsimile).
+    if (std.mem.startsWith(u8, name, "J_key_")) return 0;
+    if (std.mem.startsWith(u8, name, "RegisterKeys_")) return 0;
+    // ROM message-box icon/button constants (dialog chrome — the
+    // facsimile renders no dialogs; values unused).
+    if (std.mem.startsWith(u8, name, "MsgBox_")) return 0;
+    if (std.mem.startsWith(u8, name, "MTI_")) return 0;
+    const map_ = .{
+        .{ "NullIndex", -1 },
+        .{ "Busy", 11 },
+        .{ "Idle", 1 },
+        .{ "ModalOK", 1 },
+        .{ "ModalCancel", 2 },
+        .{ "ModalAbort", 3 },
+        .{ "ModalRetry", 4 },
+        .{ "ModalIgnore", 5 },
+        .{ "ModalYes", 6 },
+        .{ "ModalNo", 7 },
+    };
+    inline for (map_) |kv| {
+        if (std.mem.eql(u8, name, kv[0])) return kv[1];
+    }
+    return null;
+}
+
 pub const Interp = struct {
     arena: std.mem.Allocator,
     host: *Host,
@@ -252,6 +323,19 @@ pub const Interp = struct {
     /// ObjectArray membership (JADE Array objects: serial → member
     /// serials in add order) — the REST DTO-array surface.
     array_members: std.AutoHashMapUnmanaged(u64, std.ArrayListUnmanaged(u64)) = .empty,
+    /// IntegerArray membership (serial → int values in add order).
+    array_ints: std.AutoHashMapUnmanaged(u64, std.ArrayListUnmanaged(i64)) = .empty,
+    /// GUI control state keyed by control serial (the JADE forms
+    /// surface: listCollection/addItem/itemObject/…) — read by the
+    /// HTTP host to render live forms.
+    controls: std.AutoHashMapUnmanaged(u64, *ControlState) = .empty,
+    /// Forms whose unloadForm() ran — the HTTP host closes the page.
+    unloaded_forms: std.AutoHashMapUnmanaged(u64, void) = .empty,
+    /// Suppress the post-runMethod transient-TA sweep: multi-call
+    /// hosts (the interactive-form lifecycle: formLoad + event in one
+    /// request) keep the form's TA graph alive across calls — the
+    /// HOST deletes request-scoped transients before commit instead.
+    suppress_sweep: bool = false,
     /// Source line of the statement being executed (error context).
     cur_line: []const u8 = "",
     /// Statement budget: hard cap per top-level runMethod — a bug or a
@@ -317,10 +401,10 @@ pub const Interp = struct {
         const r = self.runFrame(found.decl_class, found.method, self_serial, args, null) catch |e| {
             // The transient sweep runs even on failure (JADE
             // transients die at transaction end regardless).
-            self.sweepTransientTAs(self_serial);
+            if (!self.suppress_sweep) self.sweepTransientTAs(self_serial);
             return e;
         };
-        self.sweepTransientTAs(self_serial);
+        if (!self.suppress_sweep) self.sweepTransientTAs(self_serial);
         return r;
     }
 
@@ -390,6 +474,9 @@ pub const Interp = struct {
         // Params default nil; named args bind.
         for (method.params) |p| {
             try frame.locals.put(self.arena, p.name, Value.nil);
+        }
+        if (std.c.getenv("ZOM_DEBUG_METHODS") != null) {
+            std.debug.print("[call {s}.{s} self={d}]\n", .{ decl_class.name, method.name, self_serial orelse 0 });
         }
         if (std.c.getenv("ZOM_DEBUG_TAF") != null and
             (std.mem.eql(u8, method.name, "persistEntityInTransState") or
@@ -666,9 +753,19 @@ pub const Interp = struct {
                     break;
                 }
             }
-            if (as_ix > 1 and std.mem.eql(u8, toks[toks.len - 1].text, "persistent")) {
-                const target_toks = toks[1..as_ix];
-                const expr_toks = toks[as_ix + 1 .. toks.len - 1];
+            // The storage keyword is OPTIONAL on create-as (a bare
+            // `create self.myTA as CommissionRateTA` is transient —
+            // the form-TA idiom).
+            var toks_eff = toks;
+            if (as_ix > 1 and toks_eff.len > 0 and
+                (std.mem.eql(u8, toks_eff[toks_eff.len - 1].text, "persistent") or
+                    std.mem.eql(u8, toks_eff[toks_eff.len - 1].text, "transient")))
+            {
+                toks_eff = toks_eff[0 .. toks_eff.len - 1];
+            }
+            if (as_ix > 1 and as_ix < toks_eff.len) {
+                const target_toks = toks_eff[1..as_ix];
+                const expr_toks = toks_eff[as_ix + 1 .. toks_eff.len];
                 if (expr_toks.len == 0) return self.fail("create as: empty class expression", .{});
                 const cls_v = try self.evalExpr(frame, expr_toks);
                 if (cls_v != .text) return self.fail("create as: class expression must name a class", .{});
@@ -676,6 +773,8 @@ pub const Interp = struct {
                     return self.fail("create as: {s} is not registered", .{cls_v.text});
                 const created = self.host.tx.createRaw(class_id, 1, "") catch |e|
                     return self.fail("createRaw({s}): {any}", .{ cls_v.text, e });
+                // ROM behavior: creating a FORM creates its controls.
+                try self.materializeFormControls(created.serial);
                 if (map.findClass(self.host.schema, cls_v.text)) |cls| {
                     if (self.findMethodOn(cls, "create")) |found| {
                         _ = try self.runFrame(found.decl_class, found.method, created.serial, &.{}, null);
@@ -719,6 +818,8 @@ pub const Interp = struct {
             const created = self.host.tx.createRaw(class_id, 1, "") catch |e| {
                 return self.fail("createRaw({s}): {any}", .{ type_name, e });
             };
+            // ROM behavior: creating a FORM creates its controls.
+            try self.materializeFormControls(created.serial);
             if (map.findClass(self.host.schema, type_name)) |cls| {
                 if (self.findMethodOn(cls, "create")) |found| {
                     var call_args: std.ArrayListUnmanaged(Arg) = .empty;
@@ -1095,6 +1196,32 @@ pub const Interp = struct {
     }
 
     fn execAssign(self: *Interp, frame: *Frame, lhs: []const jtok.Tok, rhs: []const jtok.Tok, compound: ?u8) Error!void {
+        // `recv.itemObject[idx] := v` — GUI control entry write
+        // (`self.lstAgentsUsing.itemObject[…addItem(..)] := agent`).
+        // Shape: <chain tokens> [ <index tokens> ] with the bracket
+        // group LAST; the chain evaluates to the control's marker.
+        // Checked FIRST: the plain `self.` / `local.field` shapes
+        // below must not swallow the bracket form.
+        if (lhs.len >= 4 and lhs[lhs.len - 1].kind == .op and std.mem.eql(u8, lhs[lhs.len - 1].text, "]")) {
+            var open: ?usize = null;
+            for (lhs, 0..) |t, i| {
+                if (t.kind == .op and std.mem.eql(u8, t.text, "[")) {
+                    open = i;
+                    break;
+                }
+            }
+            const o = open orelse return self.fail("unsupported assignment target", .{});
+            if (o == 0) return self.fail("unsupported assignment target", .{});
+            const recv_v = try self.evalExpr(frame, lhs[0..o]);
+            if (recv_v == .text and std.mem.startsWith(u8, recv_v.text, "@ctrlItems:")) {
+                const idx = try self.evalExpr(frame, lhs[o + 1 .. lhs.len - 1]);
+                if (idx != .int) return self.fail("itemObject[int] := …", .{});
+                const value = try self.evalRhsCreate(frame, rhs);
+                try self.controlSetItemObject(recv_v.text, idx.int, value);
+                return;
+            }
+            return self.fail("unsupported indexed assignment target", .{});
+        }
         // LHS forms: local | self.field | local.field
         if (lhs.len >= 3 and lhs[0].kind == .ident and std.mem.eql(u8, lhs[0].text, "self") and
             std.mem.eql(u8, lhs[1].text, "."))
@@ -1102,6 +1229,15 @@ pub const Interp = struct {
             const serial = frame.self_serial orelse return self.fail("self is null", .{});
             try self.assignChain(frame, serial, lhs[2..], rhs, compound);
             return;
+        }
+        if (lhs.len == 3 and lhs[0].kind == .ident and std.mem.eql(u8, lhs[0].text, "app") and
+            lhs[1].kind == .op and std.mem.eql(u8, lhs[1].text, "."))
+        {
+            // ROM app-singleton writes: UI polish the facsimile
+            // ignores. Anything else would need the app instance —
+            // fail loud rather than guess.
+            if (std.mem.eql(u8, lhs[2].text, "mousePointer")) return;
+            return self.fail("unsupported app.{s} write", .{lhs[2].text});
         }
         if (lhs.len == 1 and lhs[0].kind == .ident) {
             const name = lhs[0].text;
@@ -1205,6 +1341,8 @@ pub const Interp = struct {
             const created = self.host.tx.createRaw(class_id, 1, "") catch |e| {
                 return self.fail("createRaw({s}): {any}", .{ cls_name, e });
             };
+            // ROM behavior: creating a FORM creates its controls.
+            try self.materializeFormControls(created.serial);
             // Positional args → the class's `create` method, if any.
             if (rhs_eff.len >= 4 and rhs_eff[2].kind == .op and std.mem.eql(u8, rhs_eff[2].text, "(")) {
                 if (!(rhs_eff[rhs_eff.len - 1].kind == .op and std.mem.eql(u8, rhs_eff[rhs_eff.len - 1].text, ")"))) {
@@ -1301,9 +1439,299 @@ pub const Interp = struct {
         };
     }
 
+    // ------------------------------------------------------------------
+    // JADE ROM GUI control natives
+    // ------------------------------------------------------------------
+
+    /// The control state for `serial`, created on first touch.
+    fn controlStateFor(self: *Interp, serial: u64) Error!*ControlState {
+        if (self.controls.get(serial)) |st| return st;
+        const st = self.arena.create(ControlState) catch return error.OutOfMemory;
+        st.* = .{};
+        self.controls.put(self.arena, serial, st) catch return error.OutOfMemory;
+        return st;
+    }
+
+    pub fn controlStateOf(self: *Interp, serial: u64) ?*ControlState {
+        return self.controls.get(serial);
+    }
+
+    /// Host-facing state creation (posted text values for controls
+    /// no method has touched yet).
+    pub fn ensureControlStatePub(self: *Interp, serial: u64) !*ControlState {
+        return self.controlStateFor(serial);
+    }
+
+    /// True when the class chain roots at a ROM control base —
+    /// forms and controls alike (modalResult/unloadForm are form
+    /// natives, listCollection etc. are list natives).
+    pub fn classIsFormControlPub(self: *Interp, cname: []const u8) bool {
+        return self.classIsFormControl(cname);
+    }
+
+    fn classIsFormControl(self: *Interp, cname: []const u8) bool {
+        var cur = map.findClass(self.host.schema, cname);
+        var hops: usize = 0;
+        while (cur != null and hops < 128) : (hops += 1) {
+            const p = cur.?.parent;
+            if (p.len == 0 or std.mem.eql(u8, p, "?")) return false;
+            if (isRomControlBase(p)) return true;
+            cur = map.findClass(self.host.schema, p);
+        }
+        return false;
+    }
+
+    fn serialIsFormControl(self: *Interp, serial: u64) bool {
+        const cname = self.classNameOf(serial) catch return false;
+        return self.classIsFormControl(cname);
+    }
+
+    /// Native control property READ. Returns null to fall through to
+    /// the generic field paths (scm-declared props still win naming
+    /// disputes only when the name is not a ROM native).
+    fn controlPropRead(self: *Interp, serial: u64, name: []const u8) Error!?Value {
+        const natives = [_][]const u8{
+            "listCount", "listObject", "itemObject",  "text",    "caption",
+            "enabled",   "listIndex",  "modalResult", "checked",
+        };
+        var is_native = false;
+        for (natives) |n| {
+            if (std.mem.eql(u8, name, n)) is_native = true;
+        }
+        if (!is_native) return null;
+        if (!self.serialIsFormControl(serial)) return null;
+        const st = try self.controlStateFor(serial);
+        if (std.mem.eql(u8, name, "listCount")) return .{ .int = @intCast(st.entries.items.len) };
+        if (std.mem.eql(u8, name, "listObject")) {
+            if (st.selected) |si| {
+                if (si < st.entries.items.len) {
+                    if (st.entries.items[si].obj) |o| return .{ .ref = o };
+                }
+            }
+            return .nil;
+        }
+        if (std.mem.eql(u8, name, "itemObject")) {
+            // Indexed member container — a marker the index parser
+            // resolves against control state (1-based entries).
+            const marker = std.fmt.allocPrint(self.arena, "@ctrlItems:{d}", .{serial}) catch return error.OutOfMemory;
+            return .{ .text = marker };
+        }
+        if (std.mem.eql(u8, name, "text") or std.mem.eql(u8, name, "caption"))
+            return .{ .text = st.text };
+        if (std.mem.eql(u8, name, "enabled")) return .{ .boolean = st.enabled };
+        if (std.mem.eql(u8, name, "checked")) return .{ .boolean = st.checked };
+        if (std.mem.eql(u8, name, "listIndex"))
+            return .{ .int = if (st.selected) |si| @intCast(si + 1) else 0 };
+        if (std.mem.eql(u8, name, "modalResult"))
+            return .{ .int = st.modal_result orelse 0 };
+        return null;
+    }
+
+    /// Native control property WRITE (enabled/text/modalResult…).
+    /// Returns false to fall through.
+    fn controlPropWrite(self: *Interp, serial: u64, name: []const u8, value: Value) Error!bool {
+        const natives = [_][]const u8{
+            "text",        "caption",    "enabled",   "checked",
+            "modalResult", "listObject", "listIndex",
+        };
+        var is_native = false;
+        for (natives) |n| {
+            if (std.mem.eql(u8, name, n)) is_native = true;
+        }
+        if (!is_native) return false;
+        if (!self.serialIsFormControl(serial)) return false;
+        const st = try self.controlStateFor(serial);
+        if (std.mem.eql(u8, name, "text") or std.mem.eql(u8, name, "caption")) {
+            st.text = switch (value) {
+                .text => |t| t,
+                .nil => "",
+                else => "",
+            };
+            return true;
+        }
+        if (std.mem.eql(u8, name, "enabled")) {
+            st.enabled = value == .boolean and value.boolean;
+            return true;
+        }
+        if (std.mem.eql(u8, name, "checked")) {
+            st.checked = value == .boolean and value.boolean;
+            return true;
+        }
+        if (std.mem.eql(u8, name, "modalResult")) {
+            st.modal_result = if (value == .int) value.int else null;
+            return true;
+        }
+        if (std.mem.eql(u8, name, "listObject")) {
+            // Selection by bound object: find its entry.
+            if (value == .ref) {
+                for (st.entries.items, 0..) |e, i| {
+                    if (e.obj != null and e.obj.? == value.ref) {
+                        st.selected = i;
+                        return true;
+                    }
+                }
+            }
+            st.selected = null;
+            return true;
+        }
+        if (std.mem.eql(u8, name, "listIndex")) {
+            if (value == .int and value.int >= 1 and
+                value.int <= @as(i64, @intCast(st.entries.items.len)))
+            {
+                st.selected = @intCast(value.int - 1);
+            } else {
+                st.selected = null;
+            }
+            return true;
+        }
+        return false;
+    }
+
+    /// ROM control METHODS (listCollection/addItem/clear/removeItem/
+    /// findObject/unloadForm). Called from the shared dispatch path
+    /// before IR lookup — these names never exist in-source.
+    fn controlCall(self: *Interp, serial: u64, name: []const u8, args: []const Value) Error!?Value {
+        const methods = [_][]const u8{
+            "listCollection", "addItem",    "clear",         "removeItem",
+            "findObject",     "unloadForm", "setListObject", "removeListObject",
+            "listCount",      "listObject", "text",          "caption",
+            "enabled",
+        };
+        var is_native = false;
+        for (methods) |m| {
+            if (std.mem.eql(u8, name, m)) is_native = true;
+        }
+        if (!is_native) return null;
+        if (!self.serialIsFormControl(serial)) return null;
+        const st = try self.controlStateFor(serial);
+        if (std.mem.eql(u8, name, "listCount")) return .{ .int = @intCast(st.entries.items.len) };
+        if (std.mem.eql(u8, name, "listObject")) {
+            return try self.controlPropRead(serial, "listObject") orelse .nil;
+        }
+        if (std.mem.eql(u8, name, "text") or std.mem.eql(u8, name, "caption"))
+            return .{ .text = st.text };
+        if (std.mem.eql(u8, name, "enabled")) return .{ .boolean = st.enabled };
+        if (std.mem.eql(u8, name, "listCollection")) {
+            // listCollection(coll, showEntries, flags) — bind every
+            // member as an entry (display text via displayEntry at
+            // render time).
+            if (args.len < 1) return self.fail("listCollection(coll, …)", .{});
+            const members = try self.collectionMembers(args[0]);
+            st.entries.clearRetainingCapacity();
+            st.selected = null;
+            for (members) |m| {
+                st.entries.append(self.arena, .{ .obj = m, .text = "" }) catch return error.OutOfMemory;
+            }
+            return .nil;
+        }
+        if (std.mem.eql(u8, name, "addItem")) {
+            if (args.len != 1 or args[0] != .text) return self.fail("addItem(text)", .{});
+            st.entries.append(self.arena, .{ .obj = null, .text = args[0].text }) catch return error.OutOfMemory;
+            return .{ .int = @intCast(st.entries.items.len) };
+        }
+        if (std.mem.eql(u8, name, "clear")) {
+            st.entries.clearRetainingCapacity();
+            st.selected = null;
+            return .nil;
+        }
+        if (std.mem.eql(u8, name, "removeItem")) {
+            if (args.len != 1 or args[0] != .int) return self.fail("removeItem(index)", .{});
+            const idx = args[0].int;
+            if (idx < 1 or idx > @as(i64, @intCast(st.entries.items.len)))
+                return self.fail("removeItem({d}) out of range", .{idx});
+            _ = st.entries.orderedRemove(@intCast(idx - 1));
+            if (st.selected) |si| {
+                if (si == @as(usize, @intCast(idx - 1))) {
+                    st.selected = null;
+                } else if (si > idx - 1) {
+                    st.selected = si - 1;
+                }
+            }
+            return .nil;
+        }
+        if (std.mem.eql(u8, name, "findObject")) {
+            if (args.len != 1 or args[0] != .ref) return self.fail("findObject(obj)", .{});
+            for (st.entries.items, 0..) |e, i| {
+                if (e.obj != null and e.obj.? == args[0].ref)
+                    return .{ .int = @intCast(i + 1) };
+            }
+            return .{ .int = -1 }; // NullIndex
+        }
+        if (std.mem.eql(u8, name, "unloadForm")) {
+            self.unloaded_forms.put(self.arena, serial, {}) catch return error.OutOfMemory;
+            return .nil;
+        }
+        if (std.mem.eql(u8, name, "setListObject")) {
+            if (args.len != 1) return self.fail("setListObject(obj)", .{});
+            _ = try self.controlPropWrite(serial, "listObject", args[0]);
+            return .nil;
+        }
+        if (std.mem.eql(u8, name, "removeListObject")) {
+            st.selected = null;
+            return .nil;
+        }
+        return null;
+    }
+
+    /// `x.itemObject[i] := v` — set entry i's bound object.
+    fn controlSetItemObject(self: *Interp, marker: []const u8, index: i64, value: Value) Error!void {
+        if (!std.mem.startsWith(u8, marker, "@ctrlItems:"))
+            return self.fail("not a control item container", .{});
+        const serial = std.fmt.parseInt(u64, marker["@ctrlItems:".len..], 10) catch
+            return self.fail("bad control marker", .{});
+        if (index < 1) return self.fail("itemObject index {d} out of range", .{index});
+        const st = try self.controlStateFor(serial);
+        if (@as(usize, @intCast(index)) > st.entries.items.len)
+            return self.fail("itemObject[{d}] out of range ({d} entries)", .{ index, st.entries.items.len });
+        st.entries.items[@intCast(index - 1)].obj = if (value == .ref) value.ref else null;
+    }
+
+    /// ROM form instantiation: creating a form creates its child
+    /// controls (the class chain's control-typed refs), exactly like
+    /// JADE's windowing runtime.
+    pub fn materializeFormControls(self: *Interp, serial: u64) Error!void {
+        const cname = self.classNameOf(serial) catch return;
+        if (!self.classIsFormControl(cname)) return;
+        var cur = map.findClass(self.host.schema, cname);
+        var hops: usize = 0;
+        while (cur != null and hops < 128) : (hops += 1) {
+            for (cur.?.refs) |r| {
+                // Already bound (re-materializing a live form)?
+                const existing = self.readField(serial, r.name) catch blk: {
+                    self.err = null;
+                    self.cur_line = "";
+                    break :blk null;
+                };
+                if (existing) |cur_v| {
+                    if (cur_v == .ref) continue;
+                }
+                const rt = map.findClass(self.host.schema, r.target) orelse continue;
+                if (!self.classIsFormControl(rt.name)) continue;
+                const cid = self.host.name_to_id.get(rt.name) orelse continue;
+                const created = self.host.tx.createRaw(cid, 1, "") catch |e| {
+                    return self.fail("createRaw({s}): {any}", .{ rt.name, e });
+                };
+                self.writeField(serial, r.name, .{ .ref = created.serial }) catch |e| {
+                    return self.fail("bind control {s}: {any}", .{ r.name, e });
+                };
+            }
+            if (cur.?.parent.len == 0 or std.mem.eql(u8, cur.?.parent, "?")) break;
+            cur = map.findClass(self.host.schema, cur.?.parent);
+        }
+    }
+
     /// Read one field by NAME (dynamic property, relationship ref,
     /// or class constant). Host-facing.
     pub fn readField(self: *Interp, serial: u64, name: []const u8) Error!Value {
+        // GUI control natives: listCount/listObject/itemObject/text/
+        // enabled/modalResult read from interpreter control state.
+        if (try self.controlPropRead(serial, name)) |v| return v;
+        // Niladic control METHOD in property form (`lst.clear;` —
+        // JADE omits parens): delegate to the control native table.
+        if (self.serialIsFormControl(serial)) {
+            if (try self.controlCall(serial, name, &.{})) |v| return v;
+            if (self.err != null) return error.InterpFailed;
+        }
         // Rest-service framework property: the response status.
         if (std.mem.eql(u8, name, "httpStatusCode")) {
             return .{ .int = self.rest_status };
@@ -1563,6 +1991,9 @@ pub const Interp = struct {
     /// Write one field by NAME (dynamic property via setDynamic;
     /// relationship ref via canonical payload splice). Host-facing.
     pub fn writeField(self: *Interp, serial: u64, name: []const u8, value: Value) Error!void {
+        // GUI control natives: enabled/text/listObject/modalResult
+        // write interpreter control state.
+        if (try self.controlPropWrite(serial, name, value)) return;
         // Rest-service framework property: the response status.
         if (std.mem.eql(u8, name, "httpStatusCode")) {
             if (value == .int) self.rest_status = @intCast(@min(@max(value.int, 100), 599));
@@ -1749,6 +2180,9 @@ pub const Interp = struct {
                 return;
             }
         }
+        // JADE ROM app properties the bodies set for UI polish the
+        // facsimile ignores (mousePointer et al.) — tolerated no-ops.
+        if (std.mem.eql(u8, name, "mousePointer")) return;
         return self.fail("no property {s} on class {s}", .{ name, self.host.id_to_name.get(cid) orelse "?" });
     }
 
@@ -2162,6 +2596,20 @@ pub const Interp = struct {
         /// char, `a:b` slice, seq index.
         fn indexOrSlice(self: *ExprParser, v_in: Value) Error!Value {
             var v = v_in;
+            // Control entry container: `ctrl.itemObject[i]` — 1-based
+            // bound-object lookup against interpreter control state.
+            if (v == .text and std.mem.startsWith(u8, v.text, "@ctrlItems:")) {
+                const idx = try self.expr();
+                if (!self.expectOp("]")) return self.interp.fail("unclosed [", .{});
+                if (idx != .int) return self.interp.fail("itemObject[int]", .{});
+                const serial = std.fmt.parseInt(u64, v.text["@ctrlItems:".len..], 10) catch
+                    return self.interp.fail("bad control marker", .{});
+                const st = self.interp.controls.get(serial) orelse return .nil;
+                if (idx.int < 1 or idx.int > @as(i64, @intCast(st.entries.items.len))) return .nil;
+                const e = st.entries.items[@intCast(idx.int - 1)];
+                if (e.obj) |o| return .{ .ref = o };
+                return .nil;
+            }
             // Slice `s[a:b]` / char `s[i]` — the INDEX is any int
             // expression (locals too, not just literals).
             if (v == .text) {
@@ -2289,6 +2737,7 @@ pub const Interp = struct {
                     if (std.mem.eql(u8, t.text, "Space")) return .{ .text = " " };
                     // Lock-mode/timeout framework constants (the host
                     // serializes writers — the values are opaque).
+                    if (frameworkConstValue(t.text)) |n| return .{ .int = n };
                     if (std.mem.eql(u8, t.text, "Exclusive_Lock")) return .{ .int = 1 };
                     if (std.mem.eql(u8, t.text, "Shared_Lock")) return .{ .int = 2 };
                     if (std.mem.startsWith(u8, t.text, "LockTimeout_")) return .{ .int = 0 };
@@ -3062,6 +3511,9 @@ pub const Interp = struct {
             .back_ref = back_ref,
             .where_pred = where_pred,
             .key_field = dict_key_field,
+            // Peer-of dict pairs (BOTH sides dict-typed) keep their
+            // membership as dynamic reference edges under this id.
+            .owner_prop_id = jadePropId(self.arena, ir_class_name, ref_name) catch 0,
         };
         return .{ .coll = info };
     }
@@ -3088,6 +3540,44 @@ pub const Interp = struct {
                 if (!(v == .boolean and v.boolean)) continue;
             }
             try out.append(self.arena, serial);
+        }
+        // Peer-of dict pairs: the back-ref scan cannot see members
+        // (the elem-side ref is itself a dict); their membership
+        // lives as dynamic reference EDGES from the owner under this
+        // ref's property id — computed from the authoritative edge
+        // inventory, unioned with the scan (deduped).
+        if (std.c.getenv("ZOM_DEBUG_DICT") != null) {
+            std.debug.print("[collMembers {s} owner={d} prop={d} scan={d}]\n", .{ coll.ref_name, coll.owner_serial, coll.owner_prop_id, out.items.len });
+        }
+        if (coll.owner_prop_id != 0) {
+            if (self.dynamicEdgeMembers(coll.owner_serial, coll.owner_prop_id)) |edges| {
+                if (std.c.getenv("ZOM_DEBUG_DICT") != null) {
+                    std.debug.print("[edgeMembers {d} under {d}: {d} -> {any}]\n", .{ coll.owner_serial, coll.owner_prop_id, edges.len, edges[0..@min(edges.len, 3)] });
+                }
+                outer: for (edges) |m| {
+                    for (out.items) |s| {
+                        if (s == m) continue :outer;
+                    }
+                    try out.append(self.arena, m);
+                }
+            } else |_| {}
+        }
+        return out.items;
+    }
+
+    /// Committed dynamic reference edges (from_serial, property_id)
+    /// → members. Reads the writer connection so this transaction's
+    /// staged state is visible alongside committed rows.
+    fn dynamicEdgeMembers(self: *Interp, serial: u64, prop_id: u32) Error![]u64 {
+        var stmt = self.host.db.writer.prepare(
+            "SELECT to_serial FROM reference_edges WHERE from_serial = ? AND property_id = ?;",
+        ) catch return error.InterpFailed;
+        defer stmt.finalize();
+        stmt.bindInt(1, @intCast(serial)) catch return error.InterpFailed;
+        stmt.bindInt(2, @intCast(prop_id)) catch return error.InterpFailed;
+        var out: std.ArrayListUnmanaged(u64) = .empty;
+        while ((stmt.step() catch return error.InterpFailed) == .row) {
+            try out.append(self.arena, @intCast(@max(stmt.columnInt(0), 0)));
         }
         return out.items;
     }
@@ -3473,6 +3963,11 @@ pub const Interp = struct {
                 if (std.mem.eql(u8, name, "Decimal")) {
                     return .{ .text = try std.fmt.allocPrint(self.arena, "{d}", .{n}) };
                 }
+                // Decimal display (scale-2 fixed point — see
+                // scalarNative).
+                if (std.mem.eql(u8, name, "display") or std.mem.eql(u8, name, "currencyFormat")) {
+                    return try self.scalarNative(base, name, &.{});
+                }
                 return self.fail("no member {s} on int", .{name});
             },
             .seq => |seq| {
@@ -3594,6 +4089,48 @@ pub const Interp = struct {
     }
 
     fn callOnCore(self: *Interp, recv: Value, name: []const u8, args: []const Value, arg_toks: ?[]const []const jtok.Tok, caller: ?*Frame) Error!Value {
+        // MDI shell + geometry chrome: the web facsimile renders each
+        // form standalone from its .ddx layout — the windowing calls
+        // (client-area math, tab registration, form movement, control
+        // geometry) are tolerated no-ops on ANY receiver, nil
+        // included (JADE calls these through myMainParentForm, which
+        // the web never materializes). Shadowing in-source bodies is
+        // the point: those bodies ARE the shell we do not emulate.
+        if (recv == .nil or recv == .ref) {
+            if (std.mem.eql(u8, name, "getMdiClientArea")) {
+                // (fromLeft, fromTop, width, height) — Real io params
+                // written back as 0 (no MDI client area on the web).
+                if (arg_toks != null and caller != null and arg_toks.?.len >= 1) {
+                    for (arg_toks.?) |at| {
+                        if (at.len == 1 and at[0].kind == .ident) {
+                            try caller.?.locals.put(self.arena, at[0].text, .{ .int = 0 });
+                        }
+                    }
+                }
+                return .nil;
+            }
+            const chrome = [_][]const u8{
+                "move",                          "activate",
+                "calculateChildFormScrollRange", "tabs_AddFormToFormTabArea",
+                "tabs_RemoveFormFromTabArea",    "tabs_HighlightTab",
+                "tabs_SetIconAndCaptionForTab",  "registerFormKeys",
+                "beginTimer",                    "endTimer",
+                "causeEvent",                    "resetFirstChange",
+                "lockEntity",                    "unlockEntity",
+            };
+            for (chrome) |c| {
+                if (std.mem.eql(u8, name, c)) return .nil;
+            }
+            if (std.mem.eql(u8, name, "getLowestControl")) return .nil;
+            // Control geometry (erwTop/erwBottom/… — JADE 3-D border
+            // math feeding move()): zero.
+            if (name.len > 3 and std.mem.startsWith(u8, name, "erw")) return .{ .int = 0 };
+        }
+        // GUI control natives (listCollection/addItem/…) — receiver is
+        // a control-typed instance; these names never exist in-source.
+        if (recv == .ref) {
+            if (try self.controlCall(recv.ref, name, args)) |v| return v;
+        }
         // parseFile(path) — the JADE XML parser protocol: tokenize the
         // file and dispatch startElement/characters/endElement on the
         // parser object (schema-defined state machines).
@@ -3659,6 +4196,28 @@ pub const Interp = struct {
             if (std.mem.eql(u8, name, "add")) {
                 if (args.len != 1 or args[0] != .ref) return self.fail("add(ref)", .{});
                 try self.writeField(args[0].ref, coll.back_ref, .{ .ref = coll.owner_serial });
+                return .nil;
+            }
+            if (std.mem.eql(u8, name, "tryAdd")) {
+                // ROM set semantics: no-op when already a member.
+                if (args.len != 1 or args[0] != .ref) return self.fail("tryAdd(ref)", .{});
+                const members = try self.collMembers(coll);
+                for (members) |m| {
+                    if (m == args[0].ref) return .nil;
+                }
+                try self.writeField(args[0].ref, coll.back_ref, .{ .ref = coll.owner_serial });
+                return .nil;
+            }
+            if (std.mem.eql(u8, name, "tryRemove")) {
+                // ROM set semantics: no-op when not a member.
+                if (args.len != 1 or args[0] != .ref) return self.fail("tryRemove(ref)", .{});
+                const members = try self.collMembers(coll);
+                for (members) |m| {
+                    if (m == args[0].ref) {
+                        try self.writeField(args[0].ref, coll.back_ref, .nil);
+                        return .nil;
+                    }
+                }
                 return .nil;
             }
             if (std.mem.eql(u8, name, "remove")) {
@@ -3855,6 +4414,32 @@ pub const Interp = struct {
                     return self.fail("seqRemoveAt: {any}", .{e});
                 };
                 return .{ .ref = removed };
+            }
+            // tryAdd/tryRemove — ROM set semantics: no-op when the
+            // member is already present / absent.
+            if (std.mem.eql(u8, name, "tryAdd")) {
+                if (args.len != 1 or args[0] != .ref) return self.fail("tryAdd(ref)", .{});
+                // Materialize the backing collection on first use —
+                // a transient TA's dict-typed attr reads hollow until
+                // mutated (moveAgent's tryAdd would silently no-op).
+                const cs = try self.ensureSeq(seq);
+                const members = self.host.tx.seqMembersRaw(cs, self.arena) catch |e| {
+                    return self.fail("seqMembers: {any}", .{e});
+                };
+                for (members) |m| {
+                    if (m == args[0].ref) return .nil;
+                }
+                self.host.tx.seqAppendRaw(cs, args[0].ref) catch |e| {
+                    return self.fail("seqAdd: {any}", .{e});
+                };
+                if (self.seqPeerRefName(seq)) |member_ref| {
+                    self.writeField(args[0].ref, member_ref, .{ .ref = seq.owner_serial }) catch {};
+                }
+                return .nil;
+            }
+            if (std.mem.eql(u8, name, "tryRemove")) {
+                if (args.len != 1 or args[0] != .ref) return self.fail("tryRemove(ref)", .{});
+                return try self.dispatchRef(recv, "remove", args);
             }
             return self.fail("unsupported collection method {s}", .{name});
         }
@@ -4141,6 +4726,11 @@ pub const Interp = struct {
         // bases, not the app schema).
         if (std.mem.endsWith(u8, fname, "TA")) {
             if (std.mem.eql(u8, name, "getModelObject")) {
+                if (std.c.getenv("ZOM_DEBUG_FORM") != null) {
+                    const po0 = self.readField(serial, "myPersistentObject") catch Value.nil;
+                    const mo0 = self.readField(serial, "myModelObject") catch Value.nil;
+                    std.debug.print("[getModelObject native on {s} {d}: myPersistentObject={s} myModelObject={s}]\n", .{ fname, serial, @tagName(po0), @tagName(mo0) });
+                }
                 // THIS TA's persistent target: myPersistentObject /
                 // myModelObject when set — null otherwise (JADE
                 // semantics; a firstInstance fallback would wrongly
@@ -4216,10 +4806,23 @@ pub const Interp = struct {
             try gop.value_ptr.append(self.arena, args[0].ref);
             return .nil;
         }
+        // IntegerArray.add(int) — the register-key plumbing (values
+        // unused; kept so the bodies run).
+        if ((std.mem.eql(u8, name, "add") or std.mem.eql(u8, name, "append")) and
+            args.len == 1 and args[0] == .int and
+            (self.chainHasClass(serial, "ObjectArray") or self.chainHasClass(serial, "Array") or
+                self.chainHasClass(serial, "IntegerArray")))
+        {
+            const gop = try self.array_ints.getOrPut(self.arena, serial);
+            if (!gop.found_existing) gop.value_ptr.* = .empty;
+            try gop.value_ptr.append(self.arena, args[0].int);
+            return .nil;
+        }
         if (std.mem.eql(u8, name, "size") and
             (self.chainHasClass(serial, "ObjectArray") or self.chainHasClass(serial, "Array")))
         {
             if (self.array_members.get(serial)) |ms| return .{ .int = @intCast(ms.items.len) };
+            if (self.array_ints.get(serial)) |ms| return .{ .int = @intCast(ms.items.len) };
             return .{ .int = 0 };
         }
         // Virtual dispatch through the runtime class chain; the
@@ -4820,6 +5423,13 @@ pub const Interp = struct {
     }
 
     /// True when the class chain (incl. inherited) declares `name`.
+    /// Public method lookup (the HTTP form host builds event-call
+    /// args from the found method's params).
+    pub fn findMethodPub(self: *Interp, class_name: []const u8, name: []const u8) ?FoundMethod {
+        const cls = map.findClass(self.host.schema, class_name) orelse return null;
+        return self.findMethodOn(cls, name);
+    }
+
     pub fn hasMethod(self: *Interp, class_name: []const u8, name: []const u8) bool {
         const cls = map.findClass(self.host.schema, class_name) orelse return false;
         return self.findMethodOn(cls, name) != null;
@@ -4840,8 +5450,32 @@ pub const Interp = struct {
     }
 
     fn scalarNative(self: *Interp, recv: Value, name: []const u8, args: []const Value) Error!Value {
+        // Decimal display: the corpus stores scale-2 fixed point
+        // ("3.5" → 350) — .display/currencyFormat render it back
+        // ("3.50" / "$3.50"). Integer receivers are untouched by the
+        // corpus's display uses (only Decimal percentage reaches
+        // here in Erewhon).
+        if (recv == .int and std.mem.eql(u8, name, "display")) {
+            const v = recv.int;
+            const neg = v < 0;
+            const w: u64 = @intCast(if (neg) -v else v);
+            return .{ .text = std.fmt.allocPrint(self.arena, "{s}{d}.{d:0>2}", .{
+                if (neg) "-" else "", w / 100, w % 100,
+            }) catch return error.OutOfMemory };
+        }
+        if (recv == .int and std.mem.eql(u8, name, "currencyFormat")) {
+            const v = recv.int;
+            const neg = v < 0;
+            const w: u64 = @intCast(if (neg) -v else v);
+            return .{ .text = std.fmt.allocPrint(self.arena, "${s}{d}.{d:0>2}", .{
+                if (neg) "-" else "", w / 100, w % 100,
+            }) catch return error.OutOfMemory };
+        }
         // String natives.
         if (recv == .text) {
+            // msgBox(message, caption, icon, buttons) — dialog chrome:
+            // no dialogs in the facsimile; answer "no button".
+            if (std.mem.eql(u8, name, "msgBox")) return .{ .int = 0 };
             // pos(needle, start) — 1-based index at/after start; 0
             // when absent (JADE semantics).
             if (std.mem.eql(u8, name, "pos")) {

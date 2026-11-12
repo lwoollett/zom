@@ -283,6 +283,32 @@ journey_erewhon() {
     step "form caption" 'data-form="AgentCommissionRatesForm"' "$(grep -ao 'data-form="AgentCommissionRatesForm"' "$TMP/eh-form.html" | head -1)" || return 1
     step "form Save button" '>Save</button>' "$(grep -ao '>Save</button>' "$TMP/eh-form.html" | head -1)" || return 1
     step "form combo + list" 'data-name="lstRates"' "$(grep -ao 'data-name="lstRates"' "$TMP/eh-form.html" | head -1)" || return 1
+    # Interactive round-trip: a stateless form re-derives BOTH the
+    # cascade (category click fills rates; rate click loads agents)
+    # and the TA mutation (btnAdd) by replaying the page's __clicks
+    # history; btnSave persists through CommissionRateTA →
+    # addOrRemoveAgents → AgentTA (a real DB edge), and a fresh
+    # reload derives the saved membership from the database.
+    local H1 H2 H3
+    H1=$(curl -s -m 30 -X POST "localhost:$PORT/forms/AgentCommissionRatesForm/cmbCategory_click" --data "cmbCategory=1" \
+        | grep -ao 'name="__clicks" value="[^"]*"' | sed 's/.*value="//;s/"$//')
+    curl -s -m 30 -X POST "localhost:$PORT/forms/AgentCommissionRatesForm/cmbCategory_click" --data "cmbCategory=1" > "$TMP/eh-cat.html"
+    step "cascade fills rates" '3.50' "$(grep -ao '3\.50' "$TMP/eh-cat.html" | head -1)" || return 1
+    H2=$(curl -s -m 30 -X POST "localhost:$PORT/forms/AgentCommissionRatesForm/lstRates_click" --data-urlencode "__clicks=$H1" --data "cmbCategory=1&lstRates=2" \
+        | grep -ao 'name="__clicks" value="[^"]*"' | sed 's/.*value="//;s/"$//')
+    curl -s -m 30 -X POST "localhost:$PORT/forms/AgentCommissionRatesForm/lstRates_click" --data-urlencode "__clicks=$H1" --data "cmbCategory=1&lstRates=2" > "$TMP/eh-rate.html"
+    step "agents loaded" 'Peter Smallsmith' "$(grep -ao 'Peter Smallsmith' "$TMP/eh-rate.html" | head -1)" || return 1
+    H3=$(curl -s -m 30 -X POST "localhost:$PORT/forms/AgentCommissionRatesForm/btnAdd_click" --data-urlencode "__clicks=$H2" --data "cmbCategory=1&lstRates=2&lstAgentsNotUsing=1" \
+        | grep -ao 'name="__clicks" value="[^"]*"' | sed 's/.*value="//;s/"$//')
+    curl -s -m 30 -X POST "localhost:$PORT/forms/AgentCommissionRatesForm/btnAdd_click" --data-urlencode "__clicks=$H2" --data "cmbCategory=1&lstRates=2&lstAgentsNotUsing=1" > "$TMP/eh-add.html"
+    step "btnAdd moves agent" 'lstAgentsUsing' "$(python3 -c \
+        "import re; s=open('$TMP/eh-add.html').read(); m=re.search(r'name=\\\"lstAgentsUsing\\\".*?</select>', s, re.S); o=re.findall(r'>([^<]*)</option>', m.group(0)) if m else []; print('lstAgentsUsing' if any('Smallsmith' in t for t in o) else '')")" || return 1
+    curl -s -m 30 -o "$TMP/eh-save.html" -w "%{http_code}" -X POST "localhost:$PORT/forms/AgentCommissionRatesForm/btnSave_click" \
+        --data-urlencode "__clicks=$H3" --data "cmbCategory=1&lstRates=2&lstAgentsUsing=1" > "$TMP/eh-r7"
+    step "btnSave commits 200" "200" "$(cat "$TMP/eh-r7")" || return 1
+    curl -s -m 30 -X POST "localhost:$PORT/forms/AgentCommissionRatesForm/lstRates_click" --data-urlencode "__clicks=$H1" --data "cmbCategory=1&lstRates=2" > "$TMP/eh-reload.html"
+    step "reload derives saved edge" 'Smallsmith' "$(python3 -c \
+        "import re; s=open('$TMP/eh-reload.html').read(); m=re.search(r'name=\\\"lstAgentsUsing\\\".*?</select>', s, re.S); o=re.findall(r'>([^<]*)</option>', m.group(0)) if m else []; print('Smallsmith' if any('Smallsmith' in t for t in o) else '')")" || return 1
     curl -s -m 30 "localhost:$PORT/forms" > "$TMP/eh-forms-idx.html"
     step "forms index" '/forms/AgentCommissionRatesForm' "$(grep -ao '/forms/AgentCommissionRatesForm' "$TMP/eh-forms-idx.html" | head -1)" || return 1
     pkill -f "zom-jizz.*--serve" 2>/dev/null; sleep 0.5
