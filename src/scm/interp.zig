@@ -60,6 +60,11 @@ fn jadePropId(alloc: std.mem.Allocator, class_name: []const u8, field: []const u
 pub const Value = union(enum) {
     nil,
     int: i64,
+    /// JADE Decimal (scale-2): carried as SCALED hundredths, same
+    /// storage form as the payload property. Arithmetic follows
+    /// decimal promotion rules (dec*dec rescales by /100, dec/int
+    /// plain, int operands promote ×100).
+    dec: i64,
     text: []const u8,
     boolean: bool,
     /// Object reference by serial (JADE object reference; nil-able).
@@ -297,6 +302,10 @@ fn frameworkConstValue(name: []const u8) ?i64 {
     // facsimile renders no dialogs; values unused).
     if (std.mem.startsWith(u8, name, "MsgBox_")) return 0;
     if (std.mem.startsWith(u8, name, "MTI_")) return 0;
+    // Object-event notification kinds (the cart's beginNotification
+    // plumbing — values unused, delivery is a no-op).
+    if (std.mem.startsWith(u8, name, "Object_")) return 0;
+    if (std.mem.startsWith(u8, name, "Response_")) return 0;
     const map_ = .{
         .{ "NullIndex", -1 },
         .{ "Busy", 11 },
@@ -328,6 +337,9 @@ pub const Interp = struct {
     /// ObjectArray membership (JADE Array objects: serial → member
     /// serials in add order) — the REST DTO-array surface.
     array_members: std.AutoHashMapUnmanaged(u64, std.ArrayListUnmanaged(u64)) = .empty,
+    /// The shop session's client (app.setClient/getClient; seeded
+    /// from ZOM_APP_CLIENT for exec-driven flows).
+    app_client: ?u64 = null,
     /// IntegerArray membership (serial → int values in add order).
     array_ints: std.AutoHashMapUnmanaged(u64, std.ArrayListUnmanaged(i64)) = .empty,
     /// GUI control state keyed by control serial (the JADE forms
@@ -406,10 +418,10 @@ pub const Interp = struct {
         const r = self.runFrame(found.decl_class, found.method, self_serial, args, null) catch |e| {
             // The transient sweep runs even on failure (JADE
             // transients die at transaction end regardless).
-            if (!self.suppress_sweep) self.sweepTransientTAs(self_serial);
+            if (!self.suppress_sweep) self.sweepTransientTAs(self_serial, false);
             return e;
         };
-        if (!self.suppress_sweep) self.sweepTransientTAs(self_serial);
+        if (!self.suppress_sweep) self.sweepTransientTAs(self_serial, false);
         return r;
     }
 
@@ -418,17 +430,40 @@ pub const Interp = struct {
     /// delete their own; subordinate-created ones would leak (an
     /// AddressTA holding myModelTA to its deleted parent fails commit
     /// validation).
-    fn sweepTransientTAs(self: *Interp, self_serial: ?u64) void {
+    /// Host-facing sweep (the exec `end` bracket) — DEEP: framework
+    /// TA/TI objects AND all transient-class instances (CartItem,
+    /// DTOs...) die; mid-request DTOs are the HTTP path's explicit
+    /// cleanup instead.
+    pub fn sweepTransientTAsPub(self: *Interp, self_serial: ?u64) void {
+        self.sweepTransientTAs(self_serial, true);
+    }
+
+    fn sweepTransientTAs(self: *Interp, self_serial: ?u64, deep: bool) void {
         // Iterate STAGED objects directly: allInstancesRaw charges an
         // iterator per class and its `catch continue` silently
         // swallowed budget exhaustion — the sweep then did NOTHING
         // and leaked subordinate TAs (InvalidReference at commit).
+        // Victims: framework TA/TI classes AND every staged object of
+        // a transient class (CartItem et al. — left behind, their
+        // refs to swept TAs dangle).
         var victims: std.ArrayListUnmanaged(u64) = .empty;
         for ([2]*const @TypeOf(self.host.tx.created){ &self.host.tx.created, &self.host.tx.updated }) |staged_map| {
             var it = staged_map.iterator();
             while (it.next()) |e| {
                 const cname = self.host.id_to_name.get(e.value_ptr.class_id) orelse continue;
-                if (!std.mem.endsWith(u8, cname, "TA") and !std.mem.endsWith(u8, cname, "TI") and
+                var transient_class = false;
+                var cur = map.findClass(self.host.schema, cname);
+                var hops: usize = 0;
+                while (cur) |cc| : (hops += 1) {
+                    if (cc.transient) {
+                        transient_class = true;
+                        break;
+                    }
+                    if (cc.parent.len == 0 or hops >= 128) break;
+                    cur = map.findClass(self.host.schema, cc.parent);
+                }
+                if (!(deep and transient_class) and
+                    !std.mem.endsWith(u8, cname, "TA") and !std.mem.endsWith(u8, cname, "TI") and
                     !std.mem.eql(u8, cname, "TransactionImplementor")) continue;
                 if (self_serial) |ss| {
                     if (e.key_ptr.* == ss) continue;
@@ -2202,6 +2237,12 @@ pub const Interp = struct {
                 .decimal => .{ .decimal = v },
                 else => return self.fail("integer into {s} property", .{@tagName(kind)}),
             },
+            // A computed Decimal flows raw (it is already hundredths).
+            .dec => |v| switch (kind) {
+                .decimal => .{ .decimal = v },
+                .int_signed, .int_unsigned => return self.fail("decimal into {s} property", .{@tagName(kind)}),
+                else => return self.fail("decimal into {s} property", .{@tagName(kind)}),
+            },
             .text => |s| .{ .text = s },
             .boolean => |b| .{ .boolean = b },
             .ref => |s| .{ .reference = .{ .database_id = self.host.db.db_id, .serial = s } },
@@ -2232,7 +2273,7 @@ pub const Interp = struct {
             .uint => |v| .{ .int = @intCast(v) },
             .text => |s| .{ .text = s },
             .reference => |oid| .{ .ref = oid.serial },
-            .decimal => |v| .{ .int = v },
+            .decimal => |v| .{ .dec = v },
             .date => |v| .{ .int = v },
             .time => |v| .{ .int = v },
             .timestamp => |v| .{ .int = v },
@@ -2371,6 +2412,17 @@ pub const Interp = struct {
                 const op = t.text;
                 self.pos += 1;
                 const right = try self.mulExpr();
+                // Decimal promotion: JADE Integer ops promote to
+                // Decimal when either side is one (the int is
+                // UNSCALED — ×100 into hundredths space).
+                if (left == .dec or right == .dec) {
+                    const lh: i64 = if (left == .dec) left.dec else left.int * 100;
+                    const rh: i64 = if (right == .dec) right.dec else right.int * 100;
+                    if (left != .int and left != .dec) return self.interp.fail("+/- on non-numbers ({s})", .{@tagName(left)});
+                    if (right != .int and right != .dec) return self.interp.fail("+/- on non-numbers ({s})", .{@tagName(right)});
+                    left = .{ .dec = if (op[0] == '+') lh + rh else lh - rh };
+                    continue;
+                }
                 if (left != .int or right != .int) return self.interp.fail("+/- on non-integers ({s} {s} {s})", .{ @tagName(left), op, @tagName(right) });
                 left = .{ .int = if (op[0] == '+') left.int + right.int else left.int - right.int };
             }
@@ -2388,6 +2440,34 @@ pub const Interp = struct {
                 } else break;
                 self.pos += 1;
                 const right = try self.unary();
+                // Decimal scale-2 arithmetic: dec*dec rescales /100
+                // (hundredths × hundredths); dec*int and dec/int are
+                // plain (the int is an unscaled count); int/dec and
+                // dec/dec promote.
+                if ((std.mem.eql(u8, op, "*") or std.mem.eql(u8, op, "/")) and (left == .dec or right == .dec)) {
+                    if (left != .int and left != .dec) return self.interp.fail("{s} on non-number {s}", .{ op, @tagName(left) });
+                    if (right != .int and right != .dec) return self.interp.fail("{s} on non-number {s}", .{ op, @tagName(right) });
+                    if (std.mem.eql(u8, op, "*")) {
+                        left = if (left == .dec and right == .dec)
+                            .{ .dec = @divTrunc(left.dec * right.dec, 100) }
+                        else if (left == .dec)
+                            .{ .dec = left.dec * right.int }
+                        else
+                            .{ .dec = left.int * right.dec };
+                    } else {
+                        if (right == .int and right.int == 0) return self.interp.fail("division by zero", .{});
+                        if (right == .dec and right.dec == 0) return self.interp.fail("division by zero", .{});
+                        left = if (left == .dec and right == .int)
+                            .{ .dec = @divTrunc(left.dec, right.int) }
+                        else if (left == .int and right == .dec)
+                            .{ .dec = @divTrunc(left.int * 10_000, right.dec) }
+                        else if (left == .dec and right == .dec)
+                            .{ .dec = @divTrunc(left.dec * 100, right.dec) }
+                        else
+                            .{ .dec = @divTrunc(left.int * 100, right.int) };
+                    }
+                    continue;
+                }
                 if (left != .int or right != .int) return self.interp.fail("{s} on non-integers", .{op});
                 left = switch (op[0]) {
                     '*' => .{ .int = left.int * right.int },
@@ -2425,6 +2505,7 @@ pub const Interp = struct {
                 if (t.kind == .op and std.mem.eql(u8, t.text, "-")) {
                     self.pos += 1;
                     const v = try self.unary();
+                    if (v == .dec) return .{ .dec = -v.dec };
                     if (v != .int) return self.interp.fail("unary - on non-integer", .{});
                     return .{ .int = -v.int };
                 }
@@ -3608,7 +3689,8 @@ pub const Interp = struct {
             const va = try self.readKeyPath(a, path);
             const vb = try self.readKeyPath(b, path);
             const ord: i64 = switch (va) {
-                .int => |x| if (vb == .int) x - vb.int else tagOrd(va, vb),
+                .int => |x| if (vb == .int) x - vb.int else if (vb == .dec) x * 100 - vb.dec else tagOrd(va, vb),
+                .dec => |x| if (vb == .dec) x - vb.dec else if (vb == .int) x - vb.int * 100 else tagOrd(va, vb),
                 .text => |x| if (vb == .text) cmpText(x, vb.text) else tagOrd(va, vb),
                 .ref => |x| if (vb == .ref) @as(i64, @intCast(x)) - @as(i64, @intCast(vb.ref)) else tagOrd(va, vb),
                 .nil => if (vb == .nil) 0 else -1,
@@ -3622,8 +3704,8 @@ pub const Interp = struct {
     }
 
     fn tagOrd(a: Value, b: Value) i64 {
-        const an: i64 = @intFromEnum(a);
-        const bn: i64 = @intFromEnum(b);
+        const an: i64 = @backingInt(a);
+        const bn: i64 = @backingInt(b);
         return an - bn;
     }
 
@@ -4076,6 +4158,22 @@ pub const Interp = struct {
                     return try self.scalarNative(base, name, &.{});
                 }
                 return self.fail("no member {s} on int", .{name});
+            },
+            .dec => {
+                // Decimal natives in property form
+                // (`percentage.display`, `price.String`).
+                if (std.mem.eql(u8, name, "String") or std.mem.eql(u8, name, "StringUtf8") or
+                    std.mem.eql(u8, name, "Decimal"))
+                {
+                    return .{ .text = try self.toText(base) };
+                }
+                if (std.mem.eql(u8, name, "display") or std.mem.eql(u8, name, "currencyFormat")) {
+                    return try self.scalarNative(base, name, &.{});
+                }
+                if (std.mem.eql(u8, name, "Integer")) {
+                    return .{ .int = @divTrunc(base.dec, 100) };
+                }
+                return self.fail("no member {s} on dec", .{name});
             },
             .seq => |seq| {
                 // Niladic collection operations in property form
@@ -4643,7 +4741,7 @@ pub const Interp = struct {
                 return self.fail("only collection operations are supported on collections", .{});
             },
             .ref => return self.dispatchRefFull(recv, name, args, arg_toks, caller),
-            .int, .text, .boolean, .nil => {
+            .int, .dec, .text, .boolean, .nil => {
                 // app.<member>.get() — the per-request ViewController.
                 if (recv == .text and std.mem.eql(u8, name, "get")) {
                     if (self.host.orb) |orb| {
@@ -4711,6 +4809,29 @@ pub const Interp = struct {
                 // (36-char, orbkit's uuidV4 shape).
                 if (recv == .text and std.mem.eql(u8, recv.text, "app") and std.mem.eql(u8, name, "generateUuid")) {
                     return .{ .text = try self.uuidV4() };
+                }
+                // app.actualTimeServer() — Utilities@getServerTimeStamp's
+                // backing native (TimeStamp flows as epoch-ms).
+                if (recv == .text and std.mem.eql(u8, recv.text, "app") and
+                    (std.mem.eql(u8, name, "actualTimeServer") or std.mem.eql(u8, name, "getServerTimeStamp")))
+                {
+                    return .{ .int = database_mod_wallclock_ms() };
+                }
+                // The shop client: JADE's app instance holds myClient
+                // (set at login). The facsimile keeps a session slot,
+                // seeded from ZOM_APP_CLIENT for exec/drivers.
+                if (recv == .text and std.mem.eql(u8, recv.text, "app") and std.mem.eql(u8, name, "getClient")) {
+                    if (self.app_client) |c| return .{ .ref = c };
+                    if (std.c.getenv("ZOM_APP_CLIENT")) |sv| {
+                        if (std.fmt.parseInt(u64, std.mem.trim(u8, std.mem.span(sv), " \t"), 10) catch null) |c| {
+                            return .{ .ref = c };
+                        }
+                    }
+                    return .nil;
+                }
+                if (recv == .text and std.mem.eql(u8, recv.text, "app") and std.mem.eql(u8, name, "setClient") and args.len == 1 and args[0] == .ref) {
+                    self.app_client = args[0].ref;
+                    return .nil;
                 }
                 return self.scalarNative(recv, name, args);
             },
@@ -4898,6 +5019,12 @@ pub const Interp = struct {
             // Pessimistic locks: the host serializes writers on one
             // mutex — always granted.
             return .{ .boolean = true };
+        }
+        // Object-event notifications (the cart listens for item
+        // delete/update): the facsimile has no async event delivery —
+        // register/unregister as no-ops.
+        if (std.mem.eql(u8, name, "beginNotification") or std.mem.eql(u8, name, "endNotification")) {
+            return .nil;
         }
         // isKindOf/isMemberOf: class-membership tests. The argument
         // is a class reference — extent values carry the class name.
@@ -5575,15 +5702,15 @@ pub const Interp = struct {
         // ("3.50" / "$3.50"). Integer receivers are untouched by the
         // corpus's display uses (only Decimal percentage reaches
         // here in Erewhon).
-        if (recv == .int and std.mem.eql(u8, name, "display")) {
-            const v = recv.int;
+        if ((recv == .int or recv == .dec) and std.mem.eql(u8, name, "display")) {
+            const v = if (recv == .dec) recv.dec else recv.int;
             const neg = v < 0;
             const w: u64 = @intCast(if (neg) -v else v);
             return .{ .text = std.fmt.allocPrint(self.arena, "{s}{d}.{d:0>2}", .{
                 if (neg) "-" else "", w / 100, w % 100,
             }) catch return error.OutOfMemory };
         }
-        if (recv == .int and std.mem.eql(u8, name, "currencyFormat")) {
+        if ((recv == .int or recv == .dec) and std.mem.eql(u8, name, "currencyFormat")) {
             const v = recv.int;
             const neg = v < 0;
             const w: u64 = @intCast(if (neg) -v else v);
@@ -5637,7 +5764,7 @@ pub const Interp = struct {
                 return .{ .int = args[0].int * 1000 };
             }
             if (std.mem.eql(u8, name, "String") or std.mem.eql(u8, name, "StringUtf8")) {
-                return .{ .text = try std.fmt.allocPrint(self.arena, "{d}", .{recv.int}) };
+                return .{ .text = try self.toText(recv) };
             }
             if (std.mem.eql(u8, name, "Decimal")) {
                 // Integer → Decimal units at the corpus's fixed scale:
@@ -5735,6 +5862,18 @@ pub const Interp = struct {
                 else => return self.fail("bad comparison {s}", .{op}),
             } };
         }
+        if ((l == .int or l == .dec) and (r == .int or r == .dec)) {
+            // Mixed decimal/integer: the int promotes ×100 (unscaled
+            // count into hundredths).
+            const lh: i64 = if (l == .dec) l.dec else l.int * 100;
+            const rh: i64 = if (r == .dec) r.dec else r.int * 100;
+            return .{ .boolean = switch (op[0]) {
+                '=' => lh == rh,
+                '<' => if (op.len > 1 and op[1] == '>') lh != rh else if (op.len > 1 and op[1] == '=') lh <= rh else lh < rh,
+                '>' => if (op.len > 1 and op[1] == '=') lh >= rh else lh > rh,
+                else => return self.fail("bad comparison {s}", .{op}),
+            } };
+        }
         if (l == .text and r == .text) {
             const ord = std.mem.order(u8, l.text, r.text);
             return .{ .boolean = switch (op[0]) {
@@ -5766,6 +5905,13 @@ pub const Interp = struct {
         return switch (v) {
             .text => |s| s,
             .int => |i| try std.fmt.allocPrint(self.arena, "{d}", .{i}),
+            // Decimal displays at its scale-2 face value.
+            .dec => |d| blk: {
+                const neg = d < 0;
+                const a: u64 = @intCast(if (neg) -d else d);
+                const s = try std.fmt.allocPrint(self.arena, "{s}{d}.{d:0>2}", .{ if (neg) "-" else "", a / 100, a % 100 });
+                break :blk s;
+            },
             .boolean => |b| if (b) "true" else "false",
             .nil => "",
             .ref => return self.fail("object reference in string concatenation", .{}),

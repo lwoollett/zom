@@ -50,6 +50,8 @@ const Shell = struct {
     scm_dir: []const u8 = "",
     root_serial: u64 = 0,
     last_serial: u64 = 0,
+    /// begin/end bracket: transient sweep suppressed until `end`.
+    suppress_sweep: bool = false,
     out: *Io.Writer,
 
     fn ensureTx(self: *Shell) !*zom.Transaction {
@@ -520,6 +522,28 @@ fn runCommand(sh: *Shell, cmd: []const u8) !bool {
     const op = toks[0];
     const rest = toks[1..ntok];
 
+    // begin/end — JADE transaction bracketing for multi-call units
+    // of work (the shop cart): the transient sweep fires at top-level
+    // method exit ≙ transaction end, so a driver composing several
+    // calls into ONE unit arms the bracket; `end` sweeps once.
+    if (std.mem.eql(u8, op, "begin")) {
+        sh.suppress_sweep = true;
+        try out.print("begun\n", .{});
+        return false;
+    }
+    if (std.mem.eql(u8, op, "end")) {
+        sh.suppress_sweep = false;
+        if (sh.ensureTx()) |t| {
+            var host = try zom.scm.interp.Host.init(sh.arena, sh.db, t, sh.schema, sh.classes);
+            host.root_serial = sh.root_serial;
+            host.controller = sh.controller;
+            var interp = zom.scm.interp.Interp{ .arena = sh.arena, .host = &host };
+            interp.sweepTransientTAsPub(null);
+        } else |_| {}
+        try out.print("ended\n", .{});
+        return false;
+    }
+
     if (std.mem.eql(u8, op, "call")) {
         // call <Class.method> <serial|last|root> [param=value ...]
         if (ntok < 2 or std.mem.indexOfScalar(u8, rest[0], '.') == null) {
@@ -559,6 +583,7 @@ fn runCommand(sh: *Shell, cmd: []const u8) !bool {
         host.scm_dir = sh.scm_dir;
         host.read_file = readScriptFile;
         var interp = zom.scm.interp.Interp{ .arena = sh.arena, .host = &host };
+        interp.suppress_sweep = sh.suppress_sweep;
         const result = interp.runMethod(class_name, method_name, self_serial, args.items) catch |e| {
             try out.print("interp: {any}: {s}\n", .{ e, interp.err orelse "" });
             return false;
@@ -567,6 +592,12 @@ fn runCommand(sh: *Shell, cmd: []const u8) !bool {
         switch (result) {
             .nil => try out.print("null", .{}),
             .int => |v| try out.print("{d}", .{v}),
+            .dec => |v| blk: {
+                const neg = v < 0;
+                const a: u64 = @intCast(if (neg) -v else v);
+                try out.print("{s}{d}.{d:0>2}", .{ if (neg) "-" else "", a / 100, a % 100 });
+                break :blk;
+            },
             .text => |v| try out.print("\"{s}\"", .{v}),
             .boolean => |v| try out.print("{}", .{v}),
             .ref => |v| try out.print("@{d}", .{v}),
