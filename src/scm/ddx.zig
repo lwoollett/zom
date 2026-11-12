@@ -408,32 +408,62 @@ fn endsWithTag(tag: []const u8, suffix: []const u8) bool {
     return std.mem.endsWith(u8, tag, suffix);
 }
 
-fn renderControl(alloc: std.mem.Allocator, w: *std.Io.Writer, form: *const Form, c: *const Control, parent_w: i32, parent_h: i32) anyerror!void {
+fn renderControl(alloc: std.mem.Allocator, w: *std.Io.Writer, form: *const Form, c: *const Control, parent_w: i32, parent_h: i32, state: ?*const FormState) anyerror!void {
     const style = try boxStyle(alloc, c, parent_w, parent_h);
     const box = effectiveBox(c, parent_w, parent_h);
     const cap = try esc(alloc, c.caption);
+    const snap: ?*const ControlSnapshot = if (state) |st| st.find(c.name) else null;
+    const value: []const u8 = if (snap) |s| (if (s.text.len > 0) try esc(alloc, s.text) else cap) else cap;
+    const dis: []const u8 = if (snap) |s| (if (!s.enabled) " disabled" else "") else "";
     if (endsWithTag(c.tag, "Button")) {
+        if (state != null) {
+            // Interactive: submit to the button's click handler.
+            try w.print("<button type=\"submit\" class=\"jc jc-btn\" data-name=\"{s}\" formaction=\"/forms/{s}/{s}_click\" style=\"{s}\"{s}>{s}</button>", .{ c.name, form.name, c.name, style, dis, cap });
+            return;
+        }
         try w.print("<button type=\"button\" class=\"jc jc-btn\" data-name=\"{s}\" style=\"{s}\">{s}</button>", .{ c.name, style, cap });
         return;
     }
     if (endsWithTag(c.tag, "TextBox")) {
-        try w.print("<input class=\"jc jc-txt\" data-name=\"{s}\" style=\"{s}\" value=\"{s}\">", .{ c.name, style, cap });
+        try w.print("<input class=\"jc jc-txt\" name=\"{s}\" data-name=\"{s}\" style=\"{s}\" value=\"{s}\"{s}\">", .{ c.name, c.name, style, value, dis });
         return;
     }
-    if (endsWithTag(c.tag, "ComboBox")) {
-        try w.print("<select class=\"jc jc-cmb\" data-name=\"{s}\" style=\"{s}\"></select>", .{ c.name, style });
-        return;
-    }
-    if (endsWithTag(c.tag, "ListBox")) {
-        try w.print("<select class=\"jc jc-lst\" data-name=\"{s}\" style=\"{s}\" size=\"5\" multiple></select>", .{ c.name, style });
+    if (endsWithTag(c.tag, "ComboBox") or endsWithTag(c.tag, "ListBox")) {
+        const multi: []const u8 = if (state == null and endsWithTag(c.tag, "ListBox")) " multiple" else "";
+        const size: []const u8 = if (endsWithTag(c.tag, "ListBox")) " size=\"5\"" else "";
+        // A selection IS a JADE click: auto-submit so every real
+        // click lands in the form's __clicks history (the replay
+        // then runs only events the user actually fired).
+        const chg: []const u8 = if (snap != null) " onchange=\"this.form.submit()\"" else "";
+        try w.print("<select class=\"jc jc-{s}\" name=\"{s}\" data-name=\"{s}\" style=\"{s}\"{s}{s}{s}{s}>", .{
+            if (endsWithTag(c.tag, "ListBox")) "lst" else "cmb",
+            c.name,
+            c.name,
+            style,
+            size,
+            multi,
+            chg,
+            dis,
+        });
+        if (snap) |s| {
+            if (s.options.len == 0) {
+                try w.print("<option value=\"0\"></option>", .{});
+            }
+            for (s.options, 0..) |o, i| {
+                try w.print("<option value=\"{d}\"{s}>{s}</option>", .{ i + 1, if (o.selected) " selected" else "", try esc(alloc, o.label) });
+            }
+        }
+        try w.writeAll("</select>");
         return;
     }
     if (endsWithTag(c.tag, "CheckBox")) {
-        try w.print("<label class=\"jc jc-chk\" data-name=\"{s}\" style=\"{s}\"><input type=\"checkbox\"> {s}</label>", .{ c.name, style, cap });
+        const ck: []const u8 = if (snap) |s| (if (s.checked) " checked" else "") else "";
+        try w.print("<label class=\"jc jc-chk\" data-name=\"{s}\" style=\"{s}\"><input type=\"checkbox\" name=\"{s}\"{s}{s}> {s}</label>", .{ c.name, style, c.name, ck, dis, cap });
         return;
     }
     if (endsWithTag(c.tag, "OptionButton")) {
-        try w.print("<label class=\"jc jc-opt\" data-name=\"{s}\" style=\"{s}\"><input type=\"radio\"> {s}</label>", .{ c.name, style, cap });
+        const ck: []const u8 = if (snap) |s| (if (s.checked) " checked" else "") else "";
+        try w.print("<label class=\"jc jc-opt\" data-name=\"{s}\" style=\"{s}\"><input type=\"radio\" name=\"{s}\"{s}{s}> {s}</label>", .{ c.name, style, c.name, ck, dis, cap });
         return;
     }
     if (endsWithTag(c.tag, "Table")) {
@@ -469,26 +499,46 @@ fn renderControl(alloc: std.mem.Allocator, w: *std.Io.Writer, form: *const Form,
         // top-left with the caption OVERLAYING the top edge — the
         // legend floats on the border, padding stays zero.
         try w.print("<fieldset class=\"jc jc-grp\" data-name=\"{s}\" style=\"{s}\"><legend>{s}</legend>", .{ c.name, style, cap });
-        try renderChildList(alloc, w, form, c.children.items, box.width, box.height);
+        try renderChildList(alloc, w, form, c.children.items, box.width, box.height, state);
         try w.writeAll("</fieldset>");
         return;
     }
     // Containers and unknown typed controls: a positioned div that
     // carries its children (coordinates are parent-relative).
     try w.print("<div class=\"jc jc-cc\" data-name=\"{s}\" style=\"{s}\">", .{ c.name, style });
-    try renderChildList(alloc, w, form, c.children.items, box.width, box.height);
+    try renderChildList(alloc, w, form, c.children.items, box.width, box.height, state);
     try w.writeAll("</div>");
 }
 
-fn renderChildList(alloc: std.mem.Allocator, w: *std.Io.Writer, form: *const Form, children: []const u32, parent_w: i32, parent_h: i32) anyerror!void {
+fn renderChildList(alloc: std.mem.Allocator, w: *std.Io.Writer, form: *const Form, children: []const u32, parent_w: i32, parent_h: i32, state: ?*const FormState) anyerror!void {
     for (children) |idx| {
-        try renderControl(alloc, w, form, &form.controls.items[idx], parent_w, parent_h);
+        try renderControl(alloc, w, form, &form.controls.items[idx], parent_w, parent_h, state);
     }
 }
 
-fn renderChildren(alloc: std.mem.Allocator, w: *std.Io.Writer, form: *const Form, parent: *const Control) anyerror!void {
-    return renderChildList(alloc, w, form, parent.children.items, parent.width, parent.height);
-}
+/// Interactive-form runtime snapshot: one control's live state as
+/// captured by the HTTP host after running the form's methods.
+pub const ControlOption = struct { label: []const u8, selected: bool = false };
+
+pub const ControlSnapshot = struct {
+    text: []const u8 = "",
+    enabled: bool = true,
+    checked: bool = false,
+    options: []const ControlOption = &.{},
+};
+
+pub const StateEntry = struct { name: []const u8, snap: ControlSnapshot };
+
+pub const FormState = struct {
+    controls: []const StateEntry = &.{},
+
+    pub fn find(self: *const FormState, name: []const u8) ?*const ControlSnapshot {
+        for (self.controls) |*e| {
+            if (std.mem.eql(u8, e.name, name)) return &e.snap;
+        }
+        return null;
+    }
+};
 
 const page_css =
     \\body{margin:0;background:#3a6ea5;font:11px Tahoma,"MS Sans Serif",sans-serif}
@@ -523,8 +573,29 @@ pub fn renderFormHtml(alloc: std.mem.Allocator, form: *const Form) ![]const u8 {
     try w.print("<div class=\"jade-client\" style=\"width:{d}px;height:{d}px\">", .{
         @max(form.client_width, 200), @max(form.client_height, 100),
     });
-    try renderChildList(alloc, w, form, form.children.items, form.client_width, form.client_height);
+    try renderChildList(alloc, w, form, form.children.items, form.client_width, form.client_height, null);
     try w.writeAll("</div></div></body></html>");
+    return try aw.toOwnedSlice();
+}
+
+/// Interactive form page: the same layout, but controls carry the
+/// RUNTIME state captured after the host ran the form's methods —
+/// selects populated (listCollection + displayEntry), inputs valued,
+/// buttons submitting to their click handlers.
+pub fn renderFormHtmlState(alloc: std.mem.Allocator, form: *const Form, state: *const FormState, clicks: []const u8) ![]const u8 {
+    var aw: std.Io.Writer.Allocating = .init(alloc);
+    const w = &aw.writer;
+    const title = if (form.caption.len > 0) form.caption else form.name;
+    try w.print("<!doctype html><html><head><meta charset=\"utf-8\"><title>{s}</title><style>{s}</style></head><body>", .{ try esc(alloc, title), page_css });
+    const cw = @max(form.client_width, 200);
+    try w.print("<div class=\"jade-form\" data-form=\"{s}\" style=\"width:{d}px\"><div class=\"jade-titlebar\">{s}</div>", .{
+        form.name, cw + 4, try esc(alloc, title),
+    });
+    try w.print("<form method=\"post\" action=\"/forms/{s}\"><input type=\"hidden\" name=\"__clicks\" value=\"{s}\"><div class=\"jade-client\" style=\"width:{d}px;height:{d}px\">", .{
+        form.name, try esc(alloc, clicks), @max(form.client_width, 200), @max(form.client_height, 100),
+    });
+    try renderChildList(alloc, w, form, form.children.items, form.client_width, form.client_height, state);
+    try w.writeAll("</div></form></div></body></html>");
     return try aw.toOwnedSlice();
 }
 

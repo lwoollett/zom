@@ -695,6 +695,366 @@ pub const Server = struct {
         return respondWithHeaders(conn, status, content_type, out, extra[0..nextra]);
     }
 
+    /// The interactive .ddx form surface. GET /forms/<Form>: create
+    /// the transient form (with controls), run `formLoad`, snapshot
+    /// control state, render the layout with live options/values.
+    /// POST /forms/<Form>/<event>: same re-materialization, posted
+    /// control state applied (select index → listObject; fields →
+    /// text), then the event method RUNS (btnSave_click → doSave →
+    /// CommissionRateTA persists), transient graph deleted, commit,
+    /// re-render. Round-trip state travels in the form fields —
+    /// stateless, like JADE's client-side form post.
+    fn serveForm(self: *Server, conn: net.Conn, fname: []const u8, event: ?[]const u8, body: []const u8) !void {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+
+        var arena_state = std.heap.ArenaAllocator.init(self.alloc);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+
+        const class_id = self.by_name.get(fname) orelse
+            return respond(conn, 404, "text/plain", "no such form class", null);
+
+        var session = self.db.session();
+        defer session.deinit();
+        var tx = try session.begin(.read_write);
+        defer tx.deinit();
+
+        const form_obj = try tx.createRaw(class_id, 1, "");
+        var host = try zom.scm.interp.Host.init(arena, self.db, &tx, self.schema, self.classes);
+        host.controller = self.controller;
+        host.read_file = readFileIo;
+        host.root_serial = self.rootSerialLocked();
+        var interp = zom.scm.interp.Interp{ .arena = arena, .host = &host };
+        // The form's TA graph lives across formLoad + event calls;
+        // request-scoped cleanup (below) replaces the per-call sweep.
+        interp.suppress_sweep = true;
+        try interp.materializeFormControls(form_obj.serial);
+
+        if (interp.hasMethod(fname, "formLoad")) {
+            std.debug.print("[form-req {s} event={?s} form={d}]\n", .{ fname, event, form_obj.serial });
+            _ = interp.runMethod(fname, "formLoad", form_obj.serial, &.{}) catch {
+                const msg = interp.err orelse "formLoad failed";
+                tx.abort();
+                return respond(conn, 500, "text/plain", msg, null);
+            };
+        }
+
+        var redirect_after: ?[]const u8 = null;
+        // The page's CLICK HISTORY (`__clicks` — a hidden field the
+        // renderer accumulates): each entry is one fired event plus
+        // the control state posted with it. A stateless form re-
+        // derives BOTH the cascades and the button mutations by
+        // replaying exactly that sequence (btnAdd's TA move dies
+        // with its request otherwise — the GUI state round-trips,
+        // the TA state does not).
+        const ClickEntry = struct { event: []const u8, kvs: []const [2][]const u8 };
+        var click_history: std.ArrayListUnmanaged(ClickEntry) = .empty;
+        {
+            var it0 = std.mem.splitScalar(u8, body, '&');
+            while (it0.next()) |pair| {
+                const eq = std.mem.indexOfScalar(u8, pair, '=') orelse continue;
+                if (!std.mem.eql(u8, pair[0..eq], "__clicks")) continue;
+                const hist = percentDecode(arena, pair[eq + 1 ..]);
+                var hit = std.mem.splitScalar(u8, hist, ';');
+                while (hit.next()) |entry| {
+                    if (entry.len == 0) continue;
+                    var kvs: std.ArrayListUnmanaged([2][]const u8) = .empty;
+                    var eit = std.mem.splitScalar(u8, entry, ',');
+                    var ev_name: []const u8 = "";
+                    while (eit.next()) |kv| {
+                        const keq = std.mem.indexOfScalar(u8, kv, '=') orelse continue;
+                        const k = kv[0..keq];
+                        const v = percentDecode(arena, kv[keq + 1 ..]);
+                        if (std.mem.eql(u8, k, "event")) {
+                            ev_name = v;
+                        } else {
+                            try kvs.append(arena, .{ k, v });
+                        }
+                    }
+                    if (ev_name.len > 0 and interp.hasMethod(fname, ev_name)) {
+                        try click_history.append(arena, .{ .event = ev_name, .kvs = kvs.items });
+                    }
+                }
+            }
+        }
+        var target_kvs: std.ArrayListUnmanaged([2][]const u8) = .empty;
+        {
+            var it1 = std.mem.splitScalar(u8, body, '&');
+            while (it1.next()) |pair| {
+                const eq = std.mem.indexOfScalar(u8, pair, '=') orelse continue;
+                if (std.mem.eql(u8, pair[0..eq], "__clicks")) continue;
+                try target_kvs.append(arena, .{ pair[0..eq], percentDecode(arena, pair[eq + 1 ..]) });
+            }
+        }
+        if (event) |ev| {
+            if (interp.findMethodPub(fname, ev) == null) {
+                tx.abort();
+                return respond(conn, 404, "text/plain", "no such event", null);
+            }
+            try click_history.append(arena, .{ .event = ev, .kvs = target_kvs.items });
+
+            // Replay the full click sequence, then the target event
+            // (it is the LAST history entry — the append above).
+            var history_i: usize = 0;
+            while (history_i < click_history.items.len) : (history_i += 1) {
+                const entry = click_history.items[history_i];
+                const is_target = history_i == click_history.items.len - 1;
+                // Posted control state — WORKLIST FIXPOINT: a pending
+                // selection applies only when its list EXISTS (formLoad
+                // or an earlier replay populated it); each application
+                // runs that control's own `_click` (the cascade
+                // derivation — cmbCategory click fills lstRates,
+                // lstRates click loads the agents), which may populate
+                // the next list. Consumption order IS the user's
+                // click order.
+                {
+                    var pending: std.ArrayListUnmanaged([2][]const u8) = .empty;
+                    try pending.appendSlice(arena, entry.kvs);
+                    var progress = true;
+                    // Posted control state — WORKLIST FIXPOINT: a pending
+                    // selection applies only when its list EXISTS (formLoad
+                    while (progress) {
+                        progress = false;
+                        for (pending.items) |*pp| {
+                            if (pp[0].len == 0) continue; // consumed
+                            const cname = pp[0];
+                            const cv = interp.readField(form_obj.serial, cname) catch {
+                                pp[0] = "";
+                                continue;
+                            };
+                            if (cv != .ref) {
+                                pp[0] = "";
+                                continue;
+                            }
+                            if (std.fmt.parseInt(i64, std.mem.trim(u8, pp[1], " \t"), 10)) |n| {
+                                const st = interp.controlStateOf(cv.ref) orelse continue;
+                                if (st.entries.items.len == 0) continue; // not populated yet
+                                st.selected = if (n >= 1 and n <= @as(i64, @intCast(st.entries.items.len)))
+                                    @as(?usize, @intCast(n - 1))
+                                else
+                                    null;
+                                pp[0] = "";
+                                progress = true;
+                            } else |_| {
+                                // Non-index value: a field control's text.
+                                if (interp.ensureControlStatePub(cv.ref)) |st| {
+                                    st.text = pp[1];
+                                } else |_| {}
+                                pp[0] = "";
+                                progress = true;
+                            }
+                        }
+                    }
+                }
+                if (is_target) {
+                    _ = runFormEvent(arena, &interp, fname, form_obj.serial, entry.event) catch {
+                        const msg = interp.err orelse "event failed";
+                        tx.abort();
+                        return respond(conn, 500, "text/plain", msg, null);
+                    };
+                    if (interp.unloaded_forms.contains(form_obj.serial)) {
+                        redirect_after = "/forms";
+                    }
+                } else {
+                    _ = runFormEvent(arena, &interp, fname, form_obj.serial, entry.event) catch {
+                        if (std.c.getenv("ZOM_DEBUG_FORM") != null)
+                            std.debug.print("[history {s} FAILED: {s}]\n", .{ entry.event, interp.err orelse "?" });
+                        interp.err = null;
+                        interp.cur_line = "";
+                    };
+                }
+            }
+        }
+
+        // Snapshot control state (walk the class chain's control
+        // refs; displayEntry methods render entry labels).
+        var state_entries: std.ArrayListUnmanaged(zom.scm.ddx.StateEntry) = .empty;
+        {
+            var cur = self.schemaClass(fname);
+            var hops: usize = 0;
+            while (cur != null and hops < 128) : (hops += 1) {
+                for (cur.?.refs) |r| {
+                    const cv = interp.readField(form_obj.serial, r.name) catch continue;
+                    if (cv != .ref) continue;
+                    const st = interp.controlStateOf(cv.ref) orelse continue;
+                    var snap = zom.scm.ddx.ControlSnapshot{
+                        .text = st.text,
+                        .enabled = st.enabled,
+                        .checked = st.checked,
+                    };
+                    if (st.entries.items.len > 0) {
+                        var opts: std.ArrayListUnmanaged(zom.scm.ddx.ControlOption) = .empty;
+                        for (st.entries.items, 0..) |e, i| {
+                            var label: []const u8 = e.text;
+                            if (e.obj) |o| {
+                                if (label.len == 0) label = try formEntryLabel(arena, &interp, fname, form_obj.serial, r.name, cv.ref, o, @intCast(i + 1));
+                            }
+                            try opts.append(arena, .{ .label = label, .selected = st.selected != null and st.selected.? == i });
+                        }
+                        snap.options = opts.items;
+                    }
+                    try state_entries.append(arena, .{ .name = r.name, .snap = snap });
+                }
+                if (cur.?.parent.len == 0 or std.mem.eql(u8, cur.?.parent, "?")) break;
+                cur = self.schemaClass(cur.?.parent);
+            }
+        }
+        const layout_form: ?*const zom.scm.ddx.Form = if (self.ddx_forms) |doc| doc.find(fname) else null;
+        const state = zom.scm.ddx.FormState{ .controls = state_entries.items };
+        // The page's click history (empty on GET; the POST path
+        // accumulated it above) rides back as the __clicks field.
+        var clicks_serialized: []const u8 = "";
+        if (click_history.items.len > 0) {
+            var cbuf: std.ArrayListUnmanaged(u8) = .empty;
+            for (click_history.items, 0..) |*ce, ci| {
+                if (ci > 0) try cbuf.appendSlice(arena, ";");
+                try cbuf.appendSlice(arena, "event=");
+                try cbuf.appendSlice(arena, ce.event);
+                for (ce.kvs) |kv| {
+                    try cbuf.appendSlice(arena, ",");
+                    try cbuf.appendSlice(arena, kv[0]);
+                    try cbuf.appendSlice(arena, "=");
+                    try cbuf.appendSlice(arena, kv[1]);
+                }
+            }
+            clicks_serialized = cbuf.items;
+        }
+
+        if (redirect_after) |loc| {
+            // Transient graph dies at abort — unloadForm discards.
+            tx.abort();
+            return respondLoc(conn, 302, "text/html", "", null, loc);
+        }
+
+        var html: []const u8 = "";
+        if (layout_form) |f| {
+            html = try zom.scm.ddx.renderFormHtmlState(arena, f, &state, clicks_serialized);
+        } else {
+            html = try std.fmt.allocPrint(arena, "<!doctype html><html><body><pre>", .{});
+            for (state_entries.items) |*e| {
+                html = try std.fmt.allocPrint(arena, "{s}{s}: text={s} enabled={} options={d}\n", .{ html, e.name, e.snap.text, e.snap.enabled, e.snap.options.len });
+            }
+            html = try std.fmt.allocPrint(arena, "{s}</pre></body></html>", .{html});
+        }
+
+        if (event != null) {
+            // Request-scoped transients die before commit: forms,
+            // controls, and the TA graph (JADE transient semantics —
+            // doSave's persistent writes stay: only CREATED rows of
+            // transient classes are deleted).
+            var garbage: std.ArrayListUnmanaged(u64) = .empty;
+            var cit = tx.created.iterator();
+            while (cit.next()) |ent| {
+                const cname = interp.classNameOf(ent.key_ptr.*) catch continue;
+                if (std.c.getenv("ZOM_DEBUG_FORM") != null) {
+                    std.debug.print("[created {d} {s}]\n", .{ ent.key_ptr.*, cname });
+                    if (std.mem.endsWith(u8, cname, "TA")) {
+                        if (interp.readField(ent.key_ptr.*, "allErrors") catch null) |ev| {
+                            if (ev == .seq) {
+                                const ms = interp.collectionMembers(ev) catch &.{};
+                                std.debug.print("[ta {d} allErrors: {d}]\n", .{ ent.key_ptr.*, ms.len });
+                            }
+                        }
+                    }
+                }
+                if (interp.classIsFormControlPub(cname) or
+                    std.mem.endsWith(u8, cname, "TA") or std.mem.endsWith(u8, cname, "TI"))
+                {
+                    try garbage.append(arena, ent.key_ptr.*);
+                }
+            }
+            for (garbage.items) |s| tx.deleteBySerial(s) catch {};
+            _ = tx.commit() catch {
+                return respond(conn, 500, "text/plain", "commit failed", null);
+            };
+        } else {
+            // GET never persists — formLoad's transient writes die.
+            tx.abort();
+        }
+        return respond(conn, 200, "text/html; charset=utf-8", html, null);
+    }
+
+    /// Run one form event method: click handlers name the FIRING
+    /// control (`btnAdd_click(btn: ErewhonButton)`,
+    /// `cmbCategory_click(combobox: ErewhonComboBox)`) — bound from
+    /// the event name's control prefix (cmbCategory_click ←
+    /// self.cmbCategory); name-matched form refs win when present.
+    fn runFormEvent(
+        arena: std.mem.Allocator,
+        interp: *zom.scm.interp.Interp,
+        fname: []const u8,
+        form_serial: u64,
+        ev_name: []const u8,
+    ) !zom.scm.interp.Value {
+        const found = interp.findMethodPub(fname, ev_name) orelse return error.NoSuchEvent;
+        var event_ctrl: u64 = 0;
+        if (std.mem.lastIndexOfScalar(u8, ev_name, '_')) |us| {
+            if (interp.readField(form_serial, ev_name[0..us]) catch null) |cv| {
+                if (cv == .ref) event_ctrl = cv.ref;
+            }
+        }
+        var args: std.ArrayListUnmanaged(zom.scm.interp.Interp.Arg) = .empty;
+        for (found.method.params) |p| {
+            var v: zom.scm.interp.Value = .nil;
+            if (interp.readField(form_serial, p.name) catch null) |cv| {
+                if (cv == .ref) v = cv;
+            } else if (event_ctrl != 0) {
+                v = .{ .ref = event_ctrl };
+            }
+            try args.append(arena, .{ .name = p.name, .value = v });
+        }
+        return try interp.runMethod(fname, ev_name, form_serial, args.items);
+    }
+
+    /// One list/combo entry's display label: the form's
+    /// `<control>_displayEntry` method when present (JADE's
+    /// per-control rendering), else the object's `name`, else a
+    /// serial placeholder.
+    fn formEntryLabel(
+        arena: std.mem.Allocator,
+        interp: *zom.scm.interp.Interp,
+        fname: []const u8,
+        form_serial: u64,
+        ctrl_name: []const u8,
+        ctrl_serial: u64,
+        obj_serial: u64,
+        index: i64,
+    ) ![]const u8 {
+        const mname = try std.fmt.allocPrint(arena, "{s}_displayEntry", .{ctrl_name});
+        if (interp.findMethodPub(fname, mname)) |found| {
+            var args: std.ArrayListUnmanaged(zom.scm.interp.Interp.Arg) = .empty;
+            for (found.method.params) |p| {
+                var v: zom.scm.interp.Value = .nil;
+                if (std.ascii.eqlIgnoreCase(p.jade_type, "Integer")) {
+                    v = .{ .int = index };
+                } else if (std.mem.indexOf(u8, p.name, "obj") != null) {
+                    v = .{ .ref = obj_serial };
+                } else {
+                    v = .{ .ref = ctrl_serial };
+                }
+                try args.append(arena, .{ .name = p.name, .value = v });
+            }
+            if (interp.runMethod(fname, mname, form_serial, args.items)) |res| {
+                if (res == .text and res.text.len > 0) return res.text;
+                if (std.c.getenv("ZOM_DEBUG_FORM") != null)
+                    std.debug.print("[displayEntry {s} -> {s}]\n", .{ mname, @tagName(res) });
+            } else |_| {
+                if (std.c.getenv("ZOM_DEBUG_FORM") != null)
+                    std.debug.print("[displayEntry {s} FAILED: {s}]\n", .{ mname, interp.err orelse "?" });
+                interp.err = null;
+                interp.cur_line = "";
+            }
+        }
+        if (interp.readField(obj_serial, "name")) |nv| {
+            if (nv == .text and nv.text.len > 0) return nv.text;
+        } else |_| {
+            interp.err = null;
+            interp.cur_line = "";
+        }
+        return std.fmt.allocPrint(arena, "object {d}", .{obj_serial});
+    }
+
     /// Collect the returned DTO graph (array members + nested ref
     /// props) for request-scoped cleanup.
     fn collectDtoGraph(
@@ -817,18 +1177,36 @@ pub const Server = struct {
         if (std.mem.startsWith(u8, path, "/assets/")) {
             return self.serveAsset(conn, path);
         }
-        // .ddx form pages: /forms (index) and /forms/<FormName> —
-        // the converted GUI layouts as absolute-positioned HTML.
+        // .ddx form pages: /forms (index), /forms/<FormName> (GET:
+        // run formLoad + render live state) and /forms/<FormName>/<event>
+        // (POST: apply posted control state, run the event method,
+        // commit, re-render). Static layout fallback when the form's
+        // class is not registered (no sources → no behavior).
         if (self.ddx_forms) |doc| {
             if (std.mem.eql(u8, path, "/forms")) {
                 const html = try zom.scm.ddx.renderIndexHtml(self.alloc, doc);
                 return respond(conn, 200, "text/html; charset=utf-8", html, null);
             }
             if (std.mem.startsWith(u8, path, "/forms/") and path.len > 7) {
-                const fname = path[7..];
-                if (doc.find(fname)) |f| {
-                    const html = try zom.scm.ddx.renderFormHtml(self.alloc, f);
-                    return respond(conn, 200, "text/html; charset=utf-8", html, null);
+                const rest = path[7..];
+                var fname = rest;
+                var event: ?[]const u8 = null;
+                if (std.mem.indexOfScalar(u8, rest, '/')) |sl| {
+                    fname = rest[0..sl];
+                    event = rest[sl + 1 ..];
+                }
+                const has_class = blk: {
+                    if (self.schemaClass(fname) == null) break :blk false;
+                    break :blk self.by_name.get(fname) != null;
+                };
+                if (has_class) {
+                    return self.serveForm(conn, fname, event, body);
+                }
+                if (event == null) {
+                    if (doc.find(fname)) |f| {
+                        const html = try zom.scm.ddx.renderFormHtml(self.alloc, f);
+                        return respond(conn, 200, "text/html; charset=utf-8", html, null);
+                    }
                 }
                 return respond(conn, 404, "text/plain", "no such form", null);
             }
