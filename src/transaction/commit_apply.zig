@@ -532,6 +532,10 @@ pub fn validateReferences(tx: *Transaction, conn: sqlite.Conn) Error!void {
     for ([_]*std.AutoHashMapUnmanaged(u64, StagedObject){ &tx.created, &tx.updated }) |map| {
         var it = map.iterator();
         while (it.next()) |e| {
+            // A staged object deleted in this transaction never lands —
+            // its edges (e.g. a transient cart's dict edge to its cart
+            // items) must not be validated.
+            if (tx.deleted.contains(e.key_ptr.*)) continue;
             var edges: std.ArrayList(registry_mod.Edge) = .empty;
             for (try staging.stagedEdgesOf(tx, e.value_ptr.*)) |edge| {
                 try edges.append(a, edge);
@@ -543,6 +547,9 @@ pub fn validateReferences(tx: *Transaction, conn: sqlite.Conn) Error!void {
                 const target = edge.to_serial;
                 if (tx.deleted.contains(target)) {
                     tx.db.event_log.log("invalid_reference", "from={d} target={d} deleted=1 from_class={d} via={d}", .{ e.key_ptr.*, target, e.value_ptr.class_id, edge.relationship_id });
+                    if (std.c.getenv("ZOM_DEBUG_MK") != null) {
+                        std.debug.print("[invalid-ref-deleted from={d} cls={d} -> {d} rel={d}]\n", .{ e.key_ptr.*, e.value_ptr.class_id, target, edge.relationship_id });
+                    }
                     return error.InvalidReference;
                 }
                 if (tx.created.contains(target)) continue;
@@ -553,6 +560,9 @@ pub fn validateReferences(tx: *Transaction, conn: sqlite.Conn) Error!void {
                 try stmt.bindInt(1, @intCast(target));
                 if (try stmt.step() != .row) {
                     tx.db.event_log.log("invalid_reference", "from={d} target={d}", .{ e.key_ptr.*, target });
+                    if (std.c.getenv("ZOM_DEBUG_MK") != null) {
+                        std.debug.print("[invalid-ref from={d} -> {d} rel={d}]\n", .{ e.key_ptr.*, target, edge.relationship_id });
+                    }
                     return error.InvalidReference;
                 }
             }
