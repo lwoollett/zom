@@ -543,6 +543,20 @@ pub fn validateReferences(tx: *Transaction, conn: sqlite.Conn) Error!void {
             for (try staging.dynamicRefEdges(tx, e.value_ptr.*)) |edge| {
                 try edges.append(a, edge);
             }
+            // Multi-member dynamic references validate too: their
+            // FINAL member sets' targets must exist.
+            {
+                var seen_props: std.AutoHashMapUnmanaged(u32, void) = .empty;
+                for (tx.dynamic_member_ops.items) |op| {
+                    if (op.from != e.key_ptr.*) continue;
+                    const gop = try seen_props.getOrPut(a, op.prop_id);
+                    if (gop.found_existing) continue;
+                    const members = try tx.dynamicMemberMembersRaw(e.key_ptr.*, op.prop_id, a);
+                    for (members) |m| {
+                        try edges.append(a, .{ .property_id = op.prop_id, .relationship_id = 0, .to_serial = m });
+                    }
+                }
+            }
             for (edges.items) |edge| {
                 const target = edge.to_serial;
                 if (tx.deleted.contains(target)) {
@@ -595,6 +609,21 @@ pub fn applyReferenceEdges(tx: *Transaction, conn: sqlite.Conn, new_seq: u64) Er
             for (try staging.dynamicRefEdges(tx, e.value_ptr.*)) |edge| {
                 try all_edges.append(a, edge);
             }
+            // Multi-member dynamic references: the op log's FINAL set
+            // (committed replayed) re-derives these rows after the
+            // outgoing-edge drop.
+            {
+                var seen_props: std.AutoHashMapUnmanaged(u32, void) = .empty;
+                for (tx.dynamic_member_ops.items) |op| {
+                    if (op.from != serial) continue;
+                    const gop = try seen_props.getOrPut(a, op.prop_id);
+                    if (gop.found_existing) continue;
+                    const members = try tx.dynamicMemberMembersRaw(serial, op.prop_id, a);
+                    for (members) |m| {
+                        try all_edges.append(a, .{ .property_id = op.prop_id, .relationship_id = 0, .to_serial = m });
+                    }
+                }
+            }
             for (all_edges.items) |edge| {
                 var ins = try tx.db.prepareCached(
                     "INSERT OR REPLACE INTO reference_edges(from_serial, property_id, to_serial, relationship_id) VALUES(?, ?, ?, ?);",
@@ -632,6 +661,45 @@ pub fn applyReferenceEdges(tx: *Transaction, conn: sqlite.Conn, new_seq: u64) Er
             try bump.bindInt(1, @intCast(e.key_ptr.*));
             try bump.bindInt(2, @intCast(new_seq));
             _ = try bump.step();
+        }
+    }
+    // MULTI-MEMBER POST-PASS: owners touched ONLY by membership ops
+    // (not otherwise staged — e.g. an interactive form adding an agent
+    // to an existing rate) never entered the loop above; apply their
+    // final member sets directly (rows not in the final set drop).
+    {
+        var covered: std.AutoHashMapUnmanaged(u64, void) = .empty;
+        for ([_]*std.AutoHashMapUnmanaged(u64, StagedObject){ &tx.created, &tx.updated }) |map| {
+            var it2 = map.iterator();
+            while (it2.next()) |e2| {
+                try covered.put(a, e2.key_ptr.*, {});
+            }
+        }
+        var done: std.AutoHashMapUnmanaged(u64, void) = .empty;
+        for (tx.dynamic_member_ops.items) |op| {
+            if (covered.contains(op.from)) continue;
+            const key = op.from * 1_000_000_007 + op.prop_id;
+            const gop = try done.getOrPut(a, key);
+            if (gop.found_existing) continue;
+            const members = try tx.dynamicMemberMembersRaw(op.from, op.prop_id, a);
+            var del = try tx.db.prepareCached(
+                "DELETE FROM reference_edges WHERE from_serial = ? AND property_id = ? AND relationship_id = 0;",
+            );
+            defer del.reset();
+            try del.bindInt(1, @intCast(op.from));
+            try del.bindInt(2, @intCast(op.prop_id));
+            _ = try del.step();
+            for (members) |m| {
+                var ins = try tx.db.prepareCached(
+                    "INSERT OR REPLACE INTO reference_edges(from_serial, property_id, to_serial, relationship_id) VALUES(?, ?, ?, 0);",
+                );
+                defer ins.reset();
+                try ins.bindInt(1, @intCast(op.from));
+                try ins.bindInt(2, @intCast(op.prop_id));
+                try ins.bindInt(3, @intCast(m));
+                _ = try ins.step();
+                try affected.put(a, m, {});
+            }
         }
     }
     return touched_rels.items;

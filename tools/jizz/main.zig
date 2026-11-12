@@ -593,8 +593,9 @@ fn runCommand(sh: *Shell, cmd: []const u8) !bool {
             .nil => try out.print("null", .{}),
             .int => |v| try out.print("{d}", .{v}),
             .dec => |v| blk: {
-                const neg = v < 0;
-                const a: u64 = @intCast(if (neg) -v else v);
+                const h = @divTrunc(v, 100);
+                const neg = h < 0;
+                const a: u64 = @intCast(if (neg) -h else h);
                 try out.print("{s}{d}.{d:0>2}", .{ if (neg) "-" else "", a / 100, a % 100 });
                 break :blk;
             },

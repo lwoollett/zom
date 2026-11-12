@@ -175,6 +175,21 @@ pub fn certify(db: anytype, alloc: std.mem.Allocator) !Report {
             const from_class_id: u64 = @intCast(@max(fobj.columnInt(0), 0));
             const vt = db.registry.classFor(from_class_id);
             var merged: std.ArrayList(registry_mod.Edge) = .empty;
+            // MULTI-member dynamic references (dict-typed peers) are
+            // EDGE-AUTHORITATIVE: membership lives in the inventory
+            // (multi staging), so the payload implies nothing — skip
+            // the payload-agreement check (dangling already covered).
+            if (rel_id == 0) {
+                const eprop: u32 = @intCast(std.math.clamp(stmt.columnInt(1), 0, std.math.maxInt(u32)));
+                var multi = false;
+                if (db.registry.dynamicPropertyFor(from_class_id, eprop)) |dp| {
+                    multi = dp.multi;
+                }
+                if (std.c.getenv("ZOM_DEBUG_MK") != null and eprop == 1290866742) {
+                    std.debug.print("[cert-multi from={d} cls={d} found={any} multi={any}]\n", .{ from, from_class_id, db.registry.dynamicPropertyFor(from_class_id, eprop) != null, multi });
+                }
+                if (multi) continue;
+            }
             if (vt) |v| {
                 for (v.edges_of(v, fobj.columnBlob(1), db.certifier_scratch.allocator()) catch {
                     try problems.append(alloc, .{ .kind = .decode_failed, .serial = from });
