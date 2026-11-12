@@ -391,6 +391,20 @@ pub fn checkMemberKeyUniqueness(tx: *Transaction) Error!?Conflict {
         if (try dup.step() == .row) {
             const owner: u64 = @intCast(@max(dup.columnInt(0), 0));
             const key_bytes = dup.columnBlob(1);
+            if (std.c.getenv("ZOM_DEBUG_MK") != null) {
+                var m2 = try tx.db.prepareCached(
+                    "SELECT member_serial FROM member_key_index WHERE relationship_id = ? AND owner_serial = ? AND key = ?;",
+                );
+                defer m2.reset();
+                try m2.bindInt(1, @intCast(rel_id));
+                try m2.bindInt(2, @intCast(owner));
+                try m2.bindBlob(3, key_bytes);
+                std.debug.print("[mk-dup rel={d} owner={d} key={x}:", .{ rel_id, owner, key_bytes });
+                while (try m2.step() == .row) {
+                    std.debug.print(" {d}", .{@max(m2.columnInt(0), 0)});
+                }
+                std.debug.print("]\n", .{});
+            }
             tx.db.event_log.log("member_key_violation", "rel={d} owner={d}", .{ rel_id, owner });
             return Conflict{
                 .kind = .duplicate_key,

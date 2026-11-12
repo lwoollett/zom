@@ -97,6 +97,11 @@ pub const CollInfo = struct {
     /// THIS dictionary's key field on the elem (the root rel is keyed
     /// by a sibling dict's field; scanning dicts compare their own).
     key_field: []const u8 = "",
+    /// The dict TYPE's full compound member key (qualified paths)
+    /// and per-part sort direction (true = descending) — ordered
+    /// iteration (`first()`, foreach order) follows it.
+    key_paths: []const []const u8 = &.{},
+    key_dirs: []const bool = &.{},
     /// Property id under the DECLARING class for this ref — peer-of
     /// dict pairs store membership as dynamic reference EDGES under
     /// it (both sides are dicts, so the back-ref scan alone cannot
@@ -2735,6 +2740,12 @@ pub const Interp = struct {
                     if (std.mem.eql(u8, t.text, "Lf")) return .{ .text = "\n" };
                     if (std.mem.eql(u8, t.text, "Tab")) return .{ .text = "\t" };
                     if (std.mem.eql(u8, t.text, "Space")) return .{ .text = " " };
+                    // currentDate — JADE's global today-Date, in the
+                    // loader's ordering-preserving synthetic ms (same
+                    // units as parsed date literals; see parseDateString).
+                    if (std.mem.eql(u8, t.text, "currentDate")) {
+                        return .{ .int = currentDateSyntheticMs() };
+                    }
                     // Lock-mode/timeout framework constants (the host
                     // serializes writers — the values are opaque).
                     if (frameworkConstValue(t.text)) |n| return .{ .int = n };
@@ -3464,6 +3475,8 @@ pub const Interp = struct {
         var elem_class: []const u8 = "";
         var dict_key_field: []const u8 = "";
         var found_ref = false;
+        var key_paths: []const []const u8 = &.{};
+        var key_dirs: []const bool = &.{};
         for (owner.refs) |r| {
             if (!std.mem.eql(u8, r.name, ref_name)) continue;
             const target = map.findClass(self.host.schema, r.target) orelse return null;
@@ -3472,6 +3485,8 @@ pub const Interp = struct {
             elem_class = if (target.elem_class.len > 0) target.elem_class else "";
             where_pred = if (r.where_pred.len > 0) r.where_pred else "";
             dict_key_field = if (target.member_key_fields.len > 0) target.member_key_fields[0] else "";
+            key_paths = target.member_key_fields;
+            key_dirs = target.member_key_dirs;
             found_ref = true;
         }
         if (!found_ref or elem_class.len == 0) return null;
@@ -3511,6 +3526,8 @@ pub const Interp = struct {
             .back_ref = back_ref,
             .where_pred = where_pred,
             .key_field = dict_key_field,
+            .key_paths = key_paths,
+            .key_dirs = key_dirs,
             // Peer-of dict pairs (BOTH sides dict-typed) keep their
             // membership as dynamic reference edges under this id.
             .owner_prop_id = jadePropId(self.arena, ir_class_name, ref_name) catch 0,
@@ -3562,7 +3579,97 @@ pub const Interp = struct {
                 }
             } else |_| {}
         }
+        // Member-key ORDER: JADE dictionaries iterate in compound-key
+        // order (`first()`, foreach, and early-exit loops depend on
+        // it). Qualified paths resolve per member; descending parts
+        // invert their comparison.
+        if (coll.key_paths.len > 0) {
+            const Sorter = struct {
+                interp: *Interp,
+                paths: []const []const u8,
+                dirs: []const bool,
+                fn lessThan(ctx: @This(), a: u64, b: u64) bool {
+                    return ctx.interp.memberKeyLessThan(ctx.paths, ctx.dirs, a, b) catch false;
+                }
+            };
+            std.mem.sort(u64, out.items, Sorter{
+                .interp = self,
+                .paths = coll.key_paths,
+                .dirs = coll.key_dirs,
+            }, Sorter.lessThan);
+        }
         return out.items;
+    }
+
+    /// Compare two members by a compound member key. Returns true when
+    /// `a` orders strictly before `b` (per-part direction applied).
+    fn memberKeyLessThan(self: *Interp, paths: []const []const u8, dirs: []const bool, a: u64, b: u64) Error!bool {
+        for (paths, 0..) |path, i| {
+            const va = try self.readKeyPath(a, path);
+            const vb = try self.readKeyPath(b, path);
+            const ord: i64 = switch (va) {
+                .int => |x| if (vb == .int) x - vb.int else tagOrd(va, vb),
+                .text => |x| if (vb == .text) cmpText(x, vb.text) else tagOrd(va, vb),
+                .ref => |x| if (vb == .ref) @as(i64, @intCast(x)) - @as(i64, @intCast(vb.ref)) else tagOrd(va, vb),
+                .nil => if (vb == .nil) 0 else -1,
+                else => tagOrd(va, vb),
+            };
+            const part_dir: i64 = if (i < dirs.len and dirs[i]) -1 else 1;
+            if (ord < 0) return part_dir > 0;
+            if (ord > 0) return part_dir < 0;
+        }
+        return false;
+    }
+
+    fn tagOrd(a: Value, b: Value) i64 {
+        const an: i64 = @intFromEnum(a);
+        const bn: i64 = @intFromEnum(b);
+        return an - bn;
+    }
+
+    fn cmpText(a: []const u8, b: []const u8) i64 {
+        return switch (std.mem.order(u8, a, b)) {
+            .lt => -1,
+            .eq => 0,
+            .gt => 1,
+        };
+    }
+
+    /// Read one member-key part: a field name or qualified path
+    /// (`myItemCategory.prefix`) — hops resolve through refs.
+    fn readKeyPath(self: *Interp, serial: u64, path: []const u8) Error!Value {
+        var cur = serial;
+        var it = std.mem.splitScalar(u8, path, '.');
+        var last: Value = .nil;
+        while (it.next()) |part| {
+            last = try self.readField(cur, part);
+            if (last == .ref) {
+                cur = last.ref;
+            } else if (it.index != null) {
+                return .nil; // mid-path non-ref: unresolved
+            }
+        }
+        return last;
+    }
+
+    /// currentDate in the loader's synthetic date-ms units — the
+    /// wallclock's civil date fed through the same formula as
+    /// parseDateString ((y*366 + m*31 + d) * 24h).
+    fn currentDateSyntheticMs() i64 {
+        const wall = database_mod_wallclock_ms();
+        const days = @divFloor(wall, 86_400_000);
+        // Civil-from-days (Howard Hinnant's era algorithm).
+        const z = days + 719468;
+        const era = @divFloor(z, 146097);
+        const doe = z - era * 146097;
+        const yoe = @divTrunc(doe - @divTrunc(doe, 1460) + @divTrunc(doe, 36524) - @divTrunc(doe, 146096), 365);
+        const y0 = yoe + era * 400;
+        const doy = doe - (365 * yoe + @divTrunc(yoe, 4) - @divTrunc(yoe, 100));
+        const mp = @divTrunc(5 * doy + 2, 153);
+        const d = doy - @divTrunc(153 * mp + 2, 5) + 1;
+        const m = if (mp < 10) mp + 3 else mp - 9;
+        const y = if (m <= 2) y0 + 1 else y0;
+        return ((y * 366 + m * 31 + d) * 24) * 3_600_000;
     }
 
     /// Committed dynamic reference edges (from_serial, property_id)
@@ -4185,6 +4292,13 @@ pub const Interp = struct {
         // the runtime models as the relationship itself.
         if (recv == .coll) {
             const coll = recv.coll;
+            // first()/last() — the member-key ORDER's first/last entry
+            // (collMembers sorts by the compound key).
+            if (std.mem.eql(u8, name, "first") or std.mem.eql(u8, name, "last")) {
+                const members = try self.collMembers(coll);
+                if (members.len == 0) return .nil;
+                return .{ .ref = if (std.mem.eql(u8, name, "first")) members[0] else members[members.len - 1] };
+            }
             if (std.mem.eql(u8, name, "includes")) {
                 if (args.len != 1 or args[0] != .ref) return self.fail("includes(ref)", .{});
                 const members = try self.collMembers(coll);
@@ -4320,6 +4434,12 @@ pub const Interp = struct {
                     self.writeField(args[0].ref, member_ref, .{ .ref = seq.owner_serial }) catch {};
                 }
                 return .nil;
+            }
+            if (std.mem.eql(u8, name, "first")) {
+                const cs = seq.coll_serial orelse return .nil;
+                const members = self.host.tx.seqMembersRaw(cs, self.arena) catch return error.InterpFailed;
+                if (members.len == 0) return .nil;
+                return .{ .ref = members[0] };
             }
             if (std.mem.eql(u8, name, "size") or std.mem.eql(u8, name, "size64")) {
                 const cs = seq.coll_serial orelse return .{ .int = 0 };
