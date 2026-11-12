@@ -87,6 +87,12 @@ pub const Transaction = struct {
     collection_read_set: std.AutoHashMapUnmanaged(u64, u64) = .empty,
     collection_deltas: std.AutoHashMapUnmanaged(u64, coll.CollectionDelta) = .empty,
     created_collections: std.AutoHashMapUnmanaged(u64, coll.CollectionMeta) = .empty,
+    /// MULTI-member dynamic references (dict-typed attrs holding many
+    /// members — JADE shared-dict semantics): an ORDERED op log
+    /// replayed over the committed edge set at read and apply time
+    /// (adds land as relationship_id-0 edges under the attr's
+    /// property id).
+    dynamic_member_ops: std.ArrayListUnmanaged(types.DynamicMemberOp) = .empty,
     /// Validated owned-collection attaches (S4.1), produced by the
     /// commit walk (`commit.validateOwnedCollections`) and applied as
     /// the collections owner-column writes.
@@ -2530,6 +2536,66 @@ pub const Transaction = struct {
     // instead of comptime key types, serials instead of typed refs. They
     // share the staged-delta, dependency-recording, and validation paths
     // with the typed API.
+
+    /// Append one member to a MULTI-member dynamic reference
+    /// (dict-typed attr; JADE shared-dict semantics). The op replays
+    /// over the committed edge set at read/apply time.
+    pub fn dynamicMemberAdd(self: *Transaction, serial: u64, prop_id: u32, member: u64) Error!void {
+        try self.requireActive();
+        try self.requireWrite();
+        if (serial >= ids.shared_serial_base) return error.LifetimeViolation;
+        _ = try staging.resolveSerial(self, serial);
+        _ = try staging.resolveSerial(self, member);
+        try self.dynamic_member_ops.append(self.arena(), .{ .from = serial, .prop_id = prop_id, .member = member, .remove = false });
+    }
+
+    /// Remove one member from a multi-member dynamic reference.
+    pub fn dynamicMemberRemove(self: *Transaction, serial: u64, prop_id: u32, member: u64) Error!void {
+        try self.requireActive();
+        try self.requireWrite();
+        _ = try staging.resolveSerial(self, serial);
+        try self.dynamic_member_ops.append(self.arena(), .{ .from = serial, .prop_id = prop_id, .member = member, .remove = true });
+    }
+
+    /// The FINAL member set of one multi-member dynamic reference:
+    /// committed edges replayed with this transaction's op log
+    /// (deduped, order-preserving).
+    pub fn dynamicMemberMembersRaw(self: *Transaction, serial: u64, prop_id: u32, alloc: std.mem.Allocator) Error![]u64 {
+        var out: std.ArrayListUnmanaged(u64) = .empty;
+        var stmt = try self.db.prepareCached(
+            "SELECT to_serial FROM reference_edges WHERE from_serial = ? AND property_id = ?;",
+        );
+        defer stmt.reset();
+        try stmt.bindInt(1, @intCast(serial));
+        try stmt.bindInt(2, @intCast(prop_id));
+        while (try stmt.step() == .row) {
+            const m: u64 = @intCast(@max(stmt.columnInt(0), 0));
+            var dup = false;
+            for (out.items) |x| {
+                if (x == m) dup = true;
+            }
+            if (!dup) try out.append(alloc, m);
+        }
+        for (self.dynamic_member_ops.items) |op| {
+            if (op.from != serial or op.prop_id != prop_id) continue;
+            if (op.remove) {
+                var i: usize = 0;
+                while (i < out.items.len) : (i += 1) {
+                    if (out.items[i] == op.member) {
+                        _ = out.orderedRemove(i);
+                        break;
+                    }
+                }
+            } else {
+                var dup = false;
+                for (out.items) |x| {
+                    if (x == op.member) dup = true;
+                }
+                if (!dup) try out.append(alloc, op.member);
+            }
+        }
+        return out.items;
+    }
 
     pub fn createSetRaw(self: *Transaction, element_class_id: u64) Error!u64 {
         try self.requireActive();

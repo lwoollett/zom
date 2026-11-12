@@ -60,10 +60,11 @@ fn jadePropId(alloc: std.mem.Allocator, class_name: []const u8, field: []const u
 pub const Value = union(enum) {
     nil,
     int: i64,
-    /// JADE Decimal (scale-2): carried as SCALED hundredths, same
-    /// storage form as the payload property. Arithmetic follows
-    /// decimal promotion rules (dec*dec rescales by /100, dec/int
-    /// plain, int operands promote ×100).
+    /// JADE Decimal: carried at scale-4 (ten-thousandths) so
+    /// intermediate division keeps precision (2.00/100 = 0.0200);
+    /// storage (scale-2 hundredths) and display convert at the
+    /// edges. Arithmetic: dec*dec rescales /10^4, dec/int plain,
+    /// int operands promote ×10^4.
     dec: i64,
     text: []const u8,
     boolean: bool,
@@ -2030,6 +2031,49 @@ pub const Interp = struct {
 
     /// Write one field by NAME (dynamic property via setDynamic;
     /// relationship ref via canonical payload splice). Host-facing.
+    /// attrIsDictTyped by class NAME (the peer-side scan).
+    fn attrIsDictTypedByName(self: *Interp, class_name: []const u8, name: []const u8) bool {
+        var cn = class_name;
+        var hops: usize = 0;
+        while (hops < 128) : (hops += 1) {
+            const cls = map.findClass(self.host.schema, cn) orelse return false;
+            for (cls.refs) |r| {
+                if (!std.mem.eql(u8, r.name, name)) continue;
+                const target = map.findClass(self.host.schema, r.target) orelse return false;
+                const role = map.roleOf(self.host.schema, target);
+                return role == .dict or role == .dyna_dict;
+            }
+            if (cls.parent.len == 0 or std.mem.eql(u8, cls.parent, "?")) return false;
+            cn = cls.parent;
+        }
+        return false;
+    }
+
+    /// True when the named attr's declared TYPE is a dictionary class
+    /// (membership is many-valued), walking the class chain.
+    fn attrIsDictTyped(self: *Interp, cid: u64, name: []const u8) bool {
+        var class_name = self.host.id_to_name.get(cid) orelse return false;
+        var hops: usize = 0;
+        while (hops < 128) : (hops += 1) {
+            const cls = map.findClass(self.host.schema, class_name) orelse return false;
+            for (cls.refs) |r| {
+                if (!std.mem.eql(u8, r.name, name)) continue;
+                const target = map.findClass(self.host.schema, r.target) orelse return false;
+                const role = map.roleOf(self.host.schema, target);
+                return role == .dict or role == .dyna_dict;
+            }
+            for (cls.attrs) |at| {
+                if (!std.mem.eql(u8, at.name, name)) continue;
+                const target = map.findClass(self.host.schema, at.type_name) orelse return false;
+                const role = map.roleOf(self.host.schema, target);
+                return role == .dict or role == .dyna_dict;
+            }
+            if (cls.parent.len == 0 or std.mem.eql(u8, cls.parent, "?")) return false;
+            class_name = cls.parent;
+        }
+        return false;
+    }
+
     pub fn writeField(self: *Interp, serial: u64, name: []const u8, value: Value) Error!void {
         // GUI control natives: enabled/text/listObject/modalResult
         // write interpreter control state.
@@ -2075,6 +2119,17 @@ pub const Interp = struct {
         }
         if (eff_pid != 0) {
             const p = .{ .property_id = eff_pid, .kind = eff_kind };
+            // MULTI-member dynamic reference: a DICT-TYPED attr holds
+            // many members (JADE shared-dict semantics — one rate, many
+            // agents) — stage membership ops instead of splicing a
+            // single payload ref (which would overwrite on the second
+            // member).
+            if (p.kind == .reference and value == .ref and self.attrIsDictTyped(cid, name)) {
+                self.host.tx.dynamicMemberAdd(serial, p.property_id, value.ref) catch |e| {
+                    return self.fail("dynamicMemberAdd({s}): {any}", .{ name, e });
+                };
+                return;
+            }
             if (value == .nil and p.kind == .reference) {
                 // Clear a peer reference with an explicit .null splice
                 // (setDynamic has no null form).
@@ -2237,9 +2292,11 @@ pub const Interp = struct {
                 .decimal => .{ .decimal = v },
                 else => return self.fail("integer into {s} property", .{@tagName(kind)}),
             },
-            // A computed Decimal flows raw (it is already hundredths).
+            // A computed Decimal converts scale-4 ten-thousandths
+            // down to the payload's scale-2 hundredths (trunc —
+            // matching the gold's @divTrunc commission rounding).
             .dec => |v| switch (kind) {
-                .decimal => .{ .decimal = v },
+                .decimal => .{ .decimal = @divTrunc(v, 100) },
                 .int_signed, .int_unsigned => return self.fail("decimal into {s} property", .{@tagName(kind)}),
                 else => return self.fail("decimal into {s} property", .{@tagName(kind)}),
             },
@@ -2273,7 +2330,7 @@ pub const Interp = struct {
             .uint => |v| .{ .int = @intCast(v) },
             .text => |s| .{ .text = s },
             .reference => |oid| .{ .ref = oid.serial },
-            .decimal => |v| .{ .dec = v },
+            .decimal => |v| .{ .dec = v * 100 },
             .date => |v| .{ .int = v },
             .time => |v| .{ .int = v },
             .timestamp => |v| .{ .int = v },
@@ -2416,8 +2473,8 @@ pub const Interp = struct {
                 // Decimal when either side is one (the int is
                 // UNSCALED — ×100 into hundredths space).
                 if (left == .dec or right == .dec) {
-                    const lh: i64 = if (left == .dec) left.dec else left.int * 100;
-                    const rh: i64 = if (right == .dec) right.dec else right.int * 100;
+                    const lh: i64 = if (left == .dec) left.dec else left.int * 10_000;
+                    const rh: i64 = if (right == .dec) right.dec else right.int * 10_000;
                     if (left != .int and left != .dec) return self.interp.fail("+/- on non-numbers ({s})", .{@tagName(left)});
                     if (right != .int and right != .dec) return self.interp.fail("+/- on non-numbers ({s})", .{@tagName(right)});
                     left = .{ .dec = if (op[0] == '+') lh + rh else lh - rh };
@@ -2449,22 +2506,22 @@ pub const Interp = struct {
                     if (right != .int and right != .dec) return self.interp.fail("{s} on non-number {s}", .{ op, @tagName(right) });
                     if (std.mem.eql(u8, op, "*")) {
                         left = if (left == .dec and right == .dec)
-                            .{ .dec = @divTrunc(left.dec * right.dec, 100) }
+                            .{ .dec = @divTrunc(left.dec * right.dec, 10_000) }
                         else if (left == .dec)
                             .{ .dec = left.dec * right.int }
                         else
-                            .{ .dec = left.int * right.dec };
+                            .{ .dec = left.int * 10_000 * right.dec };
                     } else {
                         if (right == .int and right.int == 0) return self.interp.fail("division by zero", .{});
                         if (right == .dec and right.dec == 0) return self.interp.fail("division by zero", .{});
                         left = if (left == .dec and right == .int)
                             .{ .dec = @divTrunc(left.dec, right.int) }
                         else if (left == .int and right == .dec)
-                            .{ .dec = @divTrunc(left.int * 10_000, right.dec) }
+                            .{ .dec = @divTrunc(left.int * 10_000 * 10_000, right.dec) }
                         else if (left == .dec and right == .dec)
-                            .{ .dec = @divTrunc(left.dec * 100, right.dec) }
+                            .{ .dec = @divTrunc(left.dec * 10_000, right.dec) }
                         else
-                            .{ .dec = @divTrunc(left.int * 100, right.int) };
+                            .{ .dec = @divTrunc(left.int * 10_000, right.int) };
                     }
                     continue;
                 }
@@ -3660,6 +3717,46 @@ pub const Interp = struct {
                 }
             } else |_| {}
         }
+        // …then the PEER side (automatic side): when the elem's
+        // back-ref is itself dict-typed, members are elems whose OWN
+        // dict holds an edge to this owner (agent.allCommissionRates
+        // = rates whose allAgents contains the agent).
+        if (coll.elem_class.len > 0 and coll.back_ref.len > 0 and self.attrIsDictTypedByName(coll.elem_class, coll.back_ref)) {
+            const peer_pid = jadePropId(self.arena, coll.elem_class, coll.back_ref) catch 0;
+            if (peer_pid != 0) {
+                var stmt = self.host.db.writer.prepare(
+                    "SELECT from_serial FROM reference_edges WHERE to_serial = ? AND property_id = ?;",
+                ) catch return error.InterpFailed;
+                defer stmt.finalize();
+                stmt.bindInt(1, @intCast(coll.owner_serial)) catch return error.InterpFailed;
+                stmt.bindInt(2, @intCast(peer_pid)) catch return error.InterpFailed;
+                peer: while ((stmt.step() catch return error.InterpFailed) == .row) {
+                    const m: u64 = @intCast(@max(stmt.columnInt(0), 0));
+                    for (out.items) |s| {
+                        if (s == m) continue :peer;
+                    }
+                    try out.append(self.arena, m);
+                }
+                // STAGED memberships from this transaction: an op
+                // naming this owner under the peer prop may not be
+                // committed yet — verify FINAL membership through
+                // the op log and union it in.
+                for (self.host.tx.dynamic_member_ops.items) |op| {
+                    if (op.prop_id != peer_pid or op.member != coll.owner_serial) continue;
+                    var known = false;
+                    for (out.items) |s| {
+                        if (s == op.from) known = true;
+                    }
+                    if (known) continue;
+                    const final = self.host.tx.dynamicMemberMembersRaw(op.from, peer_pid, self.arena) catch continue;
+                    for (final) |m| {
+                        if (m != coll.owner_serial) continue;
+                        try out.append(self.arena, op.from);
+                        break;
+                    }
+                }
+            }
+        }
         // Member-key ORDER: JADE dictionaries iterate in compound-key
         // order (`first()`, foreach, and early-exit loops depend on
         // it). Qualified paths resolve per member; descending parts
@@ -3689,8 +3786,8 @@ pub const Interp = struct {
             const va = try self.readKeyPath(a, path);
             const vb = try self.readKeyPath(b, path);
             const ord: i64 = switch (va) {
-                .int => |x| if (vb == .int) x - vb.int else if (vb == .dec) x * 100 - vb.dec else tagOrd(va, vb),
-                .dec => |x| if (vb == .dec) x - vb.dec else if (vb == .int) x - vb.int * 100 else tagOrd(va, vb),
+                .int => |x| if (vb == .int) x - vb.int else if (vb == .dec) x * 10_000 - vb.dec else tagOrd(va, vb),
+                .dec => |x| if (vb == .dec) x - vb.dec else if (vb == .int) x - vb.int * 10_000 else tagOrd(va, vb),
                 .text => |x| if (vb == .text) cmpText(x, vb.text) else tagOrd(va, vb),
                 .ref => |x| if (vb == .ref) @as(i64, @intCast(x)) - @as(i64, @intCast(vb.ref)) else tagOrd(va, vb),
                 .nil => if (vb == .nil) 0 else -1,
@@ -3758,17 +3855,9 @@ pub const Interp = struct {
     /// → members. Reads the writer connection so this transaction's
     /// staged state is visible alongside committed rows.
     fn dynamicEdgeMembers(self: *Interp, serial: u64, prop_id: u32) Error![]u64 {
-        var stmt = self.host.db.writer.prepare(
-            "SELECT to_serial FROM reference_edges WHERE from_serial = ? AND property_id = ?;",
-        ) catch return error.InterpFailed;
-        defer stmt.finalize();
-        stmt.bindInt(1, @intCast(serial)) catch return error.InterpFailed;
-        stmt.bindInt(2, @intCast(prop_id)) catch return error.InterpFailed;
-        var out: std.ArrayListUnmanaged(u64) = .empty;
-        while ((stmt.step() catch return error.InterpFailed) == .row) {
-            try out.append(self.arena, @intCast(@max(stmt.columnInt(0), 0)));
-        }
-        return out.items;
+        // Committed edges UNION this transaction's staged member ops
+        // (the op log replays over the committed set).
+        return self.host.tx.dynamicMemberMembersRaw(serial, prop_id, self.arena) catch return error.InterpFailed;
     }
 
     /// Single-key dictionary lookup: the member of `coll` whose
@@ -3925,6 +4014,18 @@ pub const Interp = struct {
         // dict's field; scanning dicts (ById over a ByName-keyed root)
         // compare their OWN field (the converter's scaffold rule).
         var pid: ?u32 = null;
+        if (coll.key_paths.len > 0 and std.mem.indexOfScalar(u8, coll.key_paths[0], '.') != null) {
+            // QUALIFIED key path (`myItemCategory.name`): resolve the
+            // path per member and compare VALUES directly — the
+            // single-property lookup cannot express the hop.
+            for (members) |serial| {
+                const v = self.readKeyPath(serial, coll.key_paths[0]) catch continue;
+                if (v == .text and key == .text and std.mem.eql(u8, v.text, key.text)) return .{ .ref = serial };
+                if (v == .int and key == .int and v.int == key.int) return .{ .ref = serial };
+                if (v == .dec and key == .dec and v.dec == key.dec) return .{ .ref = serial };
+            }
+            return .nil;
+        }
         if (coll.key_field.len > 0) {
             // The key attr may be declared on an ANCESTOR (TenderItem
             // inherits guid from PersistentModel) — try the whole
@@ -4171,7 +4272,7 @@ pub const Interp = struct {
                     return try self.scalarNative(base, name, &.{});
                 }
                 if (std.mem.eql(u8, name, "Integer")) {
-                    return .{ .int = @divTrunc(base.dec, 100) };
+                    return .{ .int = @divTrunc(base.dec, 10_000) };
                 }
                 return self.fail("no member {s} on dec", .{name});
             },
@@ -5703,7 +5804,8 @@ pub const Interp = struct {
         // corpus's display uses (only Decimal percentage reaches
         // here in Erewhon).
         if ((recv == .int or recv == .dec) and std.mem.eql(u8, name, "display")) {
-            const v = if (recv == .dec) recv.dec else recv.int;
+            const v0 = if (recv == .dec) recv.dec else recv.int;
+            const v = if (recv == .dec) @divTrunc(v0, 100) else v0;
             const neg = v < 0;
             const w: u64 = @intCast(if (neg) -v else v);
             return .{ .text = std.fmt.allocPrint(self.arena, "{s}{d}.{d:0>2}", .{
@@ -5865,8 +5967,8 @@ pub const Interp = struct {
         if ((l == .int or l == .dec) and (r == .int or r == .dec)) {
             // Mixed decimal/integer: the int promotes ×100 (unscaled
             // count into hundredths).
-            const lh: i64 = if (l == .dec) l.dec else l.int * 100;
-            const rh: i64 = if (r == .dec) r.dec else r.int * 100;
+            const lh: i64 = if (l == .dec) l.dec else l.int * 10_000;
+            const rh: i64 = if (r == .dec) r.dec else r.int * 10_000;
             return .{ .boolean = switch (op[0]) {
                 '=' => lh == rh,
                 '<' => if (op.len > 1 and op[1] == '>') lh != rh else if (op.len > 1 and op[1] == '=') lh <= rh else lh < rh,
@@ -5905,10 +6007,12 @@ pub const Interp = struct {
         return switch (v) {
             .text => |s| s,
             .int => |i| try std.fmt.allocPrint(self.arena, "{d}", .{i}),
-            // Decimal displays at its scale-2 face value.
+            // Decimal displays at its scale-2 face value
+            // (ten-thousandths rounded down to hundredths).
             .dec => |d| blk: {
-                const neg = d < 0;
-                const a: u64 = @intCast(if (neg) -d else d);
+                const h = @divTrunc(d, 100);
+                const neg = h < 0;
+                const a: u64 = @intCast(if (neg) -h else h);
                 const s = try std.fmt.allocPrint(self.arena, "{s}{d}.{d:0>2}", .{ if (neg) "-" else "", a / 100, a % 100 });
                 break :blk s;
             },

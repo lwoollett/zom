@@ -147,6 +147,16 @@ pub const OwnedAttach = struct {
     property_id: u32,
 };
 
+/// One multi-member dynamic-reference mutation (dict-typed attr
+/// holding many members): the op log is ORDERED — replayed over the
+/// committed edge set, so add-then-remove ends absent.
+pub const DynamicMemberOp = struct {
+    from: u64,
+    prop_id: u32,
+    member: u64,
+    remove: bool,
+};
+
 /// Object flag bits (objects.flags column).
 pub const flag_immutable: u32 = 1;
 

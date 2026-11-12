@@ -157,6 +157,10 @@ pub const DynamicPropertyDesc = struct {
     name: []const u8,
     kind: DynamicValueKind,
     optional: bool = false,
+    /// DICT-TYPED reference (many members): membership lives as
+    /// relationship_id-0 edges — edge-authoritative, not
+    /// payload-derived (the payload carries no single ref).
+    multi: bool = false,
 };
 
 /// Declaration of a descriptor-defined class (runtime-facsimile
@@ -360,6 +364,7 @@ pub const Registry = struct {
             .name = self.alloc.dupe(u8, desc.name) catch return error.OutOfMemory,
             .kind = desc.kind,
             .optional = desc.optional,
+            .multi = desc.multi,
         };
         self.dynamic.append(self.alloc, stored) catch return error.OutOfMemory;
         const gop = self.dynamic_by_class.getOrPut(self.alloc, desc.class_id) catch return error.OutOfMemory;
@@ -492,6 +497,7 @@ pub const Registry = struct {
                 .name = p.name,
                 .kind = p.kind,
                 .optional = p.optional,
+                .multi = p.multi,
             });
         }
         var chain = desc.parent_class_id;
@@ -505,6 +511,7 @@ pub const Registry = struct {
                     .name = p.name,
                     .kind = p.kind,
                     .optional = p.optional,
+                    .multi = p.multi,
                 });
             }
             chain = self.parent_of.get(chain) orelse 0;

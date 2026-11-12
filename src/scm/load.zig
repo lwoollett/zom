@@ -546,8 +546,14 @@ fn classDesc(
                 .name = r.name,
                 .kind = .reference,
                 .optional = true,
+                // Dict-typed peers hold MANY members — membership is
+                // edge-authoritative (multi staging), not a payload ref.
+                .multi = switch (a.roleOf(a.classByName(r.target) orelse continue)) {
+                    .dict, .dyna_dict => true,
+                    else => false,
+                },
             });
-            try a.decisions.add(alloc, c.name, "peer ref", try std.fmt.allocPrint(alloc, "{s} → dynamic reference property (validated id-0 edge)", .{r.name}));
+            try a.decisions.add(alloc, c.name, "peer ref", try std.fmt.allocPrint(alloc, "{s} → dynamic reference property (validated id-0 edge){s}", .{ r.name, if (props.items[props.items.len - 1].multi) ", multi-member" else "" }));
         }
     }
 
@@ -582,6 +588,37 @@ fn classDesc(
         // class (member of the shared domain-class selection).
         if (containsClass(domain, c.parent)) {
             parent_id = try classIdOf(alloc, c.parent);
+        }
+    }
+
+    // MULTI-MEMBER POST-PASS: every ref (own + ancestors) whose
+    // declared TYPE is a dictionary class is many-valued — membership
+    // is edge-authoritative. One central pass, whatever branch
+    // registered the desc.
+    {
+        var chain: std.ArrayListUnmanaged([]const u8) = .empty;
+        try chain.append(alloc, c.name);
+        var cur_name = c.parent;
+        var hops: usize = 0;
+        while (cur_name.len > 0 and !std.mem.eql(u8, cur_name, "?") and hops < 128) : (hops += 1) {
+            try chain.append(alloc, cur_name);
+            const anc = a.classByName(cur_name) orelse break;
+            cur_name = anc.parent;
+        }
+        for (chain.items) |cn| {
+            const cc = a.classByName(cn) orelse continue;
+            const decl_name = cc.name;
+            for (cc.refs) |r| {
+                const t = a.classByName(r.target) orelse continue;
+                const role = a.roleOf(t);
+                if (role != .dict and role != .dyna_dict) continue;
+                const want_pid = propIdOf(alloc, decl_name, r.name) catch continue;
+                for (props.items) |*p| {
+                    if (p.property_id == want_pid and p.kind == .reference) {
+                        p.multi = true;
+                    }
+                }
+            }
         }
     }
 
