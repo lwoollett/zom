@@ -96,6 +96,8 @@ pub const Class = struct {
     interfaces: []const []const u8 = &.{}, // implemented (interface syntax, `A is B` map)
     doc: []const u8 = "",
     member_key_fields: []const []const u8 = &.{}, // memberKeyDefinitions
+    /// Sort direction per member_key_fields part (true = descending).
+    member_key_dirs: []const bool = &.{},
     elem_class: []const u8 = "", // membershipDefinitions `X of Elem`
 };
 

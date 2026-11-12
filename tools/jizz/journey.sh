@@ -298,13 +298,22 @@ journey_erewhon() {
         | grep -ao 'name="__clicks" value="[^"]*"' | sed 's/.*value="//;s/"$//')
     curl -s -m 30 -X POST "localhost:$PORT/forms/AgentCommissionRatesForm/lstRates_click" --data-urlencode "__clicks=$H1" --data "cmbCategory=1&lstRates=2" > "$TMP/eh-rate.html"
     step "agents loaded" 'Peter Smallsmith' "$(grep -ao 'Peter Smallsmith' "$TMP/eh-rate.html" | head -1)" || return 1
-    H3=$(curl -s -m 30 -X POST "localhost:$PORT/forms/AgentCommissionRatesForm/btnAdd_click" --data-urlencode "__clicks=$H2" --data "cmbCategory=1&lstRates=2&lstAgentsNotUsing=1" \
+    # The agent lists iterate the company's AgentsByNameDict in KEY
+    # order — locate Peter's index instead of assuming insertion order.
+    PETER_IDX=$(python3 -c "
+import re
+s = open('$TMP/eh-rate.html').read()
+m = re.search(r'name=\"lstAgentsNotUsing\".*?</select>', s, re.S)
+opts = re.findall(r'<option value=\"(\d+)\"[^>]*>([^<]*)</option>', m.group(0)) if m else []
+print(next((v for v, t in opts if 'Smallsmith' in t), ''))")
+    H3=$(curl -s -m 30 -X POST "localhost:$PORT/forms/AgentCommissionRatesForm/btnAdd_click" --data-urlencode "__clicks=$H2" --data "cmbCategory=1&lstRates=2&lstAgentsNotUsing=$PETER_IDX" \
         | grep -ao 'name="__clicks" value="[^"]*"' | sed 's/.*value="//;s/"$//')
-    curl -s -m 30 -X POST "localhost:$PORT/forms/AgentCommissionRatesForm/btnAdd_click" --data-urlencode "__clicks=$H2" --data "cmbCategory=1&lstRates=2&lstAgentsNotUsing=1" > "$TMP/eh-add.html"
+    curl -s -m 30 -X POST "localhost:$PORT/forms/AgentCommissionRatesForm/btnAdd_click" --data-urlencode "__clicks=$H2" --data "cmbCategory=1&lstRates=2&lstAgentsNotUsing=$PETER_IDX" > "$TMP/eh-add.html"
     step "btnAdd moves agent" 'lstAgentsUsing' "$(python3 -c \
         "import re; s=open('$TMP/eh-add.html').read(); m=re.search(r'name=\\\"lstAgentsUsing\\\".*?</select>', s, re.S); o=re.findall(r'>([^<]*)</option>', m.group(0)) if m else []; print('lstAgentsUsing' if any('Smallsmith' in t for t in o) else '')")" || return 1
     curl -s -m 30 -o "$TMP/eh-save.html" -w "%{http_code}" -X POST "localhost:$PORT/forms/AgentCommissionRatesForm/btnSave_click" \
         --data-urlencode "__clicks=$H3" --data "cmbCategory=1&lstRates=2&lstAgentsUsing=1" > "$TMP/eh-r7"
+    # (Peter is the only Using entry after btnAdd; index 1 holds.)
     step "btnSave commits 200" "200" "$(cat "$TMP/eh-r7")" || return 1
     curl -s -m 30 -X POST "localhost:$PORT/forms/AgentCommissionRatesForm/lstRates_click" --data-urlencode "__clicks=$H1" --data "cmbCategory=1&lstRates=2" > "$TMP/eh-reload.html"
     step "reload derives saved edge" 'Smallsmith' "$(python3 -c \

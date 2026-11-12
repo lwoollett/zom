@@ -771,6 +771,7 @@ fn parseMemberKeys(p: *Parser, alloc: std.mem.Allocator, classes: *std.ArrayList
         if (!p.isIdent("completeDefinition")) return p.fail("expected completeDefinition in memberKeyDefinitions '{s}'", .{name});
         try p.advance();
         var fields: std.ArrayListUnmanaged([]const u8) = .empty;
+        var dirs: std.ArrayListUnmanaged(bool) = .empty;
         try p.expectPunct('(');
         while (!p.isPunct(')')) {
             try p.skipNoise();
@@ -790,17 +791,24 @@ fn parseMemberKeys(p: *Parser, alloc: std.mem.Allocator, classes: *std.ArrayList
                 full_field = acc.items;
             }
             // Optional type spellings (`name Latin1;`, `prefix
-            // caseInsensitive Latin1;`) and/or sort direction.
+            // caseInsensitive Latin1;`) and/or sort direction — the
+            // direction is KEPT (member-key-ordered dict iteration).
             while (p.tok.kind == .ident and !p.isIdent("ascending") and !p.isIdent("descending")) {
                 try p.advance();
             }
-            if (p.isIdent("ascending") or p.isIdent("descending")) try p.advance();
+            var descending = false;
+            if (p.isIdent("ascending") or p.isIdent("descending")) {
+                descending = p.isIdent("descending");
+                try p.advance();
+            }
             try p.expectPunct(';');
             try fields.append(alloc, full_field);
+            try dirs.append(alloc, descending);
         }
         try p.expectPunct(')');
         const c = try classAt(classes, by_name, alloc, name);
         c.member_key_fields = try fields.toOwnedSlice(alloc);
+        c.member_key_dirs = try dirs.toOwnedSlice(alloc);
     }
 }
 
