@@ -15,3 +15,19 @@ the last cycle flagged for follow-up.
 - `zig build` passes clean (no changes needed)
 - Full test suite run started — long first build on ARM (cold cache), result pending in /tmp/zom-test2.log
 - Repo state: matches origin/main, clean tree
+
+### 2026-10-28 — KNOWN BROKEN STATE (fix me first, option A)
+`zig build test` FAILS: 8 compile errors, all in examples/clinic.
+Root cause: `Appointment.practitioner: Ref(Practitioner)` is non-optional, but the
+relationship declares `on_delete = .nullify`. Current registry enforces at comptime:
+nullify requires `?Ref(...)`. The example predates that enforcement.
+CORE RUNTIME IS FINE — the failure is example-only (17/20 build steps pass).
+
+Fix (option A, first job):
+1. `Appointment.practitioner: ?Ref(Practitioner)` in model.zig:91
+2. Update ~36 `practitioner` usages in model.zig + clinic_test.zig:
+   - booking path must unwrap the optional after create (it's always set on create)
+   - view mapping at model.zig:148 needs a null branch
+   - clinic_test.zig:296 uses `.ref()` on AppointmentView — update to the new view shape
+3. Two unused local constants: model.zig:233 (`appt`), model.zig:331 (`cap`) — remove or use `_ =`.
+4. `zig build test` must pass clean, then commit "clinic: optional practitioner ref (nullify)".
