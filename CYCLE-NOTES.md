@@ -123,3 +123,76 @@ Next cycle:
   deletion of their last member get their edge version bumped (the
   dropped edge marks the owner affected), but worth a targeted test that
   an inverse read held across such a commit conflicts.
+
+### 2026-11-25 — cycle: examples/garage (inheritance + wire) + REAL wire bug fixed (dispatch use-after-free)
+
+Done (option C — the gap the last two cycles flagged):
+- New example `examples/garage`: Fleet <- Vehicle <- Car|Bike, driven
+  ENTIRELY over the wire from the desk console. First example to combine
+  inheritance with RemoteTxn: subclass creates (subclass class id +
+  codec payload), assigned tickets riding the create response from ONE
+  shared per-fleet ledger (Car/Bike interleave 1,2,3), the polymorphic
+  base-class extent scan (`allInstances(Vehicle)` mixes kinds),
+  payload-level kind discrimination (presence of the subclass's OWN
+  prop id — decode-as-base is NOT a discriminator, defaults silently
+  fill), the inherited member-key dictionary (duplicate reg rejected
+  ACROSS kinds via duplicate_key), splice-safe base-typed writes
+  (`codec.replaceProperty` on the actual payload + the object's OWN
+  class id on update — rule 11 at the payload level, client side),
+  base-class update claims rejected (class_mismatch), restrict delete
+  over the wire, wire schema discovery (parent_class_id chain), typed-
+  face seed + wire writes on one consistent database with a green
+  certifier. 9 tests, registered in build.zig (`garage_test`).
+- **Runtime bug (the real find): `commit_transaction` in
+  `src/transport/dispatch.zig` encoded the commit reply AFTER freeing
+  the transaction (`tx.deinit()` + destroy, then
+  `encodeCommitResult`). A `duplicate_key` conflict's `key` bytes are
+  dupe'd into the TRANSACTION arena — the server read freed memory
+  sending the conflict. Segfaulted in Debug, silent garbage in
+  ReleaseFast. Found by the smoke test: the first wire path ever to
+  return a keyed conflict. The existing remote tests never hit it
+  because no test committed a keyed conflict and inspected `key`.
+  Fix: encode before the free (errdefer guards the encode's own error
+  path). Regression test: `tests/remote_collections_test.zig` "keyed
+  conflict over the wire: duplicate_key round-trips intact" — commits a
+  duplicate order_number remotely and asserts `conflict.key` decodes to
+  the right i64.
+- Smoke-tested end to end on the pi: serve --seed + scripted desk
+  (adds, cross-kind duplicate rejection, splice service, count, schema).
+
+Verified: `zig build test` Debug 274/274 exit 0; ReleaseSafe exit 0;
+`zig build examples` builds all five binaries; `zig build run` embedded
+demo OK; live authority + desk round trip clean.
+
+Learned:
+- The typed `mkGet` requires the class that DECLARES the relationship —
+  inherited rels are implicit, so base-class selectors only, even when
+  the members are subclass instances.
+- `zom.encodeKey`'s out param is `*[8]u8` (text keys just alias the
+  payload — the buffer is unused for text but must still be 8 bytes).
+- Inherited fields redeclared in a subclass must repeat the PARENT's
+  property ids explicitly under explicit-id classes (auto_ids adopts
+  them automatically; explicit ids do not).
+- DeleteRestricted (and friends) are commit-time planner errors, not
+  stage-time — `tx.delete` succeeds, the commit fails (AGENTS rule 6).
+- Zig: `fn` inside a test block is a compile error (expected
+  expression) — helpers go at file scope.
+- The "failed command: ... --listen=-" line in build summaries remains
+  cosmetic (the real verdict: step success + exit code).
+- `zig build test -Dtest-filter=X` uses `--test-filter` on tests/all.zig
+  only for some binaries; per-binary cached test executables can be run
+  directly from .zig-cache/o/* to see exact counts.
+
+Next cycle:
+- The dispatch audit question: are there OTHER wire paths that encode
+  transaction-arena memory after free? `execute_method` output is
+  allocated in `out_alloc` (caller-owned) — checked, fine. Worth one
+  pass over dispatch.zig for slices returned from `tx.*` used after
+  `state.txns.remove`.
+- Option A candidate: the read_objects response still does not carry
+  the stored class_id, so a wire client must discriminate subclass
+  instances by payload (garage shows the idiom). Adding class_id to
+  read_objects/readBatch would be a protocol v6 change — spec-check
+  INV-08 (immutable cache swap) interactions first.
+- The garage desk could grow a `delete <reg>` command to show nullify/
+  restrict asymmetry over the wire (currently only restrict is tested).
