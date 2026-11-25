@@ -52,6 +52,27 @@ const Stater = struct {
     content: ?Ref(Member) = null,
 };
 
+/// Conditional member key (S4.2): only CONFIRMED bookings hold a slot.
+const Book = struct {
+    pub const zom = .{
+        .class_id = 33003,
+        .layout_version = 1,
+        .property_ids = .{ .slot = 1, .status = 2, .holder = 3 },
+        .relationships = .{
+            .holder = .{
+                .id = 532,
+                .cardinality = .one_to_many,
+                .on_delete = .nullify,
+                .member_key = .{ .field = .slot, .unique = true },
+                .condition = .{ .field = .status, .equals = 1 },
+            },
+        },
+    };
+    slot: i64,
+    status: i64 = 1,
+    holder: ?Ref(Member) = null,
+};
+
 const TestDb = struct {
     path: [:0]u8,
     tmp: std.testing.TmpDir,
@@ -76,6 +97,7 @@ const TestDb = struct {
         const db = try zom.Database.open(std.testing.allocator, self.path, .{ .event_log = .off });
         try db.registerClass(Member);
         try db.registerClass(Stater);
+        try db.registerClass(Book);
         return db;
     }
 };
@@ -248,6 +270,81 @@ test "T-37 restart persistence + certifier agreement" {
         try std.testing.expect(doc);
         var report = try db.certify(std.testing.allocator);
         defer report.deinit();
+        try std.testing.expect(report.ok());
+    }
+}
+
+test "T-37 conditional member key: restart must not resurrect released slots" {
+    var tdb = try TestDb.init();
+    defer tdb.deinit();
+    var holder_serial: u64 = 0;
+    var book_serial: u64 = 0;
+    {
+        const db = try tdb.open();
+        defer db.close();
+        var session = db.session();
+        defer session.deinit();
+        var tx = try session.begin(.read_write);
+        defer tx.deinit();
+        const holder = try tx.create(Member, .{ .name = "dr" });
+        holder_serial = holder.oid.serial;
+        const b = try tx.create(Book, .{ .slot = 900, .status = 1, .holder = holder });
+        book_serial = b.oid.serial;
+        try tx.setRoot("holder", holder);
+        switch (try tx.commit()) {
+            .committed => {},
+            .conflict => return error.UnexpectedConflict,
+        }
+        // Cancel: the condition stops holding; the slot row drops.
+        var tx2 = try session.begin(.read_write);
+        defer tx2.deinit();
+        try tx2.set(b, .status, 0);
+        switch (try tx2.commit()) {
+            .committed => {},
+            .conflict => return error.UnexpectedConflict,
+        }
+        // In-session: the slot is free, and a rebook of it commits.
+        var tx3 = try session.begin(.read_write);
+        defer tx3.deinit();
+        const h = (try tx3.mkGet(holder, Book, .holder, @as(i64, 900))) == null; // free
+        try std.testing.expect(h);
+        _ = try tx3.create(Book, .{ .slot = 900, .status = 1, .holder = holder });
+        switch (try tx3.commit()) {
+            .committed => {},
+            .conflict => return error.UnexpectedConflict,
+        }
+        {
+            var report = try db.certify(std.testing.allocator);
+            defer report.deinit();
+            try std.testing.expect(report.ok());
+        }
+    }
+    {
+        // REOPEN: rebuildMemberKeyIndexRel must honour the condition — a
+        // cancelled booking's slot stays free and the certifier agrees.
+        const db = try tdb.open();
+        defer db.close();
+        var session = db.session();
+        defer session.deinit();
+        var tx = try session.begin(.read_only);
+        defer tx.deinit();
+        const holder = Ref(Member).fromOid(.{ .database_id = db.db_id, .serial = holder_serial });
+        try std.testing.expect((try tx.mkGet(holder, Book, .holder, @as(i64, 900))) != null); // rebook holds
+        // The cancelled object survives, but holds no slot.
+        var it = try tx.allInstances(Book);
+        var cancelled_found = false;
+        while (it.next()) |e| {
+            if (e.member.oid.serial == book_serial) {
+                cancelled_found = true;
+                try std.testing.expectEqual(@as(i64, 0), try tx.get(e.member, .status));
+            }
+        }
+        try std.testing.expect(cancelled_found);
+        var report = try db.certify(std.testing.allocator);
+        defer report.deinit();
+        if (!report.ok()) {
+            for (report.problems) |p| std.debug.print("cert problem: {s} serial={d} {s}\n", .{ @tagName(p.kind), p.serial, p.detail });
+        }
         try std.testing.expect(report.ok());
     }
 }

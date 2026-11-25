@@ -567,6 +567,14 @@ pub const Database = struct {
             });
         }
         for (rows.items) |row| {
+            // Condition gate (INV-09, certifier §9 direction 2): a member
+            // whose condition does not hold on its COMMITTED payload has
+            // no index row — matches applyMemberKeyIndex's post-commit
+            // evaluation, so a restart cannot resurrect a released slot.
+            if (rel.condition) |cd| {
+                const ck = (vt.key_of(vt, row.payload, &.{cd.property_id}, a) catch continue) orelse continue;
+                if (!std.mem.eql(u8, ck, cd.expected_key)) continue; // condition false: not indexed
+            }
             const key = (vt.key_of(vt, row.payload, rel.member_key_property_ids, a) catch continue) orelse continue;
             var ins = try self.writer.prepare(
                 "INSERT OR REPLACE INTO member_key_index(relationship_id, owner_serial, key, member_serial) VALUES(?, ?, ?, ?);",
