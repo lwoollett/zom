@@ -411,6 +411,25 @@ pub fn certify(db: anytype, alloc: std.mem.Allocator) !Report {
             // Dynamic-class edges are stored as relationship_id 0
             // keyed by PROPERTY id (which IS the relationship id in
             // the loader's convention).
+            // Condition gate (AGENTS rule 7 — this is the "condition
+            // holds" half of the direction-1 contract): a stored row
+            // whose member's COMMITTED payload no longer satisfies the
+            // relationship condition is stale — exactly the class of
+            // divergence the restart-rebuild path once produced.
+            if (rel.condition) |cd| {
+                const ckey = (vt.key_of(vt, fobj.columnBlob(1), &.{cd.property_id}, db.certifier_scratch.allocator()) catch {
+                    try problems.append(alloc, .{ .kind = .member_key_index_mismatch, .serial = member });
+                    continue;
+                }) orelse {
+                    try problems.append(alloc, .{ .kind = .member_key_index_mismatch, .serial = member });
+                    continue;
+                };
+                if (!std.mem.eql(u8, ckey, cd.expected_key)) {
+                    const detail = try std.fmt.allocPrint(alloc, "condition false rel={d} owner={d} (stale index row)", .{ rel_id, owner });
+                    try problems.append(alloc, .{ .kind = .member_key_index_mismatch, .serial = member, .detail = detail });
+                    continue;
+                }
+            }
             var est = try conn.prepare(
                 "SELECT 1 FROM reference_edges WHERE (relationship_id = ? OR (relationship_id = 0 AND property_id = ?)) AND from_serial = ? AND to_serial = ?;",
             );
