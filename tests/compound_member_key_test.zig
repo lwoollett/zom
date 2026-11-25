@@ -348,3 +348,77 @@ test "T-37 conditional member key: restart must not resurrect released slots" {
         try std.testing.expect(report.ok());
     }
 }
+
+test "T-37 certifier direction 1: stale conditional row is a problem" {
+    // The certifier's stored-row direction must evaluate the relationship
+    // condition (AGENTS rule 7, both directions exact): a member_key_index
+    // row for a booking whose committed status no longer satisfies the
+    // condition is stale and must be REPORTED — not certified clean. This
+    // is the divergence class the restart-rebuild path once produced;
+    // here it is simulated directly on storage.
+    var tdb = try TestDb.init();
+    defer tdb.deinit();
+    const db = try tdb.open();
+    defer db.close();
+
+    var session = db.session();
+    defer session.deinit();
+    var holder_serial: u64 = 0;
+    var book_serial: u64 = 0;
+    {
+        var tx = try session.begin(.read_write);
+        defer tx.deinit();
+        const holder = try tx.create(Member, .{ .name = "h" });
+        holder_serial = holder.oid.serial;
+        const b = try tx.create(Book, .{ .slot = 700, .status = 1, .holder = holder });
+        book_serial = b.oid.serial;
+        switch (try tx.commit()) {
+            .committed => {},
+            .conflict => return error.UnexpectedConflict,
+        }
+    }
+    // Cancel the booking: the index row legitimately drops.
+    {
+        var tx = try session.begin(.read_write);
+        defer tx.deinit();
+        const holder = Ref(Member).fromOid(.{ .database_id = db.db_id, .serial = holder_serial });
+        const b = (try tx.mkGet(holder, Book, .holder, @as(i64, 700))).?;
+        try tx.set(b, .status, 0);
+        switch (try tx.commit()) {
+            .committed => {},
+            .conflict => return error.UnexpectedConflict,
+        }
+    }
+    {
+        var report = try db.certify(std.testing.allocator);
+        defer report.deinit();
+        try std.testing.expect(report.ok());
+    }
+    // Inject the stale row a condition-blind write path would leave
+    // behind (canonical i64 key bytes: sign-flipped big-endian).
+    {
+        var key_bytes: [8]u8 = undefined;
+        const bits: u64 = @as(u64, @bitCast(@as(i64, 700))) ^ (@as(u64, 1) << 63);
+        std.mem.writeInt(u64, &key_bytes, bits, .big);
+        var ins = try db.writer.prepare(
+            "INSERT OR REPLACE INTO member_key_index(relationship_id, owner_serial, key, member_serial) VALUES(532, ?, ?, ?);",
+        );
+        defer ins.finalize();
+        try ins.bindInt(1, @intCast(holder_serial));
+        try ins.bindBlob(2, &key_bytes);
+        try ins.bindInt(3, @intCast(book_serial));
+        _ = try ins.step();
+    }
+    {
+        var report = try db.certify(std.testing.allocator);
+        defer report.deinit();
+        var found = false;
+        for (report.problems) |p| {
+            if (p.kind == .member_key_index_mismatch and p.serial == book_serial) found = true;
+        }
+        if (!found) {
+            for (report.problems) |p| std.debug.print("cert problem: {s} serial={d} {s}\n", .{ @tagName(p.kind), p.serial, p.detail });
+        }
+        try std.testing.expect(found);
+    }
+}
