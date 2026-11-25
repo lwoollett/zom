@@ -31,3 +31,50 @@ Fix (option A, first job):
    - clinic_test.zig:296 uses `.ref()` on AppointmentView — update to the new view shape
 3. Two unused local constants: model.zig:233 (`appt`), model.zig:331 (`cap`) — remove or use `_ =`.
 4. `zig build test` must pass clean, then commit "clinic: optional practitioner ref (nullify)".
+
+### 2026-11-25 — cycle: clinic fixed + REAL runtime bug found via the example
+
+Done (commit a1216d6, pushed):
+- examples/clinic completed and green (11 tests): `Appointment.practitioner`
+  made `?Ref(Practitioner)` (nullify), booking path unwraps after lookup,
+  view shows "(none)" for nullified appts.
+- Example bugs fixed along the way: `book()` returned the commit SEQUENCE
+  where callers expected the appointment serial (now returns
+  `appt.oid.serial`); `reconfirm` surfaces `duplicate_key` as
+  `.DoubleBooked`; `dayAgenda` filters cancelled.
+- **Runtime bug (the real find):** `Database.rebuildMemberKeyIndexRel`
+  (reopen path, src/runtime/database.zig ~line 560) re-indexed every
+  reference edge WITHOUT evaluating the relationship condition — after a
+  restart, cancelled appointments re-held their conditional member-key
+  slots. Commit path (`applyMemberKeyIndex`) and certifier (§9 dir 2)
+  both evaluate the condition; rebuild now does too (key_of on the
+  condition property vs `expected_key`, skip when it doesn't hold).
+- Regression test: `tests/compound_member_key_test.zig` "T-37 conditional
+  member key: restart must not resurrect released slots" (cancel →
+  reopen → slot free, certifier green).
+
+Verified: `zig build test` 209/209 Debug, 274/274 ReleaseSafe;
+`zig build run` + `zig build examples` OK.
+
+Learned:
+- The example that broke on a comptime check exposed a check the runtime
+  itself didn't do on one path. Examples are cheap bug detectors — worth
+  building more (option C) with that in mind.
+- The registry's nullify-requires-optional rule is comptime-enforced;
+  any new example must declare `?Ref(...)` for nullify relationships.
+- Explicit error sets on model fns (`BookError!u64`) fight the runtime's
+  wide error unions; map non-protocol errors to an `.Internal` variant.
+- mkGet single-field keys take the bare value (`@as(i64, 900)`), compound
+  take a tuple — don't guess.
+- Careful with `git checkout --` mid-cycle: it reverted re-applied test
+  edits once. Re-check `git status` after any restore.
+
+Next cycle:
+- Option C candidates: booking/inventory-style example exercising
+  inheritance (rule 11) or remote surface — neither is covered by any
+  example yet.
+- The condition-eval fix is one path; consider an audit of other derived
+  rebuild paths (inverses, ref_edge_versions) for the same
+  committed-payload-vs-authority blind spots.
+- Full suite takes ~7-8 min on the pi; run in background and keep
+  working.
