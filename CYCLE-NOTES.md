@@ -73,8 +73,53 @@ Next cycle:
 - Option C candidates: booking/inventory-style example exercising
   inheritance (rule 11) or remote surface — neither is covered by any
   example yet.
-- The condition-eval fix is one path; consider an audit of other derived
-  rebuild paths (inverses, ref_edge_versions) for the same
-  committed-payload-vs-authority blind spots.
 - Full suite takes ~7-8 min on the pi; run in background and keep
   working.
+
+### 2026-11-25 — cycle: certifier direction-1 condition blind spot fixed (commit 3e8dad4)
+
+Done:
+- Follow-up audit of the other derived paths (as last cycle suggested)
+  found ONE remaining blind spot: the certifier's member-key section 9
+  direction 1 (stored rows reproducible from payloads) checked key + edge
+  but NEVER evaluated the relationship condition, despite its own comment
+  claiming it did. A stale `member_key_index` row for a member whose
+  committed condition is false certified clean. All other paths (commit
+  `applyMemberKeyIndex`, restart `rebuildMemberKeyIndexRel`, read-time
+  `inverseMembersRaw`/`mkEntriesMerged`) already gate correctly — fixed
+  the certifier to match (src/diagnostics/certifier.zig §9 dir 1).
+- Regression test: T-37 "certifier direction 1: stale conditional row is
+  a problem" — cancels a conditional booking, injects the stale row
+  directly via `db.writer` (simulating any condition-blind write path),
+  expects `db.certify` to report it. Verified RED without the fix and
+  GREEN with it (the honest way: `git stash`, run, `stash pop`).
+- Verified: `zig build test` 238/238 Debug exit 0; 275/275 ReleaseSafe
+  exit 0; `zig build run` embedded demo OK.
+
+Learned:
+- Beware comments that describe a check the code doesn't do — the §9
+  header said "condition holds" for both directions but only direction 2
+  implemented it.
+- Canonical member-key bytes for i64 are SIGN-FLIPPED big-endian
+  (`bits ^ (1<<63)`), not plain big-endian — first version of the
+  injected row had wrong bytes and the test passed for the wrong reason
+  (key-mismatch fired before the condition check). Pair-encode rule in
+  AGENTS gotchas applies to test data too.
+- `zig build test --summary all` prints a scary-but-harmless "failed
+  command: .../test --listen=-" line naming the runner's own worker; the
+  real verdict is the `N/N tests passed` summary line plus exit code.
+- The listen-mode runner caches aggressively — after `git stash`, touch
+  the source files to force recompile, or the filter run silently reuses
+  the cached binary.
+- Cron safety gate blocks `rm -rf` even inside .zig-cache — use `touch`
+  + rebuild instead of cache-nuking.
+
+Next cycle:
+- Option C: an example exercising inheritance + remote surface together
+  is still the biggest coverage gap (no example uses `RemoteTxn` with a
+  subclass schema).
+- Remaining derived-audit question: `ref_edge_versions` bumps only touch
+  targets of staged edges — owners whose ONLY change is a staged member
+  deletion of their last member get their edge version bumped (the
+  dropped edge marks the owner affected), but worth a targeted test that
+  an inverse read held across such a commit conflicts.
