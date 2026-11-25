@@ -401,3 +401,69 @@ test "remote owned collections: createSeq (v4), payload attach, owner-delete cas
         try std.testing.expectEqual(@as(i64, 0), stmt.columnInt(0));
     }
 }
+
+fn encodeOrderPayload(alloc: std.mem.Allocator, no: i64, amount: f64, cust: ?zom.Oid) ![]const u8 {
+    var v = Order{ .order_number = no, .amount = amount };
+    if (cust) |oid| v.customer = Ref(Customer).fromOid(oid);
+    var buf: std.ArrayList(u8) = .empty;
+    try zom.codec.encode(Order, alloc, &v, &buf);
+    return buf.items;
+}
+
+test "keyed conflict over the wire: duplicate_key round-trips intact" {
+    // Regression: commit_transaction encoded the reply AFTER freeing the
+    // transaction, but a duplicate_key conflict's `key` bytes live in
+    // the transaction arena — use-after-free, found by examples/garage
+    // (the first wire path to surface a keyed conflict). The fix encodes
+    // before the free; this test asserts the key bytes arrive correctly
+    // (under ReleaseSafe the old code faults here outright).
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    var env = try Env.init();
+    defer env.deinit();
+    const client = try env.client();
+    defer client.close();
+
+    // Register a customer to hold the dictionary (typed face).
+    var cust_serial: u64 = 0;
+    {
+        var session = env.db.session();
+        defer session.deinit();
+        var t = try session.begin(.read_write);
+        defer t.deinit();
+        const c = try t.create(Customer, .{ .name = "acme", .credit_limit = 100 });
+        try t.setRoot("c", c);
+        switch (try t.commit()) {
+            .committed => cust_serial = c.oid.serial,
+            .conflict => return error.TestUnexpectedConflict,
+        }
+    }
+    const cust_ref = Ref(Customer).fromOid(.{ .database_id = env.db.db_id, .serial = cust_serial });
+
+    // First order commits; the same order_number commits to a
+    // duplicate_key conflict whose key bytes cross the wire intact.
+    {
+        var tx = try client.begin(.read_write);
+        defer tx.abort() catch {};
+        _ = try tx.create(9202, 1, try encodeOrderPayload(a, 7, 5.0, cust_ref.oid));
+        switch (try tx.commit(null)) {
+            .committed => {},
+            .conflict => return error.TestUnexpectedConflict,
+        }
+    }
+    {
+        var tx = try client.begin(.read_write);
+        defer tx.abort() catch {};
+        _ = try tx.create(9202, 1, try encodeOrderPayload(a, 7, 9.0, cust_ref.oid));
+        switch (try tx.commit(null)) {
+            .committed => return error.TestUnexpectedConflict,
+            .conflict => |cf| {
+                try std.testing.expectEqual(zom.ConflictKind.duplicate_key, cf.kind);
+                const k = cf.key orelse return error.TestMissingConflictKey;
+                try std.testing.expectEqual(@as(i64, 7), try zom.decodeKey(i64, k));
+            },
+        }
+    }
+}

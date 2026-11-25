@@ -192,9 +192,18 @@ pub fn dispatch(state: *Server.ConnState, hdr: protocol.RequestHeader, dec: *pro
             }
             const result = try tx.commit();
             _ = state.txns.remove(txn_id);
+            // Encode the reply BEFORE freeing the transaction: conflict
+            // values carry transaction-arena slices (duplicate_key's key
+            // bytes are dupe'd into tx.arena()), so deinit-then-encode
+            // reads freed memory — found by examples/garage, the first
+            // wire path to surface a keyed conflict.
+            errdefer {
+                tx.deinit();
+                state.alloc.destroy(tx);
+            }
+            try encodeCommitResult(enc, a, result);
             tx.deinit();
             state.alloc.destroy(tx);
-            try encodeCommitResult(enc, a, result);
         },
         .abort_transaction => {
             const txn_id = try dec.u64v();
