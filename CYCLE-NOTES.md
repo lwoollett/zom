@@ -196,3 +196,77 @@ Next cycle:
   INV-08 (immutable cache swap) interactions first.
 - The garage desk could grow a `delete <reg>` command to show nullify/
   restrict asymmetry over the wire (currently only restrict is tested).
+
+### 2026-11-26 — cycle: protocol v6 — read_objects carries the stored class_id (commit 90c5116)
+
+Done (option A — the exact change the last cycle flagged, spec-checked):
+- **Dispatch audit first (the flagged follow-up): clean.** Went through
+  every dispatch.zig path that hands frame-buffer slices
+  (`dec.bytes()` borrows from the connection-arena frame body, freed
+  after each request) into the transaction layer. All staging paths
+  dupe into the tx arena before storing: `setRootRaw`/`stageRootWrite`
+  (name), `dictPutRaw`/`dictRemoveRaw` (key), `emitEvent` (topic +
+  payload), `createRaw`/`updateRaw` (payload, via `a.dupe` after the
+  auto-id splice), `setDynamic` (re-encodes through
+  `codec.replaceProperty`). Server connThread teardown aborts+destroys
+  abandoned transactions. No post-free arena reads found — the garage
+  commit fix was the last one.
+- **Protocol v6:** every `read_objects` entry (value kind=1,
+  certificate kind=0, absent kind=2) now carries the stored class_id
+  right after the kind byte; absent entries encode 0. `readRaw`
+  already returned class_id — dispatch simply dropped it. Wire
+  clients can now discriminate subclass instances from the entry
+  itself (the garage payload-decoding idiom becomes optional).
+  Certificate entries carry it too because the server resolves the
+  stored row either way; the client cache swap stays payload+edition
+  only, so INV-08 (immutable swap) is untouched — no invalidation
+  path can mutate a returned value.
+- Client mirror: `RemoteTxn.read` → `ReadResult.class_id`,
+  `readBatch` → `BatchEntry.class_id`; both decode it on all three
+  entry kinds.
+- Regression test (tests/remote_test.zig, reusing the v5 fixtures'
+  Roster(9201) <- Cap(9203) inheritance pair): base + subclass +
+  absent in one batch, asserting class_id on the VALUE path (fresh
+  cache), the CERTIFICATE path (cache hit, no payload on the wire),
+  and the BATCH path. Verified RED-vs-GREEN implicitly: the first
+  full-suite run caught a server/client field-order mismatch (see
+  Learned) before any commit.
+- README remote-access section: version 5 → 6.
+
+Verified: `zig build test` Debug 286/286 exit 0; ReleaseSafe 286/286
+exit 0; `zig build examples` OK; `zig build run` embedded demo OK.
+Pushed to origin (90c5116).
+
+Learned:
+- Wire format changes are exactly where field ORDER bites: first
+  version put class_id BEFORE the kind byte server-side but AFTER it
+  client-side. Wrong-order u64s decode as garbage-but-plausible
+  values (9201 became 0x01000000000000F03) and the test caught it
+  immediately — encode/decode pairs for the same layout should live
+  in ONE place or be pair-tested; a shared `encodeEntry`/`decodeEntry`
+  in protocol.zig would have made this mismatch a compile-time
+  structure instead of a runtime one. Candidate refactor for a future
+  cycle.
+- The suite surfaced an unrelated-seed failure the same run
+  (auction_test "full story", UnexpectedBidOutcome + a leak in the
+  test's own db_path). It passed on the stashed tree AND passed in
+  both post-fix full runs, so likely seed-dependent flakiness in the
+  example test, not a regression — worth a direct re-run with the
+  failing seed (0xb0b5ccf3) if it recurs.
+- `zig build test -Dtest-filter=v6` filters per test binary and runs
+  all binaries' filtered matches — quick RED/GREEN loop, but the
+  cached runner needs a `touch` of the changed sources (prior cycle
+  noted this too; it bit again).
+- `expectEqualStrings` on a decoded payload requires a decode helper;
+  `codec.decode(T, ...)` into the test arena is the cheap idiom (no
+  per-property readers exist).
+
+Next cycle:
+- Refactor candidate: fold the read_objects entry encode (dispatch)
+  and decode (client) into one shared protocol.zig helper so entry
+  layouts can't diverge again.
+- The auction_test flake above — if it recurs, chase the seed.
+- Garage desk `delete <reg>` (nullify/restrict asymmetry over the
+  wire) remains open.
+- Last-membership-deletion edge-version conflict test (flagged two
+  cycles ago) still unclaimed.
