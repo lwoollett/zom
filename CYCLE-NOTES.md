@@ -270,3 +270,78 @@ Next cycle:
   wire) remains open.
 - Last-membership-deletion edge-version conflict test (flagged two
   cycles ago) still unclaimed.
+
+### 2026-11-26 — cycle: claimed the flagged last-membership test — found TWO real bugs (commit pending)
+
+Done (option A — the exact item flagged two cycles running):
+- **Bug 1 (apply): the multi-member post-pass never bumped edge
+  versions.** In `applyReferenceEdges` (src/transaction/
+  commit_apply.zig), the `ref_edge_versions` bump loop ran BEFORE the
+  multi-member post-pass, so the post-pass's `affected.put` for added
+  members was dead code — and the post-pass DELETEd dropped
+  memberships without recording the dropped member in `affected` at
+  all. Removing a member's LAST multi-membership (a pure op-log
+  transaction, no staged payload anywhere) changed zero version
+  tokens: an inverse read held on that member across the commit
+  silently did NOT conflict — rule 4 / INV-16 broken on one whole
+  mutation class. Fix: post-pass now SELECTs the old committed member
+  set (every dropped member joins `affected`) and runs BEFORE the
+  bump loop; both sides of every membership change bump.
+- **Bug 2 (commit classification): op-log-only transactions were
+  silently discarded.** `Transaction.commit` computed `has_writes`
+  from created/updated/deleted/collection writes only — a transaction
+  staging ONLY `dynamicMemberAdd`/`dynamicMemberRemove` calls was
+  misclassified as read-only and routed to `validateOnly`, which
+  committed "successfully" while applying NOTHING. Found by the new
+  tests' first honest run (all three failed the same way). This is
+  the path the scm runner uses for every JADE dict-typed attr write
+  in an otherwise-empty transaction. Fix: `dynamic_member_ops.items.
+  len > 0` counts as writes. **Digest gap closed in the same area**:
+  `computeDigest` never hashed `dynamic_member_ops` (AGENTS: keys
+  must cover every mutation class) — now hashed in order, op byte 9,
+  add/remove byte included (rule 1: add-then-remove ≠ never-added).
+- Regression tests (tests/dynamic_class_test.zig, T-37-adjacent
+  "multi-member dynamic" x3): last-membership drop conflicts a held
+  inverse read; add-side bump conflicts an inverse read held before
+  the membership existed; remove-then-readd-then-remove in ONE commit
+  follows the ordered op log (final {pat}, quinn gone) with a green
+  certifier. Multi-member descriptor class (MGroup.members, multi =
+  true) registered in the test fixture.
+- RED verified honestly: `git stash push src/` → 0/3 (one
+  TestExpectedConflict, one TestExpectedConflict, one
+  TestExpectedEqual), stash pop → 3/3.
+
+Verified: `zig build test` Debug 289/289 exit 0; ReleaseSafe 289/289
+exit 0; `zig build run` embedded demo OK; `zig build examples` OK.
+
+Learned:
+- The two bugs compose: bug 1 is invisible until bug 2 is fixed,
+  because op-log-only commits never reached applyReferenceEdges at
+  all. Any transaction whose ONLY mutations are op-log-shaped
+  (membership ops, and anything future like them) must be checked
+  against BOTH the has_writes classifier AND the digest AND the apply
+  pass — there are three places to forget, and two were forgotten.
+- Multi-member dynamic classes need `.multi = true` on the property
+  descriptor (only scm/load.zig sets it today) AND `optional = true`
+  to satisfy buildRawPayload's absent-prop handling; membership is
+  edge-authoritative so the payload carries nothing.
+- `std.testing.TmpDir` returned by value from a helper needs `var`
+  (cleanup takes *TmpDir); `:memory:` databases are NOT supported by
+  Database.open (meta table missing) — always use the tmpDir+path
+  TestDb pattern.
+- `inverseOfRaw(target, 0, ...)` (relationship_id 0) is the runtime
+  face for dynamic-edge inverses — no typed equivalent exists for
+  descriptor classes.
+
+Next cycle:
+- Refactor candidate (flagged last cycle, still open): fold the
+  read_objects entry encode/decode into one shared protocol.zig
+  helper.
+- Garage desk `delete <reg>` (nullify/restrict asymmetry over the
+  wire) still open.
+- Worth an audit pass: does `validateOnly` need to validate the
+  edge_read_set for op-log-only transactions too? Now that they take
+  the write path they get full validation; but a read_only txn that
+  only READS inverses still conflicts via validateEdgeReadSet there —
+  verify no path applies op-log ops without bumping (e.g. a future
+  fast-path).
