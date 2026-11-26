@@ -193,3 +193,50 @@ test "server: garbage frames produce structured errors, not crashes" {
     const start = try c.subscribeChanges();
     try std.testing.expect(start >= 0);
 }
+
+test "protocol: read entry encode/decode pair (all three kinds)" {
+    // The server (dispatch.zig) and the client (client.zig) share ONE
+    // layout through encodeReadEntry/decodeReadEntry — this round-trip
+    // pins the field order (serial, kind, class_id, edition, payload)
+    // so it cannot diverge again (the v6 field-order trap).
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    const payload = [_]u8{ 0xDE, 0xAD, 0xBE, 0xEF, 0x42 };
+    const entries = [_]protocol.ReadEntry{
+        .{ .serial = 7, .kind = .value, .class_id = 9202, .edition = 3, .payload = &payload },
+        .{ .serial = 9_223_372_036_854_775_000, .kind = .certificate, .class_id = 9001, .edition = 1 << 40, .payload = &.{} },
+        .{ .serial = 0xFFFF_FFFF_FFFF_FFFF, .kind = .absent, .class_id = 0, .edition = 0, .payload = &.{} },
+    };
+
+    var enc = protocol.Encoder.init();
+    try enc.u32v(a, entries.len);
+    for (entries) |e| try protocol.encodeReadEntry(&enc, a, e);
+
+    var dec = protocol.Decoder.init(enc.buf.items);
+    const count = try dec.u32v();
+    try std.testing.expectEqual(entries.len, count);
+    for (entries) |want| {
+        const got = try protocol.decodeReadEntry(&dec);
+        try std.testing.expectEqual(want.serial, got.serial);
+        try std.testing.expectEqual(want.kind, got.kind);
+        try std.testing.expectEqual(want.class_id, got.class_id);
+        try std.testing.expectEqual(want.edition, got.edition);
+        try std.testing.expectEqualSlices(u8, want.payload, got.payload);
+    }
+    try std.testing.expect(dec.atEnd());
+}
+
+test "protocol: read entry decoder rejects unknown kind byte" {
+    // A complete entry with kind=3 must reject as ProtocolMismatch, not
+    // fabricate a kind.
+    var full: [29]u8 = @splat(0);
+    std.mem.writeInt(u64, full[0..8], 5, .little); // serial
+    full[8] = 3; // unknown kind
+    std.mem.writeInt(u64, full[9..17], 9001, .little); // class_id
+    std.mem.writeInt(u64, full[17..25], 1, .little); // edition
+    std.mem.writeInt(u32, full[25..29], 0, .little); // empty payload
+    var dec = protocol.Decoder.init(&full);
+    try std.testing.expectError(error.ProtocolMismatch, protocol.decodeReadEntry(&dec));
+}
