@@ -296,6 +296,20 @@ pub const Encoder = struct {
         try self.u32v(alloc, @intCast(v.len));
         try self.buf.appendSlice(alloc, v);
     }
+
+    /// Append a placeholder u32 slot and return its byte offset for a
+    /// later `patchU32`. For count-prefixed responses whose count is only
+    /// known after the entries have been encoded (read_objects).
+    pub fn reserveU32(self: *Encoder, alloc: std.mem.Allocator) !usize {
+        const off = self.buf.items.len;
+        try self.buf.appendSlice(alloc, &[_]u8{ 0, 0, 0, 0 });
+        return off;
+    }
+
+    /// Overwrite a `reserveU32` slot in place.
+    pub fn patchU32(self: *Encoder, off: usize, v: u32) void {
+        std.mem.writeInt(u32, self.buf.items[off..][0..4], v, .little);
+    }
 };
 
 /// Bounded decode cursor over one frame body.

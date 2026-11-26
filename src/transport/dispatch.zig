@@ -115,6 +115,9 @@ pub fn dispatch(state: *Server.ConnState, hdr: protocol.RequestHeader, dec: *pro
             const count = try dec.u32v();
             if (count > 4096) return error.ProtocolMismatch;
 
+            // Count is only known after the entries are encoded; reserve a
+            // slot and patch it in place (Encoder.reserveU32/patchU32).
+            const count_off = try enc.reserveU32(a);
             var n_ok: u32 = 0;
             var i: u32 = 0;
             while (i < count) : (i += 1) {
@@ -158,11 +161,7 @@ pub fn dispatch(state: *Server.ConnState, hdr: protocol.RequestHeader, dec: *pro
                 }
                 n_ok += 1;
             }
-            var out_enc = protocol.Encoder.init();
-            try out_enc.u32v(a, n_ok);
-            try out_enc.buf.appendSlice(a, enc.buf.items);
-            enc.buf.clearRetainingCapacity();
-            try enc.buf.appendSlice(a, out_enc.buf.items);
+            enc.patchU32(count_off, n_ok);
         },
         .get_root => {
             const tx = try txnFor(state, try dec.u64v());
