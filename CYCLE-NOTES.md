@@ -452,3 +452,51 @@ Next cycle:
 - Garage: `mechanics` sorts by serial; a name-keyed mechanic dictionary
   (member_key on a Mechanic->? rel) would showcase a dictionary on the
   nullify side too.
+
+### 2026-11-26 — cycle: Encoder.reserveU32/patchU32 + validateOnly audit closed (commit 847548b)
+
+Done (option A — both remaining small flagged items):
+- **Encoder.reserveU32/patchU32** (protocol.zig): `reserveU32` appends a
+  4-byte placeholder and returns its offset; `patchU32` overwrites it in
+  place. dispatch.zig `read_objects` now reserves the count slot up
+  front and patches it after the entry loop — the scratch-Encoder
+  rebuild (encode entries, prepend count, copy back) is deleted.
+  Pair-test in protocol_fuzz_test.zig pins that reserve+patch produces
+  byte-identical output to count-first encoding, plus decode-back.
+- **validateOnly / edge_read_set audit (flagged two cycles): CLEAN,
+  no code change needed.** `validateOnly` (src/transaction/commit.zig:64)
+  runs `validateEdgeReadSet` alongside the object/collection/root/entry/
+  class read-set checks, so a read-only transaction that only READS
+  inverses conflicts via the same per-target version tokens the write
+  path bumps. And since op-log-only transactions now take the write path
+  (last cycle's has_writes fix), every membership op bumps before any
+  later validateOnly reads it — no fast-path applies ops without
+  bumping. The question is retired, not deferred.
+
+Verified: `zig build test` Debug 246/246 exit 0; ReleaseSafe 295/295
+exit 0 (cross-run totals differ because filter-scoped binaries
+contribute differently — established convention, trust per-run counts);
+`zig build run` embedded demo OK; `zig build examples` OK.
+Pushed to origin (847548b).
+
+Learned:
+- `patchU32` returns void — `try` on it is a compile error. Keep
+  reserve fallible (allocation) and patch infallible (slice write); the
+  asymmetry is intentional and the call sites must match it.
+- Running cached test binaries directly from .zig-cache/o/* with NO
+  args runs the whole binary (9/9 jukebox); with
+  `--test-filter=X ... --listen=-` they crash in Init.Minimal — the
+  listen flag is build-runner-only. Find the right binary by
+  `strings | grep` for the test name.
+- The audit item cost zero code but was still worth doing explicitly:
+  two prior cycles treated it as "worth a targeted test"; reading the
+  actual validateOnly body showed the check was already wired. Verify
+  flagged concerns against the code before writing tests for them.
+
+Next cycle:
+- Garage name-keyed mechanic dictionary (member_key on the nullify
+  side) — now the only unclaimed garage item.
+- The auction_test seed-0xb0b5ccf3 flake remains unchased (has not
+  recurred in four cycles).
+- scm/ (option B) remains gated on the JADE Orb emulator — still not
+  present in the repo (no orb/ dir, no emulator references).
