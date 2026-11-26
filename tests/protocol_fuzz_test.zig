@@ -240,3 +240,29 @@ test "protocol: read entry decoder rejects unknown kind byte" {
     var dec = protocol.Decoder.init(&full);
     try std.testing.expectError(error.ProtocolMismatch, protocol.decodeReadEntry(&dec));
 }
+
+test "protocol: encoder reserveU32/patchU32 count-prefix round trip" {
+    // The read_objects response shape: reserve a slot, encode entries,
+    // patch the count in place. Bytes must be identical to count-first
+    // encoding (u32 little-endian prefix + entries).
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    var enc = protocol.Encoder.init();
+    const off = try enc.reserveU32(a);
+    try enc.u8v(a, 0xAA); // a fake entry byte stream
+    try enc.u64v(a, 0x0123_4567_89AB_CDEF);
+    enc.patchU32(off, 2);
+
+    // Compare against the canonical count-first encoding.
+    var want = protocol.Encoder.init();
+    try want.u32v(a, 2);
+    try want.u8v(a, 0xAA);
+    try want.u64v(a, 0x0123_4567_89AB_CDEF);
+    try std.testing.expectEqualSlices(u8, want.buf.items, enc.buf.items);
+
+    // And the decoder reads it back as the count.
+    var dec = protocol.Decoder.init(enc.buf.items);
+    try std.testing.expectEqual(@as(u32, 2), try dec.u32v());
+}
