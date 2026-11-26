@@ -345,3 +345,48 @@ Next cycle:
   only READS inverses still conflicts via validateEdgeReadSet there —
   verify no path applies op-log ops without bumping (e.g. a future
   fast-path).
+
+### 2026-11-26 — cycle: shared read_objects entry codec (commit 6417aff, pushed)
+
+Done (option A — the refactor flagged two cycles running):
+- The v6 field-order mismatch root cause is now structurally gone:
+  the read_objects entry layout (serial, kind, class_id, edition,
+  payload) lives in ONE place — `protocol.ReadEntry` +
+  `protocol.encodeReadEntry` (server, dispatch.zig) +
+  `protocol.decodeReadEntry` (client, client.zig `read`/`readBatch`).
+  The two hand-written copies are deleted; encode/decode of the same
+  layout can no longer diverge.
+- Free improvement from centralising: `decodeReadEntry` now VALIDATES
+  the kind byte (unknown kind → ProtocolMismatch) where the old client
+  code silently treated any byte ≥3 as a value entry. Wire decoders
+  should never fabricate.
+- Pair-tests in tests/protocol_fuzz_test.zig: round-trip of all three
+  entry kinds (value with payload, certificate, absent; edge serials
+  including maxInt(u64) and a 1<<40 edition), plus unknown-kind
+  rejection.
+
+Verified: `zig build test` Debug "22/22 steps succeeded; 245/245
+tests passed" exit 0; ReleaseSafe "22/22 steps; 291/291 tests passed"
+exit 0. `zig build run` embedded demo OK; `zig build examples` OK.
+Pushed to origin (6417aff).
+
+Learned:
+- The response count-prefix dance in dispatch (encode entries into
+  `enc` first, then prepend count via a scratch Encoder) is ugly but
+  unavoidable without a "reserve u32 slot" helper on Encoder — a
+  future `Encoder.reserveU32`/`patchU32` would let handlers write the
+  count in place. Not done this cycle to keep the commit focused.
+- `zig build test -Dtest-filter=X` caches per binary; after touching
+  only some files, some binaries rerun and others report `cached` —
+  the summary line totals only count the binaries that RAN. Full-suite
+  totals differ between Debug (245) and ReleaseSafe (291) because
+  filter-scoped binaries contribute differently; trust exit code 0 +
+  "N/N passed" per run, not cross-run totals.
+
+Next cycle:
+- Garage desk `delete <reg>` (nullify/restrict asymmetry over the
+  wire) — open three cycles running, still the easiest option C.
+- Encoder.reserveU32/patchU32 helper if more count-prefixed responses
+  get refactored.
+- The auction_test seed-0xb0b5ccf3 flake remains unchased (has not
+  recurred).
