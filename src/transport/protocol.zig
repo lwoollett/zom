@@ -8,13 +8,16 @@
 
 const std = @import("std");
 
-/// 3: `all_instances` (class-extent scan) and the `instance_conflict`
-/// conflict kind; version 2 added `create_object` assigned auto-increment
-/// pairs and the auto-id error categories.
 /// v4: `create_collection` gains kind=2 (sequence) — owned-collection
 /// properties (S4.1). Old servers silently route unknown kinds to the
 /// dict branch, so the bump gates v4 clients away from v3 servers.
-pub const protocol_version: u32 = 5;
+/// v5: `get_metadata` carries the registered schema (classes + dynamic
+/// property descriptors) for wire-side schema discovery.
+/// v6: every `read_objects` entry carries the stored class_id (0 for
+/// absent entries), so wire clients can discriminate subclass instances
+/// without decoding payloads; certificate entries carry it too because
+/// the server reads the stored row either way.
+pub const protocol_version: u32 = 6;
 pub const max_frame_len: u32 = 1 << 20;
 
 pub const Op = enum(u16) {

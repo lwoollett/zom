@@ -974,3 +974,74 @@ test "v5: getSchema exposes classes and dynamic properties" {
     try std.testing.expectEqual(@as(u32, 4242), schema.dynamic[0].property_id);
     try std.testing.expectEqual(@as(u64, 9001), schema.dynamic[0].class_id);
 }
+
+// ---------------------------------------------------------------------------
+// Protocol v6: read_objects entries carry the stored class_id.
+// ---------------------------------------------------------------------------
+
+test "v6: reads carry the stored class_id — base and subclass, value + certificate + batch" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    var env = try Env.init();
+    defer env.deinit();
+    try registerV5Fixtures(env.db);
+    const c = try env.client();
+    defer c.close();
+
+    // Committed: one base-class Roster and one subclass Cap.
+    var roster_serial: u64 = 0;
+    var cap_serial: u64 = 0;
+    {
+        const tx = try c.begin(.read_write);
+        var rb: std.ArrayList(u8) = .empty;
+        var rv = Roster{ .name = "Seniors" };
+        try zom.codec.encode(Roster, a, &rv, &rb);
+        roster_serial = (try tx.create(9201, 1, rb.items)).serial;
+
+        var cb: std.ArrayList(u8) = .empty;
+        var cv = Cap{ .name = "Club Cap", .colour = "blue" };
+        try zom.codec.encode(Cap, a, &cv, &cb);
+        cap_serial = (try tx.create(9203, 1, cb.items)).serial;
+        switch (try tx.commit(null)) {
+            .committed => {},
+            .conflict => return error.TestUnexpectedConflict,
+        }
+    }
+
+    // Fresh transaction (empty cache): VALUE path — subclass instance
+    // reports its OWN class id, base instance reports the base id.
+    {
+        const tx = try c.begin(.read_only);
+        const base = try tx.read(roster_serial);
+        try std.testing.expectEqual(@as(u64, 9201), base.class_id);
+        const sub = try tx.read(cap_serial);
+        try std.testing.expectEqual(@as(u64, 9203), sub.class_id);
+        _ = try tx.commit(null);
+    }
+
+    // Cached transaction: CERTIFICATE path — the class id still crosses
+    // the wire even when the payload does not.
+    {
+        const tx = try c.begin(.read_only);
+        const sub = try tx.read(cap_serial);
+        try std.testing.expectEqual(@as(u64, 9203), sub.class_id);
+        // Certificate swapped in the cached payload: decodes as Cap.
+        const decoded = try zom.codec.decode(Cap, sub.payload, a);
+        try std.testing.expectEqualStrings("blue", decoded.colour);
+        _ = try tx.commit(null);
+    }
+
+    // Batch path: mixed base + subclass + absent in one round trip.
+    {
+        const tx = try c.begin(.read_only);
+        const batch = try tx.readBatch(&.{ roster_serial, cap_serial, 999_999 });
+        try std.testing.expectEqual(@as(usize, 3), batch.len);
+        try std.testing.expectEqual(@as(u64, 9201), batch[0].class_id);
+        try std.testing.expectEqual(@as(u64, 9203), batch[1].class_id);
+        try std.testing.expectEqual(@as(u64, 0), batch[2].class_id);
+        try std.testing.expect(!batch[2].present);
+        _ = try tx.commit(null);
+    }
+}

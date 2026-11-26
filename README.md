@@ -320,11 +320,13 @@ const result = try tx.read(serial);                   // + readBatch with editio
 try tx.commit(.{ .client_id = id, .request_id = rid, .request_seq = seq });
 ```
 
-- Token-authenticated TCP, protocol version 5 (wire handshake gates
+- Token-authenticated TCP, protocol version 6 (wire handshake gates
   compatibility, not the zom version string).
 - The client caches reads and validates them by edition certificate
   inside the server's transaction snapshot — stale caches never serve
-  authoritative values.
+  authoritative values. Every read (`read`, `readBatch`) carries the
+  stored class_id (protocol v6), so subclass instances are
+  discriminated by wire value instead of payload decoding.
 - **Ordered change stream:** `subscribeChanges()` → cursor,
   `pollChanges(timeout_ms)` → durable change batches.
 - **Event outbox:** events staged with `tx.emitEvent` are persisted

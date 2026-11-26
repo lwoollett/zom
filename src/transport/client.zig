@@ -223,6 +223,9 @@ pub const Client = struct {
 
         pub const ReadResult = struct {
             edition: u64,
+            /// The stored class id for this serial (v6): subclass
+            /// discrimination over the wire without decoding the payload.
+            class_id: u64,
             /// Borrowed from the client arena; valid until `client.close()`
             /// or cache refresh of this object.
             payload: []const u8,
@@ -250,24 +253,27 @@ pub const Client = struct {
             const got_serial = try dec.u64v();
             if (got_serial != serial) return error.ProtocolMismatch;
             const kind = try dec.u8v();
+            const class_id = try dec.u64v(); // v6
             const edition = try dec.u64v();
             const payload = try dec.bytes();
             if (kind == 2) return error.NotFound; // absent in this snapshot
             if (kind == 0) {
                 // Certificate: the cached copy is valid for this snapshot.
                 const entry = self.client.cache.get(serial) orelse return error.ProtocolMismatch;
-                return .{ .edition = entry.edition, .payload = entry.payload };
+                return .{ .edition = entry.edition, .class_id = class_id, .payload = entry.payload };
             }
             // Value: replace the cache entry (immutable swap, INV-08).
             const owned = try self.client.arena_state.allocator().dupe(u8, payload);
             try self.client.cache.put(a, serial, .{ .edition = edition, .payload = owned });
-            return .{ .edition = edition, .payload = owned };
+            return .{ .edition = edition, .class_id = class_id, .payload = owned };
         }
 
         pub const BatchEntry = struct {
             serial: u64,
             present: bool,
             edition: u64,
+            /// The stored class id for this serial (v6); 0 when absent.
+            class_id: u64,
             /// Borrowed; VALUE entries are arena-duplicated and cached.
             payload: []const u8,
         };
@@ -298,9 +304,10 @@ pub const Client = struct {
             for (0..count) |i| {
                 const serial = try dec.u64v();
                 const kind = try dec.u8v();
+                const class_id = try dec.u64v(); // v6
                 const edition = try dec.u64v();
                 const payload = try dec.bytes();
-                out[i] = .{ .serial = serial, .present = kind != 2, .edition = edition, .payload = &.{} };
+                out[i] = .{ .serial = serial, .present = kind != 2, .edition = edition, .class_id = class_id, .payload = &.{} };
                 if (kind == 2) continue;
                 if (kind == 0) {
                     const entry = self.client.cache.get(serial) orelse return error.ProtocolMismatch;
