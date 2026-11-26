@@ -373,3 +373,206 @@ test "dynamic class: certifier green across the full op mix" {
     defer report.deinit();
     try std.testing.expect(report.ok());
 }
+
+// ---- multi-member dynamic membership and edge-version tokens (INV-16) ----
+// Membership lives in the reference-edge inventory (relationship_id 0,
+// edge-authoritative). Rule 4: derived-inverse reads depend on the
+// target's edge-version token, bumped for every affected target in the
+// same commit that changes its edges — including the commit that drops
+// a member's LAST membership (no staged payload changes anywhere).
+
+const group_class: u64 = 49705;
+const person_class: u64 = 49706;
+const group_members_prop: u32 = 10; // multi-member dict-typed ref
+
+fn openMultiTestDb() !struct { db: *zom.Database, path: [:0]const u8, tmp: std.testing.TmpDir } {
+    var tmp = std.testing.tmpDir(.{});
+    const path = try std.fmt.allocPrintSentinel(
+        std.testing.allocator,
+        ".zig-cache/tmp/{s}/t.db",
+        .{tmp.sub_path},
+        0,
+    );
+    errdefer {
+        std.testing.allocator.free(path);
+        tmp.cleanup();
+    }
+    const db = try zom.Database.open(std.testing.allocator, path, .{ .event_log = .off });
+    errdefer db.close();
+    try db.registerDynamicClass(.{
+        .class_id = person_class,
+        .name = "MPerson",
+        .properties = &.{
+            .{ .class_id = person_class, .property_id = 1, .name = "name", .kind = .text },
+        },
+    });
+    try db.registerDynamicClass(.{
+        .class_id = group_class,
+        .name = "MGroup",
+        .properties = &.{
+            .{ .class_id = group_class, .property_id = group_members_prop, .name = "members", .kind = .reference, .optional = true, .multi = true },
+        },
+    });
+    return .{ .db = db, .path = path, .tmp = tmp };
+}
+
+fn expectCommittedOrDie(result: zom.CommitResult) !void {
+    switch (result) {
+        .committed => {},
+        .conflict => |c| {
+            std.debug.print("unexpected conflict: {any}\n", .{c});
+            return error.TestUnexpectedConflict;
+        },
+    }
+}
+
+test "multi-member dynamic: dropping a member's LAST membership conflicts an inverse read held across the commit" {
+    var t = try openMultiTestDb();
+    defer {
+        std.testing.allocator.free(t.path);
+        t.tmp.cleanup();
+        t.db.close();
+    }
+    const db = t.db;
+    var session = db.session();
+    defer session.deinit();
+
+    var g_serial: u64 = 0;
+    var p_serial: u64 = 0;
+    {
+        var tx = try session.begin(.read_write);
+        defer tx.deinit();
+        p_serial = (try tx.createRaw(person_class, 1, try tx.buildRawPayload(person_class, &.{
+            .{ .name = "name", .value = .{ .text = "pat" } },
+        }))).serial;
+        g_serial = (try tx.createRaw(group_class, 1, try tx.buildRawPayload(group_class, &.{}))).serial;
+        try tx.dynamicMemberAdd(g_serial, group_members_prop, p_serial);
+        try expectCommittedOrDie(try tx.commit());
+    }
+    {
+        // Y reads the inverse (person side: which groups hold pat?) —
+        // records an edge-version dependency on pat's serial.
+        var tx_y = try session.begin(.read_write);
+        defer tx_y.deinit();
+        const holders = try tx_y.inverseOfRaw(p_serial, 0, std.testing.allocator);
+        defer std.testing.allocator.free(holders);
+        try std.testing.expectEqual(@as(usize, 1), holders.len);
+        try std.testing.expectEqual(g_serial, holders[0]);
+
+        // X removes pat's only membership and commits.
+        var tx_x = try session.begin(.read_write);
+        defer tx_x.deinit();
+        try tx_x.dynamicMemberRemove(g_serial, group_members_prop, p_serial);
+        try expectCommittedOrDie(try tx_x.commit());
+
+        // Y commits an unrelated write: the dropped edge must conflict.
+        _ = try tx_y.createRaw(person_class, 1, try tx_y.buildRawPayload(person_class, &.{
+            .{ .name = "name", .value = .{ .text = "late" } },
+        }));
+        const result = try tx_y.commit();
+        switch (result) {
+            .conflict => |c| try std.testing.expectEqual(zom.ConflictKind.reference_conflict, c.kind),
+            .committed => return error.TestExpectedConflict,
+        }
+    }
+}
+
+test "multi-member dynamic: adding a member bumps the added target's edge version" {
+    var t = try openMultiTestDb();
+    defer {
+        std.testing.allocator.free(t.path);
+        t.tmp.cleanup();
+        t.db.close();
+    }
+    const db = t.db;
+    var session = db.session();
+    defer session.deinit();
+
+    var g_serial: u64 = 0;
+    var p_serial: u64 = 0;
+    {
+        var tx = try session.begin(.read_write);
+        defer tx.deinit();
+        p_serial = (try tx.createRaw(person_class, 1, try tx.buildRawPayload(person_class, &.{
+            .{ .name = "name", .value = .{ .text = "sam" } },
+        }))).serial;
+        g_serial = (try tx.createRaw(group_class, 1, try tx.buildRawPayload(group_class, &.{}))).serial;
+        try expectCommittedOrDie(try tx.commit());
+    }
+    {
+        var tx_y = try session.begin(.read_write);
+        defer tx_y.deinit();
+        // Inverse read BEFORE the membership exists (empty result still
+        // records the dependency).
+        const holders = try tx_y.inverseOfRaw(p_serial, 0, std.testing.allocator);
+        defer std.testing.allocator.free(holders);
+        try std.testing.expectEqual(@as(usize, 0), holders.len);
+
+        var tx_x = try session.begin(.read_write);
+        defer tx_x.deinit();
+        try tx_x.dynamicMemberAdd(g_serial, group_members_prop, p_serial);
+        try expectCommittedOrDie(try tx_x.commit());
+
+        _ = try tx_y.createRaw(person_class, 1, try tx_y.buildRawPayload(person_class, &.{
+            .{ .name = "name", .value = .{ .text = "late" } },
+        }));
+        const result = try tx_y.commit();
+        switch (result) {
+            .conflict => |c| try std.testing.expectEqual(zom.ConflictKind.reference_conflict, c.kind),
+            .committed => return error.TestExpectedConflict,
+        }
+    }
+}
+
+test "multi-member dynamic: certifier green and inventory exact after remove-then-readd in one commit" {
+    var t = try openMultiTestDb();
+    defer {
+        std.testing.allocator.free(t.path);
+        t.tmp.cleanup();
+        t.db.close();
+    }
+    const db = t.db;
+    var session = db.session();
+    defer session.deinit();
+
+    var g_serial: u64 = 0;
+    var p_serial: u64 = 0;
+    var q_serial: u64 = 0;
+    {
+        var tx = try session.begin(.read_write);
+        defer tx.deinit();
+        p_serial = (try tx.createRaw(person_class, 1, try tx.buildRawPayload(person_class, &.{
+            .{ .name = "name", .value = .{ .text = "pat" } },
+        }))).serial;
+        q_serial = (try tx.createRaw(person_class, 1, try tx.buildRawPayload(person_class, &.{
+            .{ .name = "name", .value = .{ .text = "quinn" } },
+        }))).serial;
+        g_serial = (try tx.createRaw(group_class, 1, try tx.buildRawPayload(group_class, &.{}))).serial;
+        try tx.dynamicMemberAdd(g_serial, group_members_prop, p_serial);
+        try tx.dynamicMemberAdd(g_serial, group_members_prop, q_serial);
+        try expectCommittedOrDie(try tx.commit());
+    }
+    {
+        // Ordered op log: remove pat, re-add pat, remove quinn — final
+        // set is {pat}. Sequential walk, no coalescing (rule 1).
+        var tx = try session.begin(.read_write);
+        defer tx.deinit();
+        try tx.dynamicMemberRemove(g_serial, group_members_prop, p_serial);
+        try tx.dynamicMemberAdd(g_serial, group_members_prop, p_serial);
+        try tx.dynamicMemberRemove(g_serial, group_members_prop, q_serial);
+        try expectCommittedOrDie(try tx.commit());
+    }
+    {
+        var tx = try session.begin(.read_only);
+        defer tx.deinit();
+        const holders = try tx.inverseOfRaw(p_serial, 0, std.testing.allocator);
+        defer std.testing.allocator.free(holders);
+        try std.testing.expectEqual(@as(usize, 1), holders.len);
+        const gone = try tx.inverseOfRaw(q_serial, 0, std.testing.allocator);
+        defer std.testing.allocator.free(gone);
+        try std.testing.expectEqual(@as(usize, 0), gone.len);
+    }
+    var report = try db.certify(std.testing.allocator);
+    defer report.deinit();
+    try std.testing.expect(report.ok());
+}

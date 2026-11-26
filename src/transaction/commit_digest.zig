@@ -137,6 +137,20 @@ pub fn computeDigest(tx: *Transaction) Error![32]u8 {
         hasher.update(&rm);
     }
 
+    // Multi-member dynamic membership ops: hashed in ORDER (the op log
+    // is the mutation — add-then-remove differs from never-added even
+    // though the final set agrees; rule 1 forbids coalescing). Op byte
+    // 9 distinguishes the class from objects/collections/roots.
+    for (tx.dynamic_member_ops.items) |op| {
+        var mh: [1 + 4 + 8 + 8]u8 = undefined;
+        mh[0] = 9;
+        std.mem.writeInt(u32, mh[1..5], op.prop_id, .little);
+        std.mem.writeInt(u64, mh[5..13], op.from, .little);
+        std.mem.writeInt(u64, mh[13..21], op.member, .little);
+        hasher.update(&mh);
+        hasher.update(&[1]u8{@intFromBool(op.remove)});
+    }
+
     var out: [32]u8 = undefined;
     hasher.final(&out);
     return out;

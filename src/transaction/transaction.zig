@@ -3010,6 +3010,7 @@ pub const Transaction = struct {
             return error.TransactionExpired;
         }
         const has_writes = self.created.count() + self.updated.count() + self.deleted.count() > 0 or
+            self.dynamic_member_ops.items.len > 0 or
             commit_mod.hasCollectionWrites(self);
         if (self.mode == .read_only or !has_writes) {
             return commit_mod.validateOnly(self);
