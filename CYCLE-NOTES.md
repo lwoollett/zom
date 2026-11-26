@@ -390,3 +390,65 @@ Next cycle:
   get refactored.
 - The auction_test seed-0xb0b5ccf3 flake remains unchased (has not
   recurred).
+
+### 2026-11-26 — cycle: garage delete asymmetry — mechanic nullify vs fleet restrict over the wire (commit 459486a)
+
+Done (option C — the item flagged four cycles running):
+- examples/garage gained a SECOND relationship on the Vehicle BASE
+  class: `.mechanic` (rel 311, `?Ref(Mechanic)`, `on_delete = .nullify`)
+  next to the existing restrict fleet dictionary — both inherited
+  implicitly by Car/Bike, so the nullify/restrict asymmetry is exercised
+  on an INHERITED relationship pair for the first time.
+- The asymmetry, made precise by the tests: deleting a MECHANIC commits
+  silently even with vehicles naming them — the nullify planner clears
+  every incoming reference inside the same commit, and the certifier
+  stays green after it rewrote payloads this transaction never staged.
+  Deleting a VEHICLE is also legal (nothing references vehicles; the
+  inherited dictionary row goes with the object). Deleting the FLEET
+  while vehicles reference it is a deterministic commit ERROR
+  (`DeleteRestricted`, rule 6 — the commit call fails, not a conflict
+  value), and restrict only bites while references exist: after the last
+  vehicle goes, the same fleet delete commits.
+- Reference-property splice over the wire: `assignMechanic` splices
+  canonical 24-byte oid bytes (16-byte database id + LE serial) with tag
+  `.reference` via `codec.replaceProperty`, or tag `.null` with an EMPTY
+  value slice to clear — the first example to splice a REFERENCE
+  property (service splices an int).
+- Desk commands: `mechanic`/`mechanics`/`assign`/`dismiss`/`fire`/
+  `delete <reg>`/`delete-fleet`; `list` shows `mech #N`. 3 new tests
+  (12 total): cross-kind nullify + certifier, dismiss null-splice,
+  restrict/retry sequence. Smoke-tested live: serve --seed + scripted
+  desk exercising the whole asymmetry.
+
+Verified: `zig build test` Debug 22/22 steps exit 0; ReleaseSafe 22/22
+steps exit 0; `zig build run` embedded demo OK; `zig build examples` OK;
+live serve/desk round trip clean. Pushed to origin.
+
+Learned:
+- DeleteRestricted direction trips everyone: restrict protects the
+  TARGET of incoming references. Deleting a referenced fleet is
+  restricted; deleting a referencing vehicle is free. First test
+  version asserted the wrong direction and "passed" the nullify tests
+  while failing restrict — the failure was the model understanding, not
+  the runtime.
+- `zig build test 2>&1 | tail` swallows the summary — the grep for
+  "N/N passed" matches nothing when every binary is cached (summary says
+  "22/22 steps succeeded" with no test count). Trust exit code +
+  "steps succeeded"; run a filtered binary directly from .zig-cache/o
+  when a per-suite count is needed (12/12 garage confirmed that way).
+- Multiline string help text: inserting `\\`-prefixed lines via patch
+  tools is escape-drift city — write the block with a Python literal
+  (r-strings) or rewrite the whole function.
+- Splicing a null optional reference: tag `.null` with a zero-length
+  value; splicing a reference: tag `.reference` with exactly 24 bytes.
+  `client.database_id` is the right database id for wire-created oids.
+
+Next cycle:
+- Option A candidates: the validateOnly/edge_read_set audit question
+  for op-log-only transactions (flagged last cycle, still unclaimed).
+- Encoder.reserveU32/patchU32 helper (flagged, small).
+- The auction_test seed-0xb0b5ccf3 flake remains unchased (has not
+  recurred).
+- Garage: `mechanics` sorts by serial; a name-keyed mechanic dictionary
+  (member_key on a Mechanic->? rel) would showcase a dictionary on the
+  nullify side too.
