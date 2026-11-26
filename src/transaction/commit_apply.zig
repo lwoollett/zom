@@ -651,22 +651,17 @@ pub fn applyReferenceEdges(tx: *Transaction, conn: sqlite.Conn, new_seq: u64) Er
             try dropOutgoingEdges(tx, conn, e.key_ptr.*, &affected);
         }
     }
-    {
-        var it = affected.iterator();
-        while (it.next()) |e| {
-            var bump = try tx.db.prepareCached(
-                "INSERT INTO ref_edge_versions(serial, version) VALUES(?, ?) ON CONFLICT(serial) DO UPDATE SET version = excluded.version;",
-            );
-            defer bump.reset();
-            try bump.bindInt(1, @intCast(e.key_ptr.*));
-            try bump.bindInt(2, @intCast(new_seq));
-            _ = try bump.step();
-        }
-    }
     // MULTI-MEMBER POST-PASS: owners touched ONLY by membership ops
     // (not otherwise staged — e.g. an interactive form adding an agent
     // to an existing rate) never entered the loop above; apply their
     // final member sets directly (rows not in the final set drop).
+    // MUST run before the version-bump loop below: both the re-added
+    // and the DROPPED members are edge targets whose version token
+    // changes with their membership (INV-16), so they join `affected`
+    // here. The dropped side is the easy one to miss: removing a
+    // member's LAST membership changes no staged payload anywhere,
+    // yet a concurrent inverse read held on that member must still
+    // conflict.
     {
         var covered: std.AutoHashMapUnmanaged(u64, void) = .empty;
         for ([_]*std.AutoHashMapUnmanaged(u64, StagedObject){ &tx.created, &tx.updated }) |map| {
@@ -681,6 +676,18 @@ pub fn applyReferenceEdges(tx: *Transaction, conn: sqlite.Conn, new_seq: u64) Er
             const key = op.from * 1_000_000_007 + op.prop_id;
             const gop = try done.getOrPut(a, key);
             if (gop.found_existing) continue;
+            // The old committed set records every member that loses an
+            // edge in this commit; the final set re-marks those that
+            // stay (harmless) and adds the new ones.
+            var old = try tx.db.prepareCached(
+                "SELECT to_serial FROM reference_edges WHERE from_serial = ? AND property_id = ? AND relationship_id = 0;",
+            );
+            defer old.reset();
+            try old.bindInt(1, @intCast(op.from));
+            try old.bindInt(2, @intCast(op.prop_id));
+            while (try old.step() == .row) {
+                try affected.put(a, @intCast(@max(old.columnInt(0), 0)), {});
+            }
             const members = try tx.dynamicMemberMembersRaw(op.from, op.prop_id, a);
             var del = try tx.db.prepareCached(
                 "DELETE FROM reference_edges WHERE from_serial = ? AND property_id = ? AND relationship_id = 0;",
@@ -700,6 +707,18 @@ pub fn applyReferenceEdges(tx: *Transaction, conn: sqlite.Conn, new_seq: u64) Er
                 _ = try ins.step();
                 try affected.put(a, m, {});
             }
+        }
+    }
+    {
+        var it = affected.iterator();
+        while (it.next()) |e| {
+            var bump = try tx.db.prepareCached(
+                "INSERT INTO ref_edge_versions(serial, version) VALUES(?, ?) ON CONFLICT(serial) DO UPDATE SET version = excluded.version;",
+            );
+            defer bump.reset();
+            try bump.bindInt(1, @intCast(e.key_ptr.*));
+            try bump.bindInt(2, @intCast(new_seq));
+            _ = try bump.step();
         }
     }
     return touched_rels.items;
