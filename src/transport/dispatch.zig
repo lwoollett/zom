@@ -115,8 +115,6 @@ pub fn dispatch(state: *Server.ConnState, hdr: protocol.RequestHeader, dec: *pro
             const count = try dec.u32v();
             if (count > 4096) return error.ProtocolMismatch;
 
-            var out_enc = protocol.Encoder.init();
-            var entries: std.ArrayList(u8) = .empty;
             var n_ok: u32 = 0;
             var i: u32 = 0;
             while (i < count) : (i += 1) {
@@ -126,39 +124,43 @@ pub fn dispatch(state: *Server.ConnState, hdr: protocol.RequestHeader, dec: *pro
 
                 const raw = tx.readRaw(serial) catch |err| switch (err) {
                     error.NotFound => {
-                        // Encode an absent entry; the client raises NotFound.
-                        var e2 = protocol.Encoder.init();
-                        try e2.u64v(a, serial);
-                        try e2.u8v(a, 2); // absent
-                        try e2.u64v(a, 0); // edition (v6: also class_id = 0, same slot order)
-                        try e2.u64v(a, 0);
-                        try e2.u32v(a, 0);
-                        try entries.appendSlice(a, e2.buf.items);
+                        // Absent entry; the client raises NotFound.
+                        try protocol.encodeReadEntry(enc, a, .{
+                            .serial = serial,
+                            .kind = .absent,
+                            .class_id = 0,
+                            .edition = 0,
+                            .payload = &.{},
+                        });
                         n_ok += 1;
                         continue;
                     },
                     else => return err,
                 };
-                var e2 = protocol.Encoder.init();
-                try e2.u64v(a, serial);
                 if (has_cached != 0 and cached_edition == raw.edition) {
                     // Edition certificate: the cached copy is valid for this
                     // snapshot; no payload crosses the wire.
-                    try e2.u8v(a, 0);
-                    try e2.u64v(a, raw.class_id); // v6
-                    try e2.u64v(a, raw.edition);
-                    try e2.u32v(a, 0);
+                    try protocol.encodeReadEntry(enc, a, .{
+                        .serial = serial,
+                        .kind = .certificate,
+                        .class_id = raw.class_id,
+                        .edition = raw.edition,
+                        .payload = &.{},
+                    });
                 } else {
-                    try e2.u8v(a, 1);
-                    try e2.u64v(a, raw.class_id); // v6
-                    try e2.u64v(a, raw.edition);
-                    try e2.bytes(a, raw.payload);
+                    try protocol.encodeReadEntry(enc, a, .{
+                        .serial = serial,
+                        .kind = .value,
+                        .class_id = raw.class_id,
+                        .edition = raw.edition,
+                        .payload = raw.payload,
+                    });
                 }
-                try entries.appendSlice(a, e2.buf.items);
                 n_ok += 1;
             }
+            var out_enc = protocol.Encoder.init();
             try out_enc.u32v(a, n_ok);
-            try out_enc.buf.appendSlice(a, entries.items);
+            try out_enc.buf.appendSlice(a, enc.buf.items);
             enc.buf.clearRetainingCapacity();
             try enc.buf.appendSlice(a, out_enc.buf.items);
         },

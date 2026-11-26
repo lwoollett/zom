@@ -250,22 +250,18 @@ pub const Client = struct {
             var dec = protocol.Decoder.init(body);
             const count = try dec.u32v();
             if (count != 1) return error.ProtocolMismatch;
-            const got_serial = try dec.u64v();
-            if (got_serial != serial) return error.ProtocolMismatch;
-            const kind = try dec.u8v();
-            const class_id = try dec.u64v(); // v6
-            const edition = try dec.u64v();
-            const payload = try dec.bytes();
-            if (kind == 2) return error.NotFound; // absent in this snapshot
-            if (kind == 0) {
+            const entry = try protocol.decodeReadEntry(&dec);
+            if (entry.serial != serial) return error.ProtocolMismatch;
+            if (entry.kind == .absent) return error.NotFound; // absent in this snapshot
+            if (entry.kind == .certificate) {
                 // Certificate: the cached copy is valid for this snapshot.
-                const entry = self.client.cache.get(serial) orelse return error.ProtocolMismatch;
-                return .{ .edition = entry.edition, .class_id = class_id, .payload = entry.payload };
+                const cached = self.client.cache.get(serial) orelse return error.ProtocolMismatch;
+                return .{ .edition = entry.edition, .class_id = entry.class_id, .payload = cached.payload };
             }
             // Value: replace the cache entry (immutable swap, INV-08).
-            const owned = try self.client.arena_state.allocator().dupe(u8, payload);
-            try self.client.cache.put(a, serial, .{ .edition = edition, .payload = owned });
-            return .{ .edition = edition, .class_id = class_id, .payload = owned };
+            const owned = try self.client.arena_state.allocator().dupe(u8, entry.payload);
+            try self.client.cache.put(a, serial, .{ .edition = entry.edition, .payload = owned });
+            return .{ .edition = entry.edition, .class_id = entry.class_id, .payload = owned };
         }
 
         pub const BatchEntry = struct {
@@ -302,19 +298,21 @@ pub const Client = struct {
             if (count != serials.len) return error.ProtocolMismatch;
             const out = try a.alloc(BatchEntry, count);
             for (0..count) |i| {
-                const serial = try dec.u64v();
-                const kind = try dec.u8v();
-                const class_id = try dec.u64v(); // v6
-                const edition = try dec.u64v();
-                const payload = try dec.bytes();
-                out[i] = .{ .serial = serial, .present = kind != 2, .edition = edition, .class_id = class_id, .payload = &.{} };
-                if (kind == 2) continue;
-                if (kind == 0) {
-                    const entry = self.client.cache.get(serial) orelse return error.ProtocolMismatch;
-                    out[i].payload = entry.payload;
+                const entry = try protocol.decodeReadEntry(&dec);
+                out[i] = .{
+                    .serial = entry.serial,
+                    .present = entry.kind != .absent,
+                    .edition = entry.edition,
+                    .class_id = entry.class_id,
+                    .payload = &.{},
+                };
+                if (entry.kind == .absent) continue;
+                if (entry.kind == .certificate) {
+                    const cached = self.client.cache.get(entry.serial) orelse return error.ProtocolMismatch;
+                    out[i].payload = cached.payload;
                 } else {
-                    const owned = try self.client.arena_state.allocator().dupe(u8, payload);
-                    try self.client.cache.put(a, serial, .{ .edition = edition, .payload = owned });
+                    const owned = try self.client.arena_state.allocator().dupe(u8, entry.payload);
+                    try self.client.cache.put(a, entry.serial, .{ .edition = entry.edition, .payload = owned });
                     out[i].payload = owned;
                 }
             }

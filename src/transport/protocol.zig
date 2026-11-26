@@ -171,6 +171,58 @@ pub fn errorFor(code: ErrorCode) anyerror {
     };
 }
 
+/// `read_objects` reply entry (protocol v6). ONE shared layout: the server
+/// encodes with `encodeReadEntry`, the client decodes with `decodeReadEntry`
+/// — the field order (serial, kind, class_id, edition, payload) lives in
+/// exactly one place so it cannot diverge again (the v6 field-order trap).
+pub const ReadEntryKind = enum(u8) {
+    /// Edition certificate: the client's cached copy is valid for this
+    /// snapshot; no payload crosses the wire.
+    certificate = 0,
+    /// Authoritative value: full payload follows.
+    value = 1,
+    /// Absent in this snapshot (the client raises NotFound).
+    absent = 2,
+};
+
+pub const ReadEntry = struct {
+    serial: u64,
+    kind: ReadEntryKind,
+    /// Stored class id; 0 for absent entries (v6: subclass discrimination
+    /// without decoding the payload).
+    class_id: u64,
+    edition: u64,
+    /// VALUE entries only; certificate/absent entries encode an empty
+    /// payload (the client fills from its cache for certificates).
+    payload: []const u8,
+};
+
+pub fn encodeReadEntry(enc: *Encoder, alloc: std.mem.Allocator, e: ReadEntry) !void {
+    try enc.u64v(alloc, e.serial);
+    try enc.u8v(alloc, @backingInt(e.kind));
+    try enc.u64v(alloc, e.class_id);
+    try enc.u64v(alloc, e.edition);
+    try enc.bytes(alloc, e.payload);
+}
+
+pub fn decodeReadEntry(dec: *Decoder) error{ProtocolMismatch}!ReadEntry {
+    const serial = try dec.u64v();
+    const kind_raw = try dec.u8v();
+    const kind: ReadEntryKind = switch (kind_raw) {
+        0 => .certificate,
+        1 => .value,
+        2 => .absent,
+        else => return error.ProtocolMismatch,
+    };
+    return .{
+        .serial = serial,
+        .kind = kind,
+        .class_id = try dec.u64v(),
+        .edition = try dec.u64v(),
+        .payload = try dec.bytes(),
+    };
+}
+
 pub const ConflictKindCode = enum(u16) {
     edition_mismatch = 1,
     absence_violated = 2,
