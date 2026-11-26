@@ -130,6 +130,7 @@ pub fn dispatch(state: *Server.ConnState, hdr: protocol.RequestHeader, dec: *pro
                         var e2 = protocol.Encoder.init();
                         try e2.u64v(a, serial);
                         try e2.u8v(a, 2); // absent
+                        try e2.u64v(a, 0); // edition (v6: also class_id = 0, same slot order)
                         try e2.u64v(a, 0);
                         try e2.u32v(a, 0);
                         try entries.appendSlice(a, e2.buf.items);
@@ -144,10 +145,12 @@ pub fn dispatch(state: *Server.ConnState, hdr: protocol.RequestHeader, dec: *pro
                     // Edition certificate: the cached copy is valid for this
                     // snapshot; no payload crosses the wire.
                     try e2.u8v(a, 0);
+                    try e2.u64v(a, raw.class_id); // v6
                     try e2.u64v(a, raw.edition);
                     try e2.u32v(a, 0);
                 } else {
                     try e2.u8v(a, 1);
+                    try e2.u64v(a, raw.class_id); // v6
                     try e2.u64v(a, raw.edition);
                     try e2.bytes(a, raw.payload);
                 }
