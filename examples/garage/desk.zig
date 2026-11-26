@@ -110,6 +110,20 @@ fn printHelp(out: anytype) !void {
         \\                           from the shared per-fleet ledger)
         \\  bike <reg> <make> [cc]   add a bike
         \\  service <reg> <km>       odometer += km — splice write, subclass class id
+        \\
+        \\mechanics (the nullify side of delete):
+        \\  mechanic <name>          hire a mechanic
+        \\  mechanics                roster: vehicles currently naming each
+        \\  assign <reg> <name>      mechanic takes the vehicle (ref splice)
+        \\  dismiss <reg>            clear the vehicle's mechanic (null splice)
+        \\  fire <name>              DELETE the mechanic — every vehicle's
+        \\                           reference is silently cleared (.nullify)
+        \\
+        \\deleting (the asymmetry):
+        \\  delete <reg>             delete a vehicle (nothing references
+        \\                           vehicles — legal any time)
+        \\  delete-fleet             delete the FLEET — rejected with
+        \\                           DeleteRestricted while vehicles reference it
         \\  count                    vehicles in the fleet (inherited dictionary size)
         \\schema:
         \\  schema                   wire schema discovery (parent chains)
@@ -184,6 +198,60 @@ fn dispatch(d: *Desk, line: []const u8) !void {
             return;
         }
         try cmdService(d, reg, km);
+    } else if (eq(cmd, "mechanic")) {
+        const name = it.next() orelse {
+            try out.print("usage: mechanic <name>\n", .{});
+            return;
+        };
+        const res = try model.addMechanic(d.client, d.arena, name);
+        try out.print("  hired {s} (serial {d})\n", .{ name, res.serial });
+    } else if (eq(cmd, "mechanics")) {
+        try cmdMechanics(d);
+    } else if (eq(cmd, "assign")) {
+        const reg = it.next() orelse {
+            try out.print("usage: assign <reg> <name>\n", .{});
+            return;
+        };
+        const name = it.next() orelse {
+            try out.print("usage: assign <reg> <name>\n", .{});
+            return;
+        };
+        try cmdAssign(d, reg, name);
+    } else if (eq(cmd, "dismiss")) {
+        const reg = it.next() orelse {
+            try out.print("usage: dismiss <reg>\n", .{});
+            return;
+        };
+        try cmdAssignSerial(d, reg, 0);
+    } else if (eq(cmd, "fire")) {
+        const name = it.next() orelse {
+            try out.print("usage: fire <name>\n", .{});
+            return;
+        };
+        const outcome = try model.deleteMechanic(d.client, d.arena, name);
+        switch (outcome) {
+            .deleted => |n| try out.print("  {s} is gone — {d} vehicle reference(s) cleared by .nullify\n", .{ name, n }),
+            .no_mechanic => try out.print("no mechanic '{s}'\n", .{name}),
+            .conflict_exhausted => try out.print("the desk is busy — try again\n", .{}),
+        }
+    } else if (eq(cmd, "delete")) {
+        const reg = it.next() orelse {
+            try out.print("usage: delete <reg>\n", .{});
+            return;
+        };
+        const outcome = try model.deleteVehicle(d.client, reg);
+        switch (outcome) {
+            .deleted => try out.print("  deleted {s} (dictionary row gone with it)\n", .{reg}),
+            .no_vehicle => try out.print("no vehicle '{s}'\n", .{reg}),
+            .conflict_exhausted => try out.print("the desk is busy — try again\n", .{}),
+        }
+    } else if (eq(cmd, "delete-fleet")) {
+        const ok = try model.tryDeleteFleet(d.client);
+        if (ok) {
+            try out.print("  fleet deleted\n", .{});
+        } else {
+            try out.print("  rejected: vehicles still reference the fleet (.restrict — DeleteRestricted)\n", .{});
+        }
     } else if (eq(cmd, "count")) {
         const tx = try d.client.begin(.read_only);
         defer _ = tx.commit(null) catch {};
@@ -205,16 +273,16 @@ fn cmdList(d: *Desk) !void {
         return;
     }
     for (vehicles) |v| {
-        try d.out.print("  #{d} [{s}] {s} {s}  odo {d} km{s}", .{
-            v.ticket,
-            @tagName(v.kind),
-            v.make,
-            v.reg,
-            v.odo_km,
-            if (v.kind == .car)
-                std.fmt.allocPrint(d.arena, ", {d} seats\n", .{v.seats}) catch "\n"
-            else
-                std.fmt.allocPrint(d.arena, ", {d} cc\n", .{v.cc}) catch "\n",
+        const kind_bit = if (v.kind == .car)
+            std.fmt.allocPrint(d.arena, ", {d} seats", .{v.seats}) catch ""
+        else
+            std.fmt.allocPrint(d.arena, ", {d} cc", .{v.cc}) catch "";
+        const mech_bit = if (v.mechanic != 0)
+            std.fmt.allocPrint(d.arena, ", mech #{d}\n", .{v.mechanic}) catch "\n"
+        else
+            "\n";
+        try d.out.print("  #{d} [{s}] {s} {s}  odo {d} km{s}{s}", .{
+            v.ticket, @tagName(v.kind), v.make, v.reg, v.odo_km, kind_bit, mech_bit,
         });
     }
 }
@@ -251,6 +319,51 @@ fn cmdService(d: *Desk, reg: []const u8, km: i64) !void {
             try d.out.print("  {s}: odo {d} -> {d} km (write spliced into the {s} payload)\n", .{
                 reg, res.old_odo, res.new_odo, @tagName(res.kind),
             });
+        },
+        .no_vehicle => try d.out.print("no vehicle '{s}'\n", .{reg}),
+        .conflict_exhausted => try d.out.print("the desk is busy — try again\n", .{}),
+    }
+}
+
+fn cmdMechanics(d: *Desk) !void {
+    const tx = try d.client.begin(.read_only);
+    defer _ = tx.commit(null) catch {};
+    const mechanics = try model.listMechanics(tx, d.arena);
+    if (mechanics.len == 0) {
+        try d.out.print("no mechanics hired\n", .{});
+        return;
+    }
+    for (mechanics) |m| {
+        try d.out.print("  {s} (serial {d}) — {d} vehicle(s)\n", .{ m.name, m.serial, m.vehicles });
+    }
+}
+
+/// Resolve a mechanic name to a serial, then splice the reference.
+fn cmdAssign(d: *Desk, reg: []const u8, name: []const u8) !void {
+    var mech: u64 = 0;
+    {
+        const tx = try d.client.begin(.read_only);
+        defer _ = tx.commit(null) catch {};
+        for (try model.listMechanics(tx, d.arena)) |m| {
+            if (std.mem.eql(u8, m.name, name)) mech = m.serial;
+        }
+    }
+    if (mech == 0) {
+        try d.out.print("no mechanic '{s}'\n", .{name});
+        return;
+    }
+    try cmdAssignSerial(d, reg, mech);
+}
+
+fn cmdAssignSerial(d: *Desk, reg: []const u8, mech: u64) !void {
+    const outcome = try model.assignMechanic(d.client, d.arena, reg, mech);
+    switch (outcome) {
+        .done => {
+            if (mech == 0) {
+                try d.out.print("  {s}: mechanic cleared\n", .{reg});
+            } else {
+                try d.out.print("  {s}: assigned (reference spliced into the payload)\n", .{reg});
+            }
         },
         .no_vehicle => try d.out.print("no vehicle '{s}'\n", .{reg}),
         .conflict_exhausted => try d.out.print("the desk is busy — try again\n", .{}),

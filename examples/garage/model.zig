@@ -42,6 +42,7 @@ const zom = @import("zom");
 // A class's own `pub const zom = ...` shadows the module name inside
 // field types — alias everything used in fields at file scope.
 const Ref = zom.Ref;
+const codec = zom.codec;
 
 // ---------------------------------------------------------------------------
 // Identifiers (explicit ids so the raw wire face can name everything:
@@ -52,8 +53,10 @@ pub const fleet_class_id: u64 = 25000;
 pub const vehicle_class_id: u64 = 25001;
 pub const car_class_id: u64 = 25002;
 pub const bike_class_id: u64 = 25003;
+pub const mechanic_class_id: u64 = 25004;
 
 pub const rel_fleet_vehicles: u32 = 310;
+pub const rel_vehicle_mechanic: u32 = 311;
 
 pub const prop_reg: u32 = 1;
 pub const prop_make: u32 = 2;
@@ -62,6 +65,7 @@ pub const prop_ticket: u32 = 4;
 pub const prop_fleet: u32 = 5;
 pub const prop_seats: u32 = 6;
 pub const prop_cc: u32 = 7;
+pub const prop_mechanic: u32 = 8;
 
 pub const default_wire_port: u16 = 8300;
 pub const default_token = [16]u8{
@@ -87,6 +91,12 @@ pub const Fleet = struct {
 /// both subclasses join the same dictionary and the same ledger without
 /// redeclaring anything (inherited relationships and auto-increments are
 /// implicit; redeclaring either is a compile error).
+///
+/// `.mechanic` is the nullify side of the asymmetry: deleting a Mechanic
+/// silently clears the optional reference on every vehicle that named
+/// them (S4.2), while deleting a vehicle that a fleet still holds is a
+/// hard restrict — both policies live on the SAME base class and are
+/// inherited implicitly, and both are exercised over the wire.
 pub const Vehicle = struct {
     pub const zom = .{
         .class_id = vehicle_class_id,
@@ -97,6 +107,7 @@ pub const Vehicle = struct {
             .odo_km = 3,
             .ticket = 4,
             .fleet = 5,
+            .mechanic = 8,
         },
         .auto_increment = .{
             .ticket = .{ .per = .fleet },
@@ -108,6 +119,11 @@ pub const Vehicle = struct {
                 .on_delete = .restrict,
                 .member_key = .{ .field = .reg, .unique = true },
             },
+            .mechanic = .{
+                .id = rel_vehicle_mechanic,
+                .cardinality = .one_to_many,
+                .on_delete = .nullify,
+            },
         },
     };
     reg: []const u8,
@@ -115,6 +131,7 @@ pub const Vehicle = struct {
     odo_km: i64 = 0,
     ticket: i64 = 0, // 0 = assign-me (per fleet, shared across subclasses)
     fleet: Ref(Fleet),
+    mechanic: ?Ref(Mechanic) = null,
 };
 
 pub const Car = struct {
@@ -131,6 +148,7 @@ pub const Car = struct {
             .ticket = 4,
             .fleet = 5,
             .seats = 6,
+            .mechanic = 8,
         },
     };
     reg: []const u8,
@@ -138,6 +156,7 @@ pub const Car = struct {
     odo_km: i64 = 0,
     ticket: i64 = 0,
     fleet: Ref(Fleet),
+    mechanic: ?Ref(Mechanic) = null,
     seats: i64 = 2,
 };
 
@@ -153,6 +172,7 @@ pub const Bike = struct {
             .ticket = 4,
             .fleet = 5,
             .cc = 7,
+            .mechanic = 8,
         },
     };
     reg: []const u8,
@@ -160,7 +180,20 @@ pub const Bike = struct {
     odo_km: i64 = 0,
     ticket: i64 = 0,
     fleet: Ref(Fleet),
+    mechanic: ?Ref(Mechanic) = null,
     cc: i64 = 50,
+};
+
+/// The target of the nullify relationship. Comptime enforces the same
+/// rule the clinic example hit: nullify requires the reference field to
+/// be `?Ref(...)`.
+pub const Mechanic = struct {
+    pub const zom = .{
+        .class_id = mechanic_class_id,
+        .layout_version = 1,
+        .property_ids = .{ .name = 1 },
+    };
+    name: []const u8,
 };
 
 pub fn registerClasses(db: *zom.Database) !void {
@@ -168,6 +201,7 @@ pub fn registerClasses(db: *zom.Database) !void {
     try db.registerClass(Vehicle);
     try db.registerClass(Car);
     try db.registerClass(Bike);
+    try db.registerClass(Mechanic);
 }
 
 /// Create the Fleet singleton on first boot (idempotent).
@@ -287,6 +321,9 @@ pub const VehicleView = struct {
     odo_km: i64,
     seats: i64 = 0, // cars only
     cc: i64 = 0, // bikes only
+    /// Serial of the assigned mechanic, 0 = none (the nullify side of
+    /// the asymmetry: deleting the mechanic clears this everywhere).
+    mechanic: u64 = 0,
 };
 
 /// Decode a raw payload into a view. Only call after `kindOfPayload`.
@@ -302,6 +339,7 @@ pub fn decodeVehicleView(arena: std.mem.Allocator, serial: u64, kind: Kind, payl
                 .make = c.make,
                 .odo_km = c.odo_km,
                 .seats = c.seats,
+                .mechanic = if (c.mechanic) |m| m.oid.serial else 0,
             };
         },
         .bike => blk: {
@@ -314,6 +352,7 @@ pub fn decodeVehicleView(arena: std.mem.Allocator, serial: u64, kind: Kind, payl
                 .make = b.make,
                 .odo_km = b.odo_km,
                 .cc = b.cc,
+                .mechanic = if (b.mechanic) |m| m.oid.serial else 0,
             };
         },
     };
@@ -503,4 +542,180 @@ pub fn serviceVehicle(
 pub fn fleetCount(tx: anytype) !u64 {
     const fleet = (try fleetSerial(tx)) orelse return error.NoFleet;
     return try tx.mkCount(rel_fleet_vehicles, fleet);
+}
+
+// ---------------------------------------------------------------------------
+// Mechanics + delete: the nullify/restrict asymmetry, over the wire
+// ---------------------------------------------------------------------------
+
+pub const MechanicView = struct {
+    serial: u64,
+    name: []const u8,
+    vehicles: usize,
+};
+
+/// All mechanics (a plain extent scan over the wire) with the live count
+/// of vehicles currently naming each.
+pub fn listMechanics(tx: anytype, arena: std.mem.Allocator) ![]MechanicView {
+    const serials = try tx.allInstances(mechanic_class_id);
+    var out = try arena.alloc(MechanicView, serials.len);
+    var n: usize = 0;
+    for (serials) |s| {
+        const r = try tx.read(s);
+        const m = try zom.codec.decode(Mechanic, r.payload, arena);
+        out[n] = .{
+            .serial = s,
+            .name = m.name,
+            .vehicles = (try tx.inverseOf(rel_vehicle_mechanic, s)).len,
+        };
+        n += 1;
+    }
+    return out[0..n];
+}
+
+pub const AddMechanic = struct { serial: u64 };
+
+/// Create a mechanic (plain root-typed create, no relationships).
+pub fn addMechanic(client: *zom.Client, arena: std.mem.Allocator, name: []const u8) !AddMechanic {
+    const tx = try client.begin(.read_write);
+    defer tx.abort() catch {};
+    const m = Mechanic{ .name = name };
+    const res = try tx.create(mechanic_class_id, 1, try encodePayload(Mechanic, arena, &m));
+    switch (try tx.commit(null)) {
+        .committed => return .{ .serial = res.serial },
+        .conflict => return error.Conflict,
+    }
+}
+
+/// Assign (or reassign) `mechanic_serial` to the vehicle with `reg` —
+/// the splice write again, but on the REFERENCE property (tag
+/// .reference, 24-byte oid value). `mechanic_serial = 0` clears.
+pub fn assignMechanic(
+    client: *zom.Client,
+    arena: std.mem.Allocator,
+    reg: []const u8,
+    mechanic_serial: u64,
+) !union(enum) { done: void, no_vehicle, conflict_exhausted } {
+    var attempt: u8 = 0;
+    while (attempt < 6) : (attempt += 1) {
+        if (attempt > 0) zom.sleepMs(10 * attempt);
+        const tx = try client.begin(.read_write);
+        defer tx.abort() catch {};
+
+        const fleet = (try fleetSerial(tx)) orelse return error.NoFleet;
+        var key_buf: [8]u8 = undefined;
+        const key = zom.encodeKey([]const u8, reg, &key_buf);
+        const serial = (try tx.mkGet(rel_fleet_vehicles, fleet, key)) orelse return .no_vehicle;
+
+        const r = try tx.read(serial);
+        const kind = try kindOfPayload(r.payload);
+
+        // Canonical bytes for the reference property: 16-byte database
+        // id + little-endian serial (0 = null → tag .null, empty value).
+        var raw24: [24]u8 = undefined;
+        var tag: codec.Tag = .null;
+        if (mechanic_serial != 0) {
+            @memcpy(raw24[0..16], client.database_id[0..16]);
+            std.mem.writeInt(u64, raw24[16..24], mechanic_serial, .little);
+            tag = .reference;
+        }
+        const spliced = try zom.codec.replaceProperty(
+            arena,
+            r.payload,
+            prop_mechanic,
+            tag,
+            raw24[0..if (mechanic_serial != 0) 24 else 0],
+        );
+        try tx.update(serial, classIdOf(kind), 1, spliced);
+        switch (try tx.commit(null)) {
+            .committed => return .done,
+            .conflict => {},
+        }
+    }
+    return .conflict_exhausted;
+}
+
+/// Delete a vehicle by reg. Nothing references vehicles, so this is
+/// LEGAL even while the fleet "holds" it — the inherited dictionary row
+/// goes with the object. The contrast with the fleet delete below is the
+/// direction of the reference.
+pub fn deleteVehicle(client: *zom.Client, reg: []const u8) !union(enum) { deleted, no_vehicle, conflict_exhausted } {
+    var attempt: u8 = 0;
+    while (attempt < 3) : (attempt += 1) {
+        if (attempt > 0) zom.sleepMs(10 * attempt);
+        const tx = try client.begin(.read_write);
+        defer tx.abort() catch {};
+
+        const fleet = (try fleetSerial(tx)) orelse return error.NoFleet;
+        var key_buf: [8]u8 = undefined;
+        const key = zom.encodeKey([]const u8, reg, &key_buf);
+        const serial = (try tx.mkGet(rel_fleet_vehicles, fleet, key)) orelse return .no_vehicle;
+
+        try tx.delete(serial);
+        switch (try tx.commit(null)) {
+            .committed => return .deleted,
+            .conflict => continue,
+        }
+    }
+    return .conflict_exhausted;
+}
+
+/// The RESTRICT side of the asymmetry: try to delete the FLEET while
+/// vehicles still reference it. Returns true when the delete committed
+/// (fleet empty), false when the commit failed with DeleteRestricted —
+/// a deterministic application-rule ERROR (AGENTS rule 6), not a
+/// conflict value: the commit call itself fails.
+pub fn tryDeleteFleet(client: *zom.Client) !bool {
+    const tx = try client.begin(.read_write);
+    defer tx.abort() catch {};
+    const fleet = (try fleetSerial(tx)) orelse return error.NoFleet;
+    try tx.delete(fleet);
+    const result = tx.commit(null);
+    return if (result) |_| true else |err| switch (err) {
+        error.DeleteRestricted => false,
+        else => err,
+    };
+}
+
+pub const DeleteMechanicOutcome = union(enum) {
+    /// Committed; `nulled` vehicles had their reference cleared by the
+    /// nullify planner inside the SAME commit.
+    deleted: usize,
+    no_mechanic,
+    conflict_exhausted,
+};
+
+/// Delete a mechanic. With vehicles still naming them, the nullify
+/// planner silently clears every incoming reference in the same commit
+/// — no error, no conflict. The inverse read (vehicles per mechanic)
+/// drops to zero, and the vehicles' payloads no longer carry the ref.
+pub fn deleteMechanic(
+    client: *zom.Client,
+    arena: std.mem.Allocator,
+    name: []const u8,
+) !DeleteMechanicOutcome {
+    var attempt: u8 = 0;
+    while (attempt < 6) : (attempt += 1) {
+        if (attempt > 0) zom.sleepMs(10 * attempt);
+        const tx = try client.begin(.read_write);
+        defer tx.abort() catch {};
+
+        // Extent scan + payload match: mechanics are unkeyed.
+        const serials = try tx.allInstances(mechanic_class_id);
+        var target: ?u64 = null;
+        for (serials) |s| {
+            const r = try tx.read(s);
+            const m = try zom.codec.decode(Mechanic, r.payload, arena);
+            if (std.mem.eql(u8, m.name, name)) target = s;
+        }
+        const mech = target orelse return .no_mechanic;
+        const before = (try tx.inverseOf(rel_vehicle_mechanic, mech)).len;
+
+        try tx.delete(mech);
+        switch (try tx.commit(null)) {
+            .committed => return .{ .deleted = before },
+            .conflict => {},
+        }
+    }
+    return .conflict_exhausted;
 }

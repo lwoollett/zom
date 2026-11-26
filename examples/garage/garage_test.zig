@@ -255,6 +255,142 @@ test "restrict delete over the wire: a non-empty fleet cannot go" {
     try std.testing.expectError(error.DeleteRestricted, result);
 }
 
+test "nullify over the wire: deleting a mechanic clears every vehicle reference" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    var env = try Env.init(false);
+    defer env.deinit();
+    const client = try env.client();
+    defer client.close();
+
+    _ = try expectAdded(try model.addCar(client, a, "NUL001", "halcyon", 5, 0));
+    _ = try expectAdded(try model.addBike(client, a, "NUL002", "kestrel", 650, 0));
+
+    const m = try model.addMechanic(client, a, "joss");
+    // Assign ACROSS kinds — the nullify relationship is inherited too.
+    {
+        const r1 = try model.assignMechanic(client, a, "NUL001", m.serial);
+        try std.testing.expect(r1 == .done);
+        const r2 = try model.assignMechanic(client, a, "NUL002", m.serial);
+        try std.testing.expect(r2 == .done);
+    }
+    // The inverse read and the payloads both see two references.
+    {
+        const tx = try client.begin(.read_only);
+        defer _ = tx.commit(null) catch {};
+        const roster = try model.listMechanics(tx, a);
+        try std.testing.expectEqual(@as(usize, 1), roster.len);
+        try std.testing.expectEqual(@as(usize, 2), roster[0].vehicles);
+        const v1 = (try model.findByReg(tx, a, "NUL001")).?;
+        try std.testing.expectEqual(m.serial, v1.mechanic);
+    }
+
+    // DELETE the mechanic: .nullify — silent, no conflict, same commit.
+    const outcome = try model.deleteMechanic(client, a, "joss");
+    try std.testing.expect(outcome == .deleted);
+    try std.testing.expectEqual(@as(usize, 2), outcome.deleted);
+
+    // Both vehicle payloads no longer name a mechanic; the inverse read
+    // is empty; the certifier stays green after the planner rewrote two
+    // staged payloads it did not stage itself.
+    {
+        const tx = try client.begin(.read_only);
+        defer _ = tx.commit(null) catch {};
+        const roster = try model.listMechanics(tx, a);
+        try std.testing.expectEqual(@as(usize, 0), roster.len);
+        const v1 = (try model.findByReg(tx, a, "NUL001")).?;
+        const v2 = (try model.findByReg(tx, a, "NUL002")).?;
+        try std.testing.expectEqual(@as(u64, 0), v1.mechanic);
+        try std.testing.expectEqual(@as(u64, 0), v2.mechanic);
+        // The nullify splice preserved the subclass payloads.
+        try std.testing.expectEqual(model.Kind.car, v1.kind);
+        try std.testing.expectEqual(model.Kind.bike, v2.kind);
+        try std.testing.expectEqual(@as(i64, 5), v1.seats);
+        try std.testing.expectEqual(@as(i64, 650), v2.cc);
+        var report = try env.db.certify(std.testing.allocator);
+        defer report.deinit();
+        try std.testing.expect(report.ok());
+    }
+}
+
+test "dismiss over the wire: a null splice clears just one reference" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    var env = try Env.init(false);
+    defer env.deinit();
+    const client = try env.client();
+    defer client.close();
+
+    _ = try expectAdded(try model.addCar(client, a, "DIS001", "rover", 4, 0));
+    const m = try model.addMechanic(client, a, "tara");
+    {
+        const r = try model.assignMechanic(client, a, "DIS001", m.serial);
+        try std.testing.expect(r == .done);
+    }
+    {
+        const r = try model.assignMechanic(client, a, "DIS001", 0);
+        try std.testing.expect(r == .done);
+    }
+    {
+        const tx = try client.begin(.read_only);
+        defer _ = tx.commit(null) catch {};
+        const v = (try model.findByReg(tx, a, "DIS001")).?;
+        try std.testing.expectEqual(@as(u64, 0), v.mechanic);
+        // The mechanic still exists and now has zero vehicles.
+        const roster = try model.listMechanics(tx, a);
+        try std.testing.expectEqual(@as(usize, 1), roster.len);
+        try std.testing.expectEqual(@as(usize, 0), roster[0].vehicles);
+        var report = try env.db.certify(std.testing.allocator);
+        defer report.deinit();
+        try std.testing.expect(report.ok());
+    }
+}
+
+test "restrict over the wire: deleting the fleet while it holds vehicles is DeleteRestricted" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    var env = try Env.init(false);
+    defer env.deinit();
+    const client = try env.client();
+    defer client.close();
+
+    _ = try expectAdded(try model.addCar(client, a, "RES001", "rover", 5, 0));
+
+    // The restrict asymmetry, one direction at a time. First: deleting
+    // the FLEET while a vehicle references it is a deterministic commit
+    // ERROR (rule 6) — and afterwards the fleet is intact, not
+    // half-deleted.
+    try std.testing.expectEqual(false, try model.tryDeleteFleet(client));
+    {
+        const tx = try client.begin(.read_only);
+        defer _ = tx.commit(null) catch {};
+        try std.testing.expect((try model.fleetSerial(tx)) != null);
+        try std.testing.expectEqual(@as(u64, 1), try model.fleetCount(tx));
+        const v = (try model.findByReg(tx, a, "RES001")).?;
+        try std.testing.expectEqualStrings("RES001", v.reg);
+    }
+    // Second: deleting a VEHICLE is legal (nothing references vehicles —
+    // the inherited dictionary row goes with the object).
+    {
+        const d = try model.deleteVehicle(client, "RES001");
+        try std.testing.expect(d == .deleted);
+    }
+    {
+        const tx = try client.begin(.read_only);
+        defer _ = tx.commit(null) catch {};
+        try std.testing.expectEqual(@as(u64, 0), try model.fleetCount(tx));
+    }
+    // Now the fleet delete goes through — restrict only bites while
+    // references exist.
+    try std.testing.expectEqual(true, try model.tryDeleteFleet(client));
+}
+
 test "wire schema discovery reports the inheritance chain" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
