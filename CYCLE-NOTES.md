@@ -665,3 +665,71 @@ Next cycle:
 - Orb emulator still absent — option B beyond runner-only scm work
   remains gated.
 
+### 2026-11-27 — cycle: notification subscription targets (commit 841053c, pushed)
+
+Done (option A — spec.md "Notifications and events — Subscription
+targets", a P2 SHOULD that the implementation skipped: every subscriber
+got every notification):
+
+- `db.notifications.subscribe` now takes an optional `target:
+  Subscription` (exported from root.zig): `.all` (the default —
+  pre-target behaviour unchanged for all existing callers),
+  `.object(serial)` (changed/deleted for one object), `.class(class_id)`
+  (changed/deleted for one registered class), `.collection(serial)`
+  (collection_changed for one collection). Filtering happens in
+  `Subscriber.wants` at dispatch; no emitter, storage, schema, or wire
+  changes — the commit/enqueue path is untouched.
+- **resync bypasses every filter** (by design, pinned by a test): the
+  overflow indication is a liveness signal, not a change record — a
+  targeted subscriber that filtered it out would never learn its queue
+  dropped events, which is exactly when it must resynchronise.
+- Notification payloads already carried serial AND class_id, so no
+  information gap had to be filled — the capability was latent in the
+  data, only the filter was missing.
+- Tests (tests/p2_notifications_test.zig, +3): the filter matrix (four
+  subscribers, seven events incl. foreign-class and wrong-serial
+  probes, plus roots_changed landing in no targeted slot), resync
+  bypass under overflow, and end-to-end through commit (two classes in
+  one transaction, class subscriber sees only its own).
+
+Verified: `zig build test` Debug 250/250 exit 0; ReleaseSafe 301/301
+exit 0 (cross-run totals differ — established convention, trust
+per-run counts); `zig build run` embedded demo OK; `zig build examples`
+OK. Pushed to origin.
+
+Learned:
+- Zig 0.17 switch capture syntax is `.object => |s| ...` — writing
+  `.object |s|` parses as a BITWISE-OR expression and the compiler
+  reports a confusing "binary operator '|' has whitespace on one side"
+  error instead of anything about switch patterns.
+- Enqueue-side events for the filter test go through
+  `db.notifications.enqueue` directly (the test only pins dispatch
+  filtering); the emitter path (enqueue-after-durability) was already
+  covered by the existing commit tests.
+- The `--test-filter=subscription` run matches the string in ANY test
+  binary (remote_collections_test has an unrelated "subscription"
+  test), so filtered-run counts include other suites — the cached
+  binary from .zig-cache/o lists exactly which tests matched.
+- Cached test binaries keep stale code after a fix: after editing a
+  failing assertion, `touch` the sources and rebuild, or the direct
+  binary run replays the OLD failure (bit this cycle after fixing the
+  7-vs-6 count mistake: the re-run showed the stale failure until
+  rebuilt).
+
+Next cycle:
+- Acceptance-test gaps found while surveying: T-23 ("crash after
+  durability but before invalidation — change delivery resumes after
+  restart") has NO test; T-24 ("reconnect cannot serve old cache as
+  authoritative") is only covered implicitly (gap/incarnation code
+  paths exist in client_changes.zig but no test drives a genuine gap
+  via the wire); T-30 (oversized remote request → predictable
+  resource-limit failure) untested. All three are test-only work
+  against existing machinery — the cheapest honest option A.
+- Subscription targets are embedded-only; a wire surface (subscribe
+  with a filter in the payload) would be a protocol v7 change — only
+  worth it if a remote consumer actually needs server-side filtering.
+- The auction_test seed-0xb0b5ccf3 flake remains unchased (has not
+  recurred in eight cycles).
+- Orb emulator still absent — option B beyond runner-only scm work
+  remains gated.
+
