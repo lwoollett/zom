@@ -560,3 +560,66 @@ Next cycle:
   recurred in four cycles).
 - scm/ (option B) remains gated on the JADE Orb emulator — still not
   present in the repo (no orb/ dir, no emulator references).
+
+### 2026-11-27 — cycle: JadeRegex facade runs REAL patterns (commit e86914d, pushed)
+
+Done (option B-adjacent — the Orb emulator is still absent, so this
+improves the scm runner's host-independent face instead):
+- `JadeRegex@isMatch`/`isExactMatch` previously returned unconditional
+  TRUE ("Facsimile: TRUE — the corpus feeds known-good data"). Any
+  loaded-corpus validation gate could never reject. interp.zig now
+  carries a small backtracking matcher: character classes (ranges,
+  negation, `\d`/`\w`/`\s` shorthands), `.`, `^`/`$` anchors, and
+  `*`/`+`/`?`/`{m}`/`{m,}`/`{m,n}` repetition with greedy backtrack
+  and a depth-4000 runaway guard. isMatch searches anywhere;
+  isExactMatch anchors the whole string (JADE's `isExactMatch`
+  semantics). Unsupported constructs (grouping `(...)`, alternation
+  `|`, unclosed `[`) fail LOUD at pattern compile — the facade never
+  silently accepts.
+- Fixture gains `Widget@regexGate` (isExactMatch stock-code pattern
+  then isMatch digit probe); six code strings drive
+  valid/partial/invalid end-to-end through runMethod. Two file-local
+  unit tests pin per-construct decisions (including `colour?r`-style
+  optional and exact-vs-search) plus loud refusal.
+- Also flagged for the record: **spec.md does not exist** in the repo
+  (AGENTS.md calls it the authoritative design doc) — AGENTS.md and
+  README are the only working references. Worth restoring from
+  wherever it lives (Luke's copy?) in a future cycle.
+
+Verified: `zig build test` Debug 22/22 steps exit 0 (219/219 in the
+all.zig binary, confirmed by running the cached binary directly);
+ReleaseSafe 22/22 steps, 219/219 exit 0; `zig build run` embedded
+demo OK; `zig build examples` OK. Pushed to origin (e86914d).
+
+Learned:
+- The first matcher had a subtle continuation bug: after a repeat
+  node the chain resumed at `base + 1`, which is the repeat's CHILD
+  slot (the child is stored at the END of the node list) — every
+  pattern double-applied its last repeat and matched nothing. The
+  continuation is `rep.child + 1`. Found immediately because the
+  probe printed false for ALL cases including exact "AB1234" —
+  total-failure output is a better smoke signal than partial.
+- Search-vs-exact is a MODE through the whole matcher, not an
+  implicit wrapper: `matchFrom` needs an `exact` flag because the
+  end condition (pattern exhausted vs text consumed) differs.
+  Wrapping the pattern in `^...$` would mis-handle patterns that
+  already carry anchors.
+- Indexing `[0-9]` class then `isMatch` over "AB12345" is a good
+  two-gate test shape: the exact gate rejects on {4} count, the
+  search gate accepts on substring — both paths exercised per case.
+- Don't `pub` a struct to let tests probe internals and then keep
+  editing its body with `patch` while the file is half-read — I
+  corrupted the RxNode/RxClassItem decls twice doing that. Read the
+  full region first, then patch once.
+
+Next cycle:
+- scm/ follow-ups now unblocked by real matching: `matchPattern`
+  corpus call sites (if any other regex entry points exist in
+  Erewhon/JADE, e.g. `String@regexMatch`) can route through the same
+  facade; a `{m,n}` stress test with nested repeats would pin the
+  backtracking guard.
+- spec.md restoration (see above).
+- The auction_test seed-0xb0b5ccf3 flake remains unchased (has not
+  recurred in six cycles).
+- Orb emulator still absent — B remains gated beyond this runner-only
+  change.
