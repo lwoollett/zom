@@ -112,8 +112,11 @@ fn printHelp(out: anytype) !void {
         \\  service <reg> <km>       odometer += km — splice write, subclass class id
         \\
         \\mechanics (the nullify side of delete):
-        \\  mechanic <name>          hire a mechanic
-        \\  mechanics                roster: vehicles currently naming each
+        \\  mechanic <name>          hire a mechanic (joins the fleet's
+        \\                           name-keyed ROSTER dictionary —
+        \\                           duplicates rejected with duplicate_key)
+        \\  roster                   the roster dictionary, name-keyed lookup
+        \\  mechanics                all mechanics: vehicles naming each
         \\  assign <reg> <name>      mechanic takes the vehicle (ref splice)
         \\  dismiss <reg>            clear the vehicle's mechanic (null splice)
         \\  fire <name>              DELETE the mechanic — every vehicle's
@@ -203,8 +206,14 @@ fn dispatch(d: *Desk, line: []const u8) !void {
             try out.print("usage: mechanic <name>\n", .{});
             return;
         };
-        const res = try model.addMechanic(d.client, d.arena, name);
-        try out.print("  hired {s} (serial {d})\n", .{ name, res.serial });
+        const outcome = try model.addMechanic(d.client, d.arena, name);
+        switch (outcome) {
+            .added => |serial| try out.print("  hired {s} (serial {d}) — roster row added\n", .{ name, serial }),
+            .duplicate_name => try out.print("  rejected: a mechanic named {s} is already on the roster (duplicate_key)\n", .{name}),
+            .conflict_exhausted => try out.print("the desk is busy — try again\n", .{}),
+        }
+    } else if (eq(cmd, "roster")) {
+        try cmdRoster(d);
     } else if (eq(cmd, "mechanics")) {
         try cmdMechanics(d);
     } else if (eq(cmd, "assign")) {
@@ -338,21 +347,37 @@ fn cmdMechanics(d: *Desk) !void {
     }
 }
 
-/// Resolve a mechanic name to a serial, then splice the reference.
+/// Resolve a mechanic name to a serial — through the ROSTER DICTIONARY
+/// (the nullify-side member-key lookup), falling back to the extent
+/// scan only when the name misses (e.g. pre-roster databases).
 fn cmdAssign(d: *Desk, reg: []const u8, name: []const u8) !void {
     var mech: u64 = 0;
     {
         const tx = try d.client.begin(.read_only);
         defer _ = tx.commit(null) catch {};
-        for (try model.listMechanics(tx, d.arena)) |m| {
-            if (std.mem.eql(u8, m.name, name)) mech = m.serial;
-        }
+        mech = try model.findMechanic(tx, name);
     }
     if (mech == 0) {
-        try d.out.print("no mechanic '{s}'\n", .{name});
+        try d.out.print("no mechanic '{s}' on the roster\n", .{name});
         return;
     }
     try cmdAssignSerial(d, reg, mech);
+}
+
+/// The roster dictionary, name-keyed: every mechanic on the roster in
+/// serial order, with their live vehicle count.
+fn cmdRoster(d: *Desk) !void {
+    const tx = try d.client.begin(.read_only);
+    defer _ = tx.commit(null) catch {};
+    const mechanics = try model.listMechanics(tx, d.arena);
+    if (mechanics.len == 0) {
+        try d.out.print("roster is empty\n", .{});
+        return;
+    }
+    for (mechanics) |m| {
+        const serial = try model.findMechanic(tx, m.name);
+        try d.out.print("  {s} (serial {d}) — {d} vehicle(s)\n", .{ m.name, serial, m.vehicles });
+    }
 }
 
 fn cmdAssignSerial(d: *Desk, reg: []const u8, mech: u64) !void {

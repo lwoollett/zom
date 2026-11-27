@@ -54,6 +54,18 @@ fn expectAdded(outcome: model.AddOutcome) !model.Added {
     };
 }
 
+fn expectHired(outcome: model.AddMechanicOutcome) !model.Hired {
+    return switch (outcome) {
+        .added => |serial| .{ .serial = serial },
+        else => {
+            std.debug.print("unexpected mechanic outcome\n", .{});
+            return error.TestUnexpectedResult;
+        },
+    };
+}
+
+const hireMechanic = model.hireMechanic;
+
 test "subclass creates over the wire draw tickets from ONE shared ledger" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
@@ -268,7 +280,7 @@ test "nullify over the wire: deleting a mechanic clears every vehicle reference"
     _ = try expectAdded(try model.addCar(client, a, "NUL001", "halcyon", 5, 0));
     _ = try expectAdded(try model.addBike(client, a, "NUL002", "kestrel", 650, 0));
 
-    const m = try model.addMechanic(client, a, "joss");
+    const m = try hireMechanic(client, a, "joss");
     // Assign ACROSS kinds — the nullify relationship is inherited too.
     {
         const r1 = try model.assignMechanic(client, a, "NUL001", m.serial);
@@ -326,7 +338,7 @@ test "dismiss over the wire: a null splice clears just one reference" {
     defer client.close();
 
     _ = try expectAdded(try model.addCar(client, a, "DIS001", "rover", 4, 0));
-    const m = try model.addMechanic(client, a, "tara");
+    const m = try hireMechanic(client, a, "tara");
     {
         const r = try model.assignMechanic(client, a, "DIS001", m.serial);
         try std.testing.expect(r == .done);
@@ -389,6 +401,108 @@ test "restrict over the wire: deleting the fleet while it holds vehicles is Dele
     // Now the fleet delete goes through — restrict only bites while
     // references exist.
     try std.testing.expectEqual(true, try model.tryDeleteFleet(client));
+}
+
+test "roster dictionary on the NULLIFY side: keyed lookup, duplicate rejection, delete" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    var env = try Env.init(false);
+    defer env.deinit();
+    const client = try env.client();
+    defer client.close();
+
+    // Hire two mechanics; the typed payload carries the fleet ref so
+    // the commit adds their name-keyed roster rows.
+    const m1 = try expectHired(try model.addMechanic(client, a, "joss"));
+    const m2 = try expectHired(try model.addMechanic(client, a, "tara"));
+    try std.testing.expect(m1.serial != m2.serial);
+
+    // Duplicate name: the roster's UNIQUE member key (nullify side)
+    // rejects at commit with duplicate_key — same shape as the reg
+    // dictionary on the restrict side, opposite delete policy.
+    const again = try model.addMechanic(client, a, "joss");
+    try std.testing.expect(again == .duplicate_name);
+
+    // Keyed lookup in the nullify-side dictionary finds both, and a
+    // missing name finds nothing.
+    {
+        const tx = try client.begin(.read_only);
+        defer _ = tx.commit(null) catch {};
+        try std.testing.expectEqual(m1.serial, try model.findMechanic(tx, "joss"));
+        try std.testing.expectEqual(m2.serial, try model.findMechanic(tx, "tara"));
+        try std.testing.expectEqual(@as(u64, 0), try model.findMechanic(tx, "nope"));
+        try std.testing.expectEqual(@as(u64, 2), try model.rosterCount(tx));
+    }
+
+    // Deleting a mechanic drops their roster row as part of the delete
+    // (member deletion propagation) and the certifier stays green.
+    const outcome = try model.deleteMechanic(client, a, "joss");
+    try std.testing.expect(outcome == .deleted);
+    {
+        const tx = try client.begin(.read_only);
+        defer _ = tx.commit(null) catch {};
+        try std.testing.expectEqual(@as(u64, 0), try model.findMechanic(tx, "joss"));
+        try std.testing.expectEqual(@as(u64, 1), try model.rosterCount(tx));
+        var report = try env.db.certify(std.testing.allocator);
+        defer report.deinit();
+        try std.testing.expect(report.ok());
+    }
+}
+
+test "fleet delete: vehicle refs RESTRICT, roster refs NULLIFY — then mechanics survive" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    var env = try Env.init(false);
+    defer env.deinit();
+    const client = try env.client();
+    defer client.close();
+
+    _ = try expectAdded(try model.addCar(client, a, "ASY001", "rover", 5, 0));
+    const m = try expectHired(try model.addMechanic(client, a, "joss"));
+    {
+        const r = try model.assignMechanic(client, a, "ASY001", m.serial);
+        try std.testing.expect(r == .done);
+    }
+
+    // The fleet now holds BOTH kinds of incoming edge: the vehicle's
+    // fleet ref (restrict) AND joss's roster ref (mechanic→fleet,
+    // nullify). Restrict wins while ANY restrict edge exists; the
+    // nullify-side roster edge does not protect the fleet.
+    try std.testing.expectEqual(false, try model.tryDeleteFleet(client));
+
+    // Remove the restricting edge; now the delete commits DESPITE the
+    // roster still holding joss — the nullify planner clears it in the
+    // same commit and joss SURVIVES with a cleared fleet ref.
+    {
+        const d = try model.deleteVehicle(client, "ASY001");
+        try std.testing.expect(d == .deleted);
+    }
+    try std.testing.expectEqual(true, try model.tryDeleteFleet(client));
+
+    {
+        const tx = try client.begin(.read_only);
+        defer _ = tx.commit(null) catch {};
+        // Joss SURVIVED the fleet delete (nullify, not cascade): the
+        // extent scan still sees them...
+        const serials = try tx.allInstances(model.mechanic_class_id);
+        try std.testing.expectEqual(@as(usize, 1), serials.len);
+        // ...with their payload's fleet ref cleared by the planner.
+        const r = try tx.read(serials[0]);
+        const decoded = try zom.codec.decode(model.Mechanic, r.payload, a);
+        try std.testing.expect(decoded.fleet == null);
+        // The roster dictionary is gone WITH the fleet: owner-side rows
+        // were purged by the member-deletion propagation, so both the
+        // keyed lookup and the count come back empty.
+        try std.testing.expectEqual(@as(u64, 0), try model.findMechanic(tx, "joss"));
+        try std.testing.expectEqual(@as(u64, 0), try model.rosterCount(tx));
+        var report = try env.db.certify(std.testing.allocator);
+        defer report.deinit();
+        try std.testing.expect(report.ok());
+    }
 }
 
 test "wire schema discovery reports the inheritance chain" {
