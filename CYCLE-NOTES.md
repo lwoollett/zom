@@ -453,6 +453,66 @@ Next cycle:
   (member_key on a Mechanic->? rel) would showcase a dictionary on the
   nullify side too.
 
+### 2026-11-27 — cycle: garage roster dictionary on the nullify side (commit dd3c283, pushed)
+
+Done (option C — the item flagged five cycles running, last unclaimed
+garage item):
+- Mechanic now carries `?Ref(Fleet)` with **rel 312, on_delete =
+  .nullify, member_key = name (unique)**: the fleet owns a name-keyed
+  ROSTER dictionary of its mechanics — the first member-key dictionary
+  on the NULLIFY side of the asymmetry (the reg dictionary on rel 310
+  is the restrict side). Typed creates seed the ref in the payload, so
+  the commit adds the roster row with no extra ops.
+- The showcase, made precise by two new tests (14 total): a duplicate
+  hire commits to duplicate_key exactly like a duplicate reg — same
+  unique-key machinery, opposite delete policy. Deleting a MECHANIC
+  drops their roster row by member-deletion propagation. Deleting the
+  FLEET (after the restricting vehicle edge is removed) commits DESPITE
+  the live roster edge: the nullify planner clears the mechanic's fleet
+  ref in the same commit and the mechanic SURVIVES — a roster row is an
+  entry, not a protection — and the certifier stays green.
+- `findMechanic`/`rosterCount` ride `mkGet`/`mkCount` on rel 312; the
+  desk's `assign` now resolves names through the roster dictionary
+  (previously a payload-extent scan), and `mechanic <name>` surfaces
+  the duplicate_name rejection; new `roster` command.
+- Live smoke: serve --seed + scripted desk (hire, roster, duplicate
+  rejected, assign, delete-fleet restricted) all clean.
+
+Verified: `zig build test` Debug 22/22 steps exit 0 (all binaries
+cached on the re-run — convention: trust exit code + steps); ReleaseSafe
+22/22 steps, 14/14 in the garage binary; `zig build run` embedded demo
+OK; `zig build examples` OK. Pushed to origin.
+
+Learned:
+- Owner delete purges owner-side dictionary rows (member-deletion
+  propagation): after the fleet is gone, `findMechanic` correctly
+  returns 0 even though the mechanic object survives — lookup is
+  OWNER-scoped. My first test asserted the old serial and failed 3≠0;
+  the runtime was right, the test's model was wrong (same lesson as the
+  restrict-direction trip from two cycles ago, opposite sign).
+- Nullify-with-member_key needs the key field on the MEMBER class
+  (name lives on Mechanic), and the reference field `?Ref(Fleet)`
+  defaults to null — the descriptor machinery did not need touching at
+  all; the whole feature is example-level (schema + desk + tests), a
+  testament to the registry's comptime enforcement.
+- `zig build test` summary line with every binary cached prints NO
+  test count (just "22/22 steps succeeded") — confirmed again; to get
+  a per-suite count, run the cached binary from .zig-cache/o directly
+  (found via `strings | grep` for a test name).
+- Text keys alias the payload in `encodeKey` (`out: *[8]u8` unused for
+  text but must still be passed) — same trap as the reg lookup, bit
+  once while writing findMechanic.
+
+Next cycle:
+- Option A candidates: an audit of `restart/rebuildMemberKeyIndexRel`
+  for the NEW rel 312 shape is already covered by the commit-path +
+  certifier tests here, but a REOPEN test (hire → close → reopen →
+  roster intact) would close the restart path explicitly. Cheap.
+- The auction_test seed-0xb0b5ccf3 flake remains unchased (has not
+  recurred in five cycles).
+- scm/ (option B) remains gated on the JADE Orb emulator — still not
+  present in the repo (no orb/ dir; only CYCLE-NOTES mentions it).
+
 ### 2026-11-26 — cycle: Encoder.reserveU32/patchU32 + validateOnly audit closed (commit 847548b)
 
 Done (option A — both remaining small flagged items):
