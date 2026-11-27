@@ -14,7 +14,10 @@ Fleet (singleton, root "fleet")
                 auto-increment ticket per fleet]
         ├── Car  (seats)
         └── Bike (cc)
-Mechanic (name) — the target of the nullify relationship
+Mechanic (name, ?Ref(Fleet)) — rel 312 fleet, member key = name (unique,
+  NULLIFY): the fleet's name-keyed ROSTER dictionary lives on the nullify
+  side — duplicate hires commit to duplicate_key, but a roster row never
+  protects the fleet from deletion.
 ```
 
 Everything interesting is INHERITED: the relationship, its unique
@@ -51,6 +54,13 @@ same ledger without redeclaring anything.
   conflict value. Both policies are declared on the SAME base class and
   inherited implicitly; assigning/clearing the mechanic is a reference
   splice (`codec.replaceProperty` with tag `.reference` / `.null`).
+- **A member-key dictionary on the NULLIFY side** — the roster: each
+  mechanic carries `?Ref(Fleet)` with `member_key = name (unique)`, so
+  the fleet owns a name-keyed dictionary of its mechanics (typed
+  `mkGet`/`mkCount` on rel 312), a duplicate hire commits to
+  `duplicate_key` — yet deleting the fleet nullifies instead of
+  restricting: a roster row is an entry, not a protection, and the
+  mechanic survives with its reference cleared.
 - **Schema discovery** — `getSchema` reports the parent_class_id chain.
 - **Both faces, one database** — `serve --seed` seeds through the typed
   face; the desk drives the same classes over the wire; tickets and the
@@ -71,5 +81,5 @@ zig build run-garage -- desk --exec "list; car DEF222 rover 4; bike GGG888 valky
 
 Desk commands: `list`, `find <reg>`, `car <reg> <make> [seats]`,
 `bike <reg> <make> [cc]`, `service <reg> <km>`, `mechanic <name>`,
-`mechanics`, `assign <reg> <name>`, `dismiss <reg>`, `fire <name>`,
-`delete <reg>`, `delete-fleet`, `count`, `schema`.
+`roster`, `mechanics`, `assign <reg> <name>`, `dismiss <reg>`,
+`fire <name>`, `delete <reg>`, `delete-fleet`, `count`, `schema`.

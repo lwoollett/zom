@@ -57,6 +57,7 @@ pub const mechanic_class_id: u64 = 25004;
 
 pub const rel_fleet_vehicles: u32 = 310;
 pub const rel_vehicle_mechanic: u32 = 311;
+pub const rel_mechanic_fleet: u32 = 312;
 
 pub const prop_reg: u32 = 1;
 pub const prop_make: u32 = 2;
@@ -66,6 +67,8 @@ pub const prop_fleet: u32 = 5;
 pub const prop_seats: u32 = 6;
 pub const prop_cc: u32 = 7;
 pub const prop_mechanic: u32 = 8;
+/// Mechanic's own property id for its fleet reference (prop 1 is name).
+pub const prop_mech_fleet: u32 = 2;
 
 pub const default_wire_port: u16 = 8300;
 pub const default_token = [16]u8{
@@ -187,13 +190,29 @@ pub const Bike = struct {
 /// The target of the nullify relationship. Comptime enforces the same
 /// rule the clinic example hit: nullify requires the reference field to
 /// be `?Ref(...)`.
+///
+/// `.fleet` puts a member-key DICTIONARY on the nullify side for the
+/// first time: the fleet owns a name-keyed roster of its mechanics
+/// (unique), yet deleting the fleet NULLIFIES rather than restricts —
+/// mechanics survive, their `?Ref` simply clears (a roster row is an
+/// entry, not a protection). Typed creates seed `fleet` so mechanics
+/// join the dictionary; the duplicate-name rejection is `duplicate_key`.
 pub const Mechanic = struct {
     pub const zom = .{
         .class_id = mechanic_class_id,
         .layout_version = 1,
-        .property_ids = .{ .name = 1 },
+        .property_ids = .{ .name = 1, .fleet = prop_mech_fleet },
+        .relationships = .{
+            .fleet = .{
+                .id = rel_mechanic_fleet,
+                .cardinality = .one_to_many,
+                .on_delete = .nullify,
+                .member_key = .{ .field = .name, .unique = true },
+            },
+        },
     };
     name: []const u8,
+    fleet: ?Ref(Fleet) = null,
 };
 
 pub fn registerClasses(db: *zom.Database) !void {
@@ -544,6 +563,13 @@ pub fn fleetCount(tx: anytype) !u64 {
     return try tx.mkCount(rel_fleet_vehicles, fleet);
 }
 
+/// How many mechanics the fleet's roster holds (the NULLIFY-side
+/// dictionary's size).
+pub fn rosterCount(tx: anytype) !u64 {
+    const fleet = (try fleetSerial(tx)) orelse return error.NoFleet;
+    return try tx.mkCount(rel_mechanic_fleet, fleet);
+}
+
 // ---------------------------------------------------------------------------
 // Mechanics + delete: the nullify/restrict asymmetry, over the wire
 // ---------------------------------------------------------------------------
@@ -575,16 +601,66 @@ pub fn listMechanics(tx: anytype, arena: std.mem.Allocator) ![]MechanicView {
 
 pub const AddMechanic = struct { serial: u64 };
 
-/// Create a mechanic (plain root-typed create, no relationships).
-pub fn addMechanic(client: *zom.Client, arena: std.mem.Allocator, name: []const u8) !AddMechanic {
-    const tx = try client.begin(.read_write);
-    defer tx.abort() catch {};
-    const m = Mechanic{ .name = name };
-    const res = try tx.create(mechanic_class_id, 1, try encodePayload(Mechanic, arena, &m));
-    switch (try tx.commit(null)) {
-        .committed => return .{ .serial = res.serial },
-        .conflict => return error.Conflict,
+pub const AddMechanicOutcome = union(enum) {
+    added: u64,
+    /// Duplicate name — the fleet's roster dictionary (nullify side,
+    /// unique member_key) rejected it via duplicate_key.
+    duplicate_name,
+    conflict_exhausted,
+};
+
+/// Convenience wrapper for callers that treat any non-added outcome as
+/// an error (tests with a single mechanic name).
+pub const Hired = struct { serial: u64 };
+
+pub fn hireMechanic(client: *zom.Client, arena: std.mem.Allocator, name: []const u8) !Hired {
+    return switch (try addMechanic(client, arena, name)) {
+        .added => |serial| .{ .serial = serial },
+        .duplicate_name => error.DuplicateName,
+        .conflict_exhausted => error.Conflict,
+    };
+}
+
+/// Create a mechanic WITH a fleet roster reference (typed payload
+/// carries the `?Ref`, so the name-keyed roster dictionary picks the
+/// new member up at commit). A duplicate name in the same fleet
+/// commits to a duplicate_key conflict — the roster's unique
+/// member key, on the NULLIFY side of the asymmetry.
+pub fn addMechanic(
+    client: *zom.Client,
+    arena: std.mem.Allocator,
+    name: []const u8,
+) !AddMechanicOutcome {
+    var attempt: u8 = 0;
+    while (attempt < 6) : (attempt += 1) {
+        if (attempt > 0) zom.sleepMs(10 * attempt);
+        const tx = try client.begin(.read_write);
+        defer tx.abort() catch {};
+
+        const fleet = (try fleetSerial(tx)) orelse return error.NoFleet;
+        const m = Mechanic{
+            .name = name,
+            .fleet = refFor(Fleet, client.database_id, fleet),
+        };
+        const res = try tx.create(mechanic_class_id, 1, try encodePayload(Mechanic, arena, &m));
+        switch (try tx.commit(null)) {
+            .committed => return .{ .added = res.serial },
+            .conflict => |cf| {
+                if (cf.kind == .duplicate_key) return .duplicate_name;
+                continue; // roster ledger race — retry
+            },
+        }
     }
+    return .conflict_exhausted;
+}
+
+/// Keyed lookup in the NULLIFY-side dictionary: the fleet's roster,
+/// keyed by mechanic name, finds the mechanic serial (0 = none).
+pub fn findMechanic(tx: anytype, name: []const u8) !u64 {
+    const fleet = (try fleetSerial(tx)) orelse return error.NoFleet;
+    var key_buf: [8]u8 = undefined; // text keys alias the payload; the buffer is unused but must exist
+    const roster_key = zom.encodeKey([]const u8, name, &key_buf);
+    return (try tx.mkGet(rel_mechanic_fleet, fleet, roster_key)) orelse 0;
 }
 
 /// Assign (or reassign) `mechanic_serial` to the vehicle with `reg` —
