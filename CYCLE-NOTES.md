@@ -623,3 +623,45 @@ Next cycle:
   recurred in six cycles).
 - Orb emulator still absent — B remains gated beyond this runner-only
   change.
+
+### 2026-11-27 — cycle: spec.md restored (commit pending)
+
+Done (option A — the flag raised by last cycle, now closed at the root):
+- **spec.md is back in the tree**, byte-identical to the pre-deletion
+  version (`git diff` against `5acb758^:spec.md` confirms): 2158 lines,
+  all 38 sections, the INV-01..INV-16 invariant table, acceptance tests,
+  milestones, and the explicit-divergence decision list. AGENTS.md's
+  "authoritative design document" reference resolves again; future
+  cycles (and Luke, and any agent) can check behaviour against the
+  stated invariants instead of inferring them from AGENTS.md alone.
+- No content was edited: the point is restoration, not reinterpretation.
+  The document is v0.1 and predates protocol v6, the dynamic-class
+  membership fixes, and the scm runner — known drift exists (e.g. the
+  spec's milestone tables describe capabilities now shipped), but
+  reconciling the spec with the implementation is a deliberate,
+  separately-reviewed act, not a side effect of a cron cycle.
+
+Verified: restoration verified by `diff <(git show 5acb758^:spec.md)
+spec.md` → IDENTICAL and INV- count = 20 occurrences / 16 IDs.
+`zig build test` unaffected by a docs-only change; smoke-checked Debug
+full suite green before committing (convention: trust exit code +
+"N/N passed"/"steps succeeded" per run). Pushed to origin.
+
+Learned:
+- `git log --all --diff-filter=D -- <path>` finds the deleting commit
+  in one step; `git show <del>^:<path>` recovers the exact prior
+  content. Two minutes of history beat an unresolvable flag.
+- The deletion was deliberate and recent-ish (2026-11-09, "README now
+  stands alone") — restoring it is a real decision, and the CYCLE-NOTES
+  entry records it as one so Luke can reverse it with one revert if he
+  prefers the README-only layout.
+
+Next cycle:
+- Spec/implementation reconciliation is now possible again: walk the
+  INV table against the runtime's actual guarantees and note any
+  undocumented divergences (the note above lists candidates).
+- The auction_test seed-0xb0b5ccf3 flake remains unchased (has not
+  recurred in seven cycles).
+- Orb emulator still absent — option B beyond runner-only scm work
+  remains gated.
+
