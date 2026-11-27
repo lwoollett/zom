@@ -428,3 +428,145 @@ test "notifications: class_id on changed and deleted objects" {
     try std.testing.expectEqual(zom.NotificationKind.object_deleted, Last.kind);
     try std.testing.expectEqual(@as(u64, class_id), Last.last_class_id);
 }
+
+// ---------------------------------------------------------------------------
+// Subscription targets (spec "Notifications and events — Subscription
+// targets": object / class / collection). Filtering happens at dispatch;
+// `resync` indications bypass every filter.
+// ---------------------------------------------------------------------------
+
+const TargetCollector = struct {
+    counts: [4]u64 = .{ 0, 0, 0, 0 }, // by slot index
+
+    fn cb(ctx: *anyopaque, n: zom.Notification) void {
+        const self: *TargetCollector = @ptrCast(@alignCast(ctx));
+        switch (n.kind) {
+            .object_changed => self.counts[0] += 1,
+            .object_deleted => self.counts[1] += 1,
+            .collection_changed => self.counts[2] += 1,
+            .resync => self.counts[3] += 1,
+            .roots_changed => {},
+        }
+    }
+};
+
+test "subscription targets: object, class, and collection filters" {
+    var tmp = std.testing.tmpDir(.{});
+    const path = try std.fmt.allocPrintSentinel(std.testing.allocator, ".zig-cache/tmp/{s}/t.db", .{tmp.sub_path}, 0);
+    defer std.testing.allocator.free(path);
+    defer tmp.cleanup();
+
+    const db = try zom.Database.open(std.testing.allocator, path, .{ .event_log = .off });
+    defer db.close();
+
+    var obj_sub = TargetCollector{};
+    var class_sub = TargetCollector{};
+    var coll_sub = TargetCollector{};
+    var all_sub = TargetCollector{};
+    try db.notifications.subscribe(.{ .ctx = &obj_sub, .callback = TargetCollector.cb, .target = .{ .object = 777 } });
+    try db.notifications.subscribe(.{ .ctx = &class_sub, .callback = TargetCollector.cb, .target = .{ .class = class_id } });
+    try db.notifications.subscribe(.{ .ctx = &coll_sub, .callback = TargetCollector.cb, .target = .{ .collection = 555 } });
+    try db.notifications.subscribe(.{ .ctx = &all_sub, .callback = TargetCollector.cb });
+
+    // Direct enqueue (spec: delivery rules are dispatch-level, not
+    // commit-level — the emitter path is covered by the commit tests).
+    db.notifications.enqueue(.{ .kind = .object_changed, .serial = 777, .commit_sequence = 1, .class_id = class_id });
+    db.notifications.enqueue(.{ .kind = .object_changed, .serial = 778, .commit_sequence = 2, .class_id = 8888 });
+    db.notifications.enqueue(.{ .kind = .object_deleted, .serial = 777, .commit_sequence = 3, .class_id = class_id });
+    db.notifications.enqueue(.{ .kind = .object_deleted, .serial = 999, .commit_sequence = 4, .class_id = 8888 });
+    db.notifications.enqueue(.{ .kind = .collection_changed, .serial = 555, .commit_sequence = 5 });
+    db.notifications.enqueue(.{ .kind = .collection_changed, .serial = 556, .commit_sequence = 6 });
+    db.notifications.enqueue(.{ .kind = .roots_changed, .commit_sequence = 7 });
+    db.notifications.dispatch();
+
+    // Object subscriber: serial 777 changed+deleted only.
+    try std.testing.expectEqual(@as(u64, 1), obj_sub.counts[0]);
+    try std.testing.expectEqual(@as(u64, 1), obj_sub.counts[1]);
+    try std.testing.expectEqual(@as(u64, 0), obj_sub.counts[2]);
+    // Class subscriber: both class_id objects (changed + deleted), no
+    // foreign-class events, no collections/roots.
+    try std.testing.expectEqual(@as(u64, 1), class_sub.counts[0]);
+    try std.testing.expectEqual(@as(u64, 1), class_sub.counts[1]);
+    try std.testing.expectEqual(@as(u64, 0), class_sub.counts[2]);
+    // Collection subscriber: collection 555 only.
+    try std.testing.expectEqual(@as(u64, 1), coll_sub.counts[2]);
+    try std.testing.expectEqual(@as(u64, 0), coll_sub.counts[0]);
+    // .all subscriber sees every counted event (3 changed + 2 deleted +
+    // 2 collections; roots_changed lands in no slot).
+    try std.testing.expectEqual(@as(u64, 6), all_sub.counts[0] + all_sub.counts[1] + all_sub.counts[2] + all_sub.counts[3]);
+}
+
+test "subscription targets: resync bypasses every filter" {
+    var tmp = std.testing.tmpDir(.{});
+    const path = try std.fmt.allocPrintSentinel(std.testing.allocator, ".zig-cache/tmp/{s}/t.db", .{tmp.sub_path}, 0);
+    defer std.testing.allocator.free(path);
+    defer tmp.cleanup();
+
+    const db = try zom.Database.open(std.testing.allocator, path, .{ .event_log = .off });
+    defer db.close();
+
+    var obj_sub = TargetCollector{};
+    var class_sub = TargetCollector{};
+    try db.notifications.subscribe(.{ .ctx = &obj_sub, .callback = TargetCollector.cb, .target = .{ .object = 1 } });
+    try db.notifications.subscribe(.{ .ctx = &class_sub, .callback = TargetCollector.cb, .target = .{ .class = 42 } });
+
+    // Overflow the bounded queue: the resync indication must reach BOTH
+    // targeted subscribers even though no queued event matches them.
+    var i: u64 = 0;
+    while (i < zom.notification_capacity + 5) : (i += 1) {
+        db.notifications.enqueue(.{ .kind = .object_changed, .serial = i + 1000, .commit_sequence = 1, .class_id = 9999 });
+    }
+    db.notifications.dispatch();
+
+    try std.testing.expectEqual(@as(u64, 1), obj_sub.counts[3]);
+    try std.testing.expectEqual(@as(u64, 1), class_sub.counts[3]);
+    // And the non-matching queued events stayed filtered.
+    try std.testing.expectEqual(@as(u64, 0), obj_sub.counts[0]);
+    try std.testing.expectEqual(@as(u64, 0), class_sub.counts[0]);
+}
+
+test "subscription targets: end to end through commit" {
+    var tmp = std.testing.tmpDir(.{});
+    const path = try std.fmt.allocPrintSentinel(std.testing.allocator, ".zig-cache/tmp/{s}/t.db", .{tmp.sub_path}, 0);
+    defer std.testing.allocator.free(path);
+    defer tmp.cleanup();
+
+    const db = try zom.Database.open(std.testing.allocator, path, .{ .event_log = .off });
+    defer db.close();
+
+    var class_sub = TargetCollector{};
+    try db.notifications.subscribe(.{ .ctx = &class_sub, .callback = TargetCollector.cb, .target = .{ .class = class_id } });
+
+    var session = db.session();
+    defer session.deinit();
+    var oid: zom.Oid = undefined;
+    {
+        var tx = try session.begin(.read_write);
+        defer tx.deinit();
+        const c = try tx.create(Customer, .{ .name = "T", .credit_limit = 1 });
+        oid = c.oid;
+        // A second class' object must not reach the subscriber.
+        const Other = struct {
+            pub const zom = .{
+                .class_id = 9102,
+                .layout_version = 1,
+                .property_ids = .{ .name = 1 },
+            };
+            name: []const u8,
+        };
+        _ = try tx.create(Other, .{ .name = "not-mine" });
+        _ = try expectCommittedSeq(try tx.commit());
+    }
+    db.notifications.dispatch();
+    try std.testing.expectEqual(@as(u64, 1), class_sub.counts[0]);
+
+    {
+        var tx = try session.begin(.read_write);
+        defer tx.deinit();
+        try tx.delete(zom.Ref(Customer).fromOid(oid));
+        _ = try expectCommittedSeq(try tx.commit());
+    }
+    db.notifications.dispatch();
+    try std.testing.expectEqual(@as(u64, 1), class_sub.counts[1]);
+    try std.testing.expectEqual(@as(u64, 0), class_sub.counts[2]);
+}

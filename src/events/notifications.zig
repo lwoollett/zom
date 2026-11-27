@@ -28,11 +28,39 @@ pub const Notification = struct {
     class_id: u64 = 0,
 };
 
+/// Subscription target (spec.md "Notifications and events — Subscription
+/// targets": P2 SHOULD support Object, Class, Collection). The default
+/// `.all` preserves the pre-target behaviour (every notification).
+/// `resync` indications bypass every filter: they are liveness signals,
+/// not change records, and every subscriber must see them.
+pub const Subscription = union(enum) {
+    /// Every notification (the default).
+    all,
+    /// object_changed / object_deleted for one object serial.
+    object: u64,
+    /// object_changed / object_deleted for one registered class.
+    class: u64,
+    /// collection_changed for one collection serial.
+    collection: u64,
+};
+
 pub const Callback = *const fn (ctx: *anyopaque, n: Notification) void;
 
 pub const Subscriber = struct {
     ctx: *anyopaque,
     callback: Callback,
+    target: Subscription = .all,
+
+    /// Does this subscriber want `n`? (resync always true).
+    pub fn wants(self: Subscriber, n: Notification) bool {
+        if (n.kind == .resync) return true;
+        return switch (self.target) {
+            .all => true,
+            .object => |s| s == n.serial and (n.kind == .object_changed or n.kind == .object_deleted),
+            .class => |c| c == n.class_id and (n.kind == .object_changed or n.kind == .object_deleted),
+            .collection => |s| s == n.serial and n.kind == .collection_changed,
+        };
+    }
 };
 
 /// Fixed-capacity notification ring shared by one database.
@@ -123,7 +151,7 @@ pub fn Queue(comptime capacity: usize) type {
 
             for (0..n) |i| {
                 for (subs.items) |s| {
-                    s.callback(s.ctx, batch[i]);
+                    if (s.wants(batch[i])) s.callback(s.ctx, batch[i]);
                 }
             }
         }

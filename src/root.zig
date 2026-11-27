@@ -120,6 +120,7 @@ pub const shared_serial_base = ids.shared_serial_base;
 const notifications_mod = @import("events/notifications.zig");
 pub const Notification = notifications_mod.Notification;
 pub const NotificationKind = notifications_mod.Kind;
+pub const Subscription = notifications_mod.Subscription;
 pub const notification_capacity = notifications_mod.default_capacity;
 pub const monotonicNanos = events_mod.monotonicNanos;
 pub const wallClockMillis = events_mod.wallClockMillis;
