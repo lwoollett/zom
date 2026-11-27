@@ -245,6 +245,344 @@ fn schemaIsAOrequal(schema: *const ir.Schema, child: []const u8, ancestor: []con
 
 pub var debug_parse = false;
 
+// ----------------------------------------------------------------------
+// JadeRegex facade: a small backtracking matcher for the corpus's DTO
+// validation patterns (character classes, `.`/escape literals, anchors,
+// and the {m}, {m,}, {m,n} repetition forms). Unrecognized constructs
+// fail LOUD — the facade never silently accepts.
+// ----------------------------------------------------------------------
+
+const RegexError = error{ UnsupportedConstruct, OutOfMemory };
+
+/// One compiled node of the mini-regex.
+const RxNode = union(enum) {
+    class: struct { negated: bool, members: []const RxClassItem },
+    dot: void,
+    literal: u8,
+    anchor_start: void,
+    anchor_end: void,
+    repeat: struct { min: u32, max: u32, child: usize }, // child = node index
+};
+
+const RxClassItem = union(enum) {
+    single: u8,
+    range: struct { lo: u8, hi: u8 },
+};
+
+/// Test/visibility export: the JadeRegex facade matcher (tests probe
+/// accept/reject decisions directly). Same type as the file-local
+/// `Regex` below — re-declared so tests can name it via `scm.interp`.
+pub const RegexProbe = Regex;
+
+/// A `\d`-style shorthand class compiled to its member items.
+fn classShorthand(arena: std.mem.Allocator, kind: u8) RegexError!RxNode {
+    var items: std.ArrayListUnmanaged(RxClassItem) = .empty;
+    switch (kind) {
+        '0' => { // \d
+            try items.append(arena, .{ .range = .{ .lo = '0', .hi = '9' } });
+        },
+        'a' => { // \w
+            try items.append(arena, .{ .range = .{ .lo = 'a', .hi = 'z' } });
+            try items.append(arena, .{ .range = .{ .lo = 'A', .hi = 'Z' } });
+            try items.append(arena, .{ .range = .{ .lo = '0', .hi = '9' } });
+            try items.append(arena, .{ .single = '_' });
+        },
+        ' ' => { // \s
+            try items.append(arena, .{ .single = ' ' });
+            try items.append(arena, .{ .single = '\t' });
+            try items.append(arena, .{ .single = '\r' });
+            try items.append(arena, .{ .single = '\n' });
+        },
+        else => return error.UnsupportedConstruct,
+    }
+    return .{ .class = .{ .negated = false, .members = items.items } };
+}
+
+const Regex = struct {
+    nodes: []RxNode,
+
+    pub fn compile(pattern: []const u8, arena: std.mem.Allocator) RegexError!Regex {
+        var nodes: std.ArrayListUnmanaged(RxNode) = .empty;
+        var i: usize = 0;
+        while (i < pattern.len) {
+            const c = pattern[i];
+            switch (c) {
+                '^' => {
+                    try nodes.append(arena, .{ .anchor_start = {} });
+                    i += 1;
+                },
+                '$' => {
+                    try nodes.append(arena, .{ .anchor_end = {} });
+                    i += 1;
+                },
+                '.' => {
+                    try nodes.append(arena, .{ .dot = {} });
+                    i += 1;
+                },
+                '\\' => {
+                    if (i + 1 >= pattern.len) return error.UnsupportedConstruct;
+                    const esc = pattern[i + 1];
+                    const m: ?u8 = switch (esc) {
+                        'd' => '0',
+                        'w' => 'a',
+                        's' => ' ',
+                        else => null,
+                    };
+                    if (m) |mc| {
+                        try nodes.append(arena, try classShorthand(arena, mc));
+                    } else {
+                        try nodes.append(arena, .{ .literal = esc });
+                    }
+                    i += 2;
+                },
+                '[' => {
+                    const close = std.mem.indexOfScalarPos(u8, pattern, i + 1, ']') orelse
+                        return error.UnsupportedConstruct;
+                    var body = pattern[i + 1 .. close];
+                    var negated = false;
+                    if (body.len > 0 and body[0] == '^') {
+                        negated = true;
+                        body = body[1..];
+                    }
+                    var items: std.ArrayListUnmanaged(RxClassItem) = .empty;
+                    var bi: usize = 0;
+                    while (bi < body.len) {
+                        var lo = body[bi];
+                        if (lo == '\\' and bi + 1 < body.len) {
+                            bi += 1;
+                            lo = body[bi];
+                        }
+                        if (bi + 2 < body.len and body[bi + 1] == '-') {
+                            const hi = body[bi + 2];
+                            if (hi < lo) return error.UnsupportedConstruct;
+                            try items.append(arena, .{ .range = .{ .lo = lo, .hi = hi } });
+                            bi += 3;
+                        } else {
+                            try items.append(arena, .{ .single = lo });
+                            bi += 1;
+                        }
+                    }
+                    try nodes.append(arena, .{ .class = .{ .negated = negated, .members = items.items } });
+                    i = close + 1;
+                },
+                else => {
+                    try nodes.append(arena, .{ .literal = c });
+                    i += 1;
+                },
+            }
+            // Repetition quantifier on the node just appended.
+            if (i < pattern.len) {
+                switch (pattern[i]) {
+                    '+' => {
+                        try appendRepetition(&nodes, arena, nodes.items.len - 1, 1, max_rep);
+                        i += 1;
+                    },
+                    '*' => {
+                        try appendRepetition(&nodes, arena, nodes.items.len - 1, 0, max_rep);
+                        i += 1;
+                    },
+                    '?' => {
+                        try appendRepetition(&nodes, arena, nodes.items.len - 1, 0, 1);
+                        i += 1;
+                    },
+                    '{' => {
+                        const close = std.mem.indexOfScalarPos(u8, pattern, i + 1, '}') orelse
+                            return error.UnsupportedConstruct;
+                        const spec = pattern[i + 1 .. close];
+                        var min_v: u32 = 0;
+                        var max_v: u32 = max_rep;
+                        if (std.mem.indexOfScalar(u8, spec, ',')) |comma| {
+                            min_v = std.fmt.parseInt(u32, spec[0..comma], 10) catch
+                                return error.UnsupportedConstruct;
+                            const rest = spec[comma + 1 ..];
+                            if (rest.len > 0) {
+                                max_v = std.fmt.parseInt(u32, rest, 10) catch
+                                    return error.UnsupportedConstruct;
+                            }
+                        } else {
+                            min_v = std.fmt.parseInt(u32, spec, 10) catch
+                                return error.UnsupportedConstruct;
+                            max_v = min_v;
+                        }
+                        try appendRepetition(&nodes, arena, nodes.items.len - 1, min_v, max_v);
+                        i = close + 1;
+                    },
+                    else => {},
+                }
+            }
+        }
+        return .{ .nodes = nodes.items };
+    }
+
+    const max_rep: u32 = 1_000_000;
+
+    /// Move `nodes[at]` into a new repeat node appended at the end
+    /// (the child index refers to the MOVED slot).
+    fn appendRepetition(
+        nodes: *std.ArrayListUnmanaged(RxNode),
+        arena: std.mem.Allocator,
+        at: usize,
+        min: u32,
+        max: u32,
+    ) RegexError!void {
+        const child = nodes.items.len;
+        const inner = nodes.items[at];
+        try nodes.append(arena, inner);
+        nodes.items[at] = .{ .repeat = .{ .min = min, .max = max, .child = child } };
+    }
+
+    fn classMatches(item: RxClassItem, c: u8) bool {
+        return switch (item) {
+            .single => |s| s == c,
+            .range => |r| c >= r.lo and c <= r.hi,
+        };
+    }
+
+    /// Match the node chain starting at `base` against text from
+    /// `pos`. When `exact` is true the WHOLE text must be consumed;
+    /// when false the chain may end anywhere (search semantics).
+    fn matchFrom(
+        nodes: []const RxNode,
+        base: usize,
+        text: []const u8,
+        pos: usize,
+        exact: bool,
+        depth: *u32,
+    ) bool {
+        depth.* += 1;
+        defer depth.* -= 1;
+        if (depth.* > 4000) return false; // runaway backtracking guard
+        if (base >= nodes.len) return if (exact) pos == text.len else true;
+        const node = nodes[base];
+        switch (node) {
+            .anchor_start => return pos == 0 and matchFrom(nodes, base + 1, text, pos, exact, depth),
+            .anchor_end => return pos == text.len and matchFrom(nodes, base + 1, text, pos, exact, depth),
+            else => {},
+        }
+        // Repetition: greedy — take as many as possible, backtrack down.
+        if (node == .repeat) {
+            const rep = node.repeat;
+            // Positions reachable after k copies, grown greedily.
+            var buf: [64]usize = undefined;
+            var np: usize = 0;
+            var cur = pos;
+            buf[np] = cur;
+            np += 1;
+            var count: u32 = 0;
+            while (count < rep.max) {
+                const advanced = step(nodes[rep.child], text, cur);
+                if (advanced) |p2| {
+                    if (p2 == cur) break; // zero-width — stop growing
+                    cur = p2;
+                    count += 1;
+                    if (np < buf.len) {
+                        buf[np] = cur;
+                        np += 1;
+                    }
+                } else break;
+            }
+            if (count < rep.min) return false;
+            // Try highest count first; buffered positions hold 0..count.
+            // The chain CONTINUES AFTER the repeat's child slot.
+            var k: usize = np - 1;
+            while (true) {
+                const take: u32 = @intCast(k);
+                if (take >= rep.min) {
+                    if (matchFrom(nodes, rep.child + 1, text, buf[k], exact, depth)) return true;
+                }
+                if (k == 0) break;
+                k -= 1;
+            }
+            return false;
+        }
+        // Single node: advance then continue chain.
+        if (step(node, text, pos)) |p2| {
+            return matchFrom(nodes, base + 1, text, p2, exact, depth);
+        }
+        return false;
+    }
+
+    /// One application of a single (non-repeat) node at `pos`.
+    fn step(node: RxNode, text: []const u8, pos: usize) ?usize {
+        if (pos >= text.len) return null;
+        const c = text[pos];
+        const ok = switch (node) {
+            .literal => |l| l == c,
+            .dot => true,
+            .class => |cl| blk: {
+                var hit = false;
+                for (cl.members) |it| {
+                    if (classMatches(it, c)) {
+                        hit = true;
+                        break;
+                    }
+                }
+                break :blk hit != cl.negated;
+            },
+            else => unreachable, // anchors/repeat handled by caller
+        };
+        return if (ok) pos + 1 else null;
+    }
+
+    /// JADE isMatch: the pattern matches anywhere in the text;
+    /// isExactMatch: it must match the WHOLE text.
+    pub fn matches(self: Regex, text: []const u8, exact: bool) bool {
+        var depth: u32 = 0;
+        if (exact) {
+            // Implicit full-string anchoring.
+            return matchFrom(self.nodes, 0, text, 0, true, &depth);
+        }
+        var start: usize = 0;
+        while (start <= text.len) : (start += 1) {
+            depth = 0;
+            if (matchFrom(self.nodes, 0, text, start, false, &depth)) return true;
+        }
+        return false;
+    }
+};
+
+test "regex facade: classes, repetition, anchors, exact-vs-search" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // [A-Z]{2}[0-9]{4} — the stock-code DTO pattern.
+    const re = try Regex.compile("[A-Z]{2}[0-9]{4}", arena);
+    try std.testing.expect(re.matches("AB1234", true));
+    try std.testing.expect(!re.matches("AB12345", true)); // trailing digit unanchored-exact
+    try std.testing.expect(!re.matches("AB123", true)); // too few digits
+    try std.testing.expect(!re.matches("ab1234", true)); // lowercase prefix
+    try std.testing.expect(re.matches("xAB1234y", false)); // search finds it
+    try std.testing.expect(!re.matches("AB-123", true));
+
+    // Digit detection by search.
+    const digits = try Regex.compile("[0-9]", arena);
+    try std.testing.expect(digits.matches("ABCD1", false));
+    try std.testing.expect(!digits.matches("ABCD", false));
+    try std.testing.expect(!digits.matches("", false));
+
+    // Shorthand class + star + anchors.
+    const hex = try Regex.compile("^[0-9a-f]+$", arena);
+    try std.testing.expect(hex.matches("deadbeef", true));
+    try std.testing.expect(!hex.matches("deadbeefz", true));
+    try std.testing.expect(!hex.matches("", true));
+
+    // Optional + dot.
+    const opt = try Regex.compile("colou?r", arena);
+    try std.testing.expect(opt.matches("my color here", false));
+    try std.testing.expect(opt.matches("colour", true));
+    try std.testing.expect(!opt.matches("colr", true));
+}
+
+test "regex facade: unsupported constructs fail LOUD" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    // Grouping is not implemented — compile must refuse, not accept-all.
+    try std.testing.expectError(error.UnsupportedConstruct, Regex.compile("(a|b)+", arena));
+    try std.testing.expectError(error.UnsupportedConstruct, Regex.compile("[unclosed", arena));
+}
+
 fn dumpStmt(s: anytype, indent: usize) void {
     if (!debug_parse) return;
     var pad_buf: [32]u8 = undefined;
@@ -5261,14 +5599,23 @@ pub const Interp = struct {
     /// Stage-3 web host surface.
     fn orbCall(self: *Interp, class_marker: []const u8, method: []const u8, args: []const Value, arg_toks: []const []const jtok.Tok, frame: *Frame) Error!Value {
         if (std.mem.eql(u8, class_marker, "JadeRegex")) {
-            // JadeRegex@isMatch(s, pattern, bool) — the DTO validation
-            // patterns. Facsimile: TRUE (the corpus feeds known-good
-            // data; a failed match would raise a validation error the
-            // real system never produces on this data).
+            // JadeRegex@isMatch(s, pattern, bool) /
+            // JadeRegex@isExactMatch(s, pattern, bool) — DTO validation.
+            // A REAL mini-regex matcher runs the pattern (character
+            // classes, `.`, anchors, `*`/`+`/`?`/`{m,n}` repetition, `\d`
+            // shorthands); unsupported constructs fail LOUD — the facade
+            // never silently accepts. isMatch searches anywhere;
+            // isExactMatch anchors to the whole string.
             if (std.mem.eql(u8, method, "isMatch") or std.mem.eql(u8, method, "isExactMatch")) {
                 if (args.len < 2 or args[0] != .text or args[1] != .text)
-                    return self.fail("JadeRegex@isMatch(str, pattern, …)", .{});
-                return .{ .boolean = true };
+                    return self.fail("JadeRegex@{s}(str, pattern, …)", .{method});
+                const re = Regex.compile(args[1].text, self.arena) catch |e| switch (e) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    error.UnsupportedConstruct =>
+                        return self.fail("JadeRegex@{s}: unsupported pattern construct in \"{s}\"", .{ method, args[1].text }),
+                };
+                const exact = std.mem.eql(u8, method, "isExactMatch");
+                return .{ .boolean = re.matches(args[0].text, exact) };
             }
             // JadeRegex@split(str, sep, keepEmpty, resultVar) —
             // entries land on the JadeRegexResult transient;

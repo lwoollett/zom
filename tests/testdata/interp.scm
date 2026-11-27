@@ -85,6 +85,8 @@ typeDefinitions
 			n: Integer): StringUtf8;
 		frameworkNative(path: String): String;
 		hoistedVars(): String;
+		regexGate(
+			code: String): String;
 	)
 	Gadget completeDefinition
 	(
@@ -160,11 +162,27 @@ begin
 		y : String;
 	constants
 		K = 5;
-	y := "a";
-	if x + K = 6 then
-		return y & "ok";
+y := "a";
+if x + K = 6 then
+	return y & "ok";
+endif;
+return "no";
+end;
+}
+regexGate
+{
+regexGate(code: String): String;
+
+vars
+
+begin
+	if JadeRegex@isExactMatch(code, "[A-Z]{2}[0-9]{4}") then
+		return "valid";
 	endif;
-	return "no";
+	if JadeRegex@isMatch(code, "[0-9]") then
+		return "partial";
+	endif;
+	return "invalid";
 end;
 }
 init

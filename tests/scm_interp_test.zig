@@ -1318,3 +1318,48 @@ test "interp: REST-surface semantics — compound dict keys, isKindOf, Array add
     const result = try tx.commit();
     try std.testing.expect(result == .committed);
 }
+
+test "interp: JadeRegex@isMatch/isExactMatch run REAL patterns — accepts AND rejects" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var tdb = try TestDb.init();
+    defer tdb.deinit();
+    const env = try tdb.open(arena);
+    defer env.db.close();
+
+    var session = env.db.session();
+    defer session.deinit();
+    var tx = try session.begin(.read_write);
+    defer tx.deinit();
+
+    const root_class = classIdOf(env.classes, "Root");
+    const root = try tx.createRaw(root_class, 1, "");
+    var host = try zom.scm.interp.Host.init(arena, env.db, &tx, &env.schema, env.classes);
+    host.root_serial = root.serial;
+    host.controller = "ModelController";
+    var interp = zom.scm.interp.Interp{ .arena = arena, .host = &host };
+
+    const widget_class = classIdOf(env.classes, "Widget");
+    const widget = try tx.createRaw(widget_class, 1, "");
+
+    // regexGate: isExactMatch("[A-Z]{2}[0-9]{4}") then isMatch("[0-9]").
+    const cases = [_]struct { code: []const u8, want: []const u8 }{
+        .{ .code = "AB1234", .want = "valid" }, // exact match
+        .{ .code = "AB12345", .want = "partial" }, // 5 digits: exact fails, digits present
+        .{ .code = "AB123", .want = "partial" }, // too short for exact, has digits
+        .{ .code = "ab1234", .want = "partial" }, // lowercase prefix fails exact
+        .{ .code = "ABCD", .want = "invalid" }, // no digits at all
+        .{ .code = "", .want = "invalid" }, // empty
+    };
+    for (cases) |c| {
+        const got = try interp.runMethod("Widget", "regexGate", widget.serial, &.{
+            .{ .name = "code", .value = .{ .text = c.code } },
+        });
+        try std.testing.expectEqualStrings(c.want, got.text);
+    }
+
+    const result = try tx.commit();
+    try std.testing.expect(result == .committed);
+}
