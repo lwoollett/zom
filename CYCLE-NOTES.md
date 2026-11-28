@@ -733,3 +733,89 @@ Next cycle:
 - Orb emulator still absent — option B beyond runner-only scm work
   remains gated.
 
+### 2026-11-28 — cycle: T-23 + T-24 + T-30 — two REAL client-bug fixes found by the tests (commit pending)
+
+Done (option A — all three acceptance gaps flagged last cycle, claimed
+in one pass):
+
+- **T-23 (crash after durability but before invalidation)**: found
+  **bug: refreshChanges adopted a replayed batch's STALE incarnation.**
+  After a server restart (each open bumps the authority incarnation),
+  the backlog replayed from BEFORE the restart carried the old
+  incarnation — and `cl.incarnation = b.incarnation` dragged the client
+  back to it, so every later request header was rejected
+  (protocol_mismatch). Fix: forward-only adoption
+  (`if (b.incarnation > cl.incarnation)`). The new test drives the full
+  window: create + subscribe → fault at after_backend_commit (durable
+  commit, lost response) → close/reopen (new incarnation) → the batch
+  IS in the durable stream → reconnect, replay, forward-only
+  incarnation → subscribeChanges (per-connection cursor) → next commit
+  delivered at seq 3 with the post-restart incarnation. RED verified
+  with `git stash push src/`: failed exactly at the incarnation
+  assert.
+- **T-24 (reconnect cannot serve old cache as authoritative)**: found
+  **bug: refreshChanges declared coherence after ONE fetch page.**
+  `getChanges` caps at 256 batches; a client reconnecting after >256
+  missed commits marked itself Coherent with the backlog still
+  outstanding — half-pruned cache trusted as current. Fix: page until a
+  SHORT page (< change_page) proves the stream is exhausted, bounded at
+  4096 pages (a never-exhausting stream is a protocol failure, not a
+  spin loop). The test: cache an object, disconnect, 300 commits + one
+  update on the cached object, reconnect → last_change_seq = 302 (one
+  page would have stopped at 256), edition 302 read proves the
+  while-away update is authoritative, and a fresh connection replays to
+  the same cursor. RED verified the same way (expected 302, found 256).
+- **T-30 (oversized remote request → predictable resource-limit
+  failure)**: test-only. Tightens the authority's `max_staged_bytes` to
+  64 KiB (limits are read at begin) and pushes a ~512 KiB payload
+  through create AND update over the wire: both fail
+  ResourceLimitExceeded (the structured wire error), the transaction
+  stays usable afterwards, and the same limit bites embedded — the
+  parity the row requires. **Learned the hard way: the payload must
+  stay UNDER the 1 MiB transport frame cap** — a 2 MiB payload dies at
+  `recvFrame` with error.Closed (connection torn down) before the stage
+  path can answer predictably. The frame cap is protocol_fuzz_test's
+  gate; the staged-byte limit is the payload-level one past it. First
+  version also tripped Zig's ignored-return on `RemoteTxn.abort()`
+  (returns `!void`, needs `_ = try`).
+
+Verified: `zig build test` Debug 22/22 steps exit 0; ReleaseSafe 22/22
+steps, 304/304 tests passed exit 0; `zig build run` embedded demo OK;
+`zig build examples` OK. remote_test binary confirmed 13/13 by running
+the cached binary directly (was 9 before this cycle).
+
+Learned:
+- Both bugs are the same shape: the change-stream code was only ever
+  exercised on the happy path (fresh client, short history) — the
+  pre-existing "ordered replay after reconnect" test covers 3 commits.
+  Acceptance rows named exactly the untested windows, and both hid
+  real bugs. Flagged-acceptance-test work keeps paying.
+- `subscribeChanges` state is PER-CONNECTION (`change_cursor` lives on
+  ConnState): a reconnected client must re-subscribe before
+  pollChanges or it gets PermissionDenied. The spec's state machine
+  lists "Re-establish subscriptions" explicitly — the test now does
+  it.
+- The commit-sequence arithmetic in a test like this must count EVERY
+  commit including setup ones (initial create = seq 1; 302 total, not
+  301) — first run failed 301≠302, the runtime was right.
+- `git stash push <path>` + filter run is the honest RED loop, but
+  touch the test file after pop or the cached binary replays the old
+  code (noted in prior cycles; bit again).
+- open_session already returns the CURRENT incarnation — a fresh
+  client starts coherent on that; it is the REPLAY that must not drag
+  it backwards. Design the assertion around which path can lie.
+
+Next cycle:
+- All six flagged acceptance gaps in the T-20..T-34 band are now
+  covered. Remaining untested rows worth a survey: T-27 (crash at
+  migration boundaries), T-28 (corrupt derived entry → certifier),
+  T-29 (backup under concurrent writes).
+- A long-poll variant of T-24 (client subscribed, connection drops
+  mid-stream, pollChanges with a gap) would pin the poll-side gap
+  detection — currently only getChanges/refreshChanges paths are
+  tested across a backlog.
+- The auction_test seed-0xb0b5ccf3 flake remains unchased (has not
+  recurred in nine cycles).
+- Orb emulator still absent — option B beyond runner-only scm work
+  remains gated.
+

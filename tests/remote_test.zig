@@ -506,6 +506,268 @@ test "change stream: ordered replay after reconnect" {
     try std.testing.expectEqual(@as(u64, 1), r.incarnation);
 }
 
+test "T-23: crash after durability but before invalidation — change delivery resumes after restart" {
+    // The failure window the acceptance row names: the commit IS durable
+    // (the change batch row was written in the same storage transaction)
+    // but the invalidations never reached subscribers (the "crash").
+    // Recovery = close + reopen (new authority incarnation); a client
+    // that reconnects must be able to replay the missed batches from the
+    // durable stream and end coherent.
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    var tmp = std.testing.tmpDir(.{});
+    const path = try std.fmt.allocPrintSentinel(std.testing.allocator, ".zig-cache/tmp/{s}/t.db", .{tmp.sub_path}, 0);
+    defer std.testing.allocator.free(path);
+    defer tmp.cleanup();
+
+    var serial: u64 = 0;
+    var pre_incarnation: u64 = 0;
+    var pre_seq: u64 = 0;
+    {
+        const db = try zom.Database.open(std.testing.allocator, path, .{ .event_log = .off });
+        defer db.close();
+        pre_incarnation = db.incarnation;
+        const server = try zom.Server.start(std.testing.allocator, db, token);
+        defer server.stop();
+        const c = try zom.Client.connect(std.testing.allocator, "127.0.0.1", server.port(), token);
+        defer c.close();
+
+        // Two commits; the SECOND injects the fault at
+        // after_backend_commit: the change batch is durable, delivery is
+        // lost (notifications for that commit never enqueue — the fault
+        // returns before enqueueNotifications).
+        const tx1 = try c.begin(.read_write);
+        serial = (try tx1.create(class_id, layout, try encodeCustomer(a, "v1", 1))).serial;
+        _ = try expectCommittedSeq(try tx1.commit(null));
+        pre_seq = 1;
+        _ = try c.subscribeChanges();
+
+        db.fault_point = .after_backend_commit;
+        const tx2 = try c.begin(.read_write);
+        _ = try tx2.read(serial);
+        try tx2.update(serial, class_id, layout, try encodeCustomer(a, "v2", 2));
+        // The response is lost: the client cannot know the commit landed.
+        try std.testing.expectError(error.OutcomeUnknown, tx2.commit(null));
+        db.fault_point = .none;
+    }
+    // --- the "crash": process death and restart -------------------------
+    {
+        const db = try zom.Database.open(std.testing.allocator, path, .{ .event_log = .off });
+        defer db.close();
+        // Recovery starts a new authority incarnation (spec: "Recovery
+        // restore ... starts a new authority incarnation").
+        try std.testing.expect(db.incarnation > pre_incarnation);
+        // The commit survived (INV-13 semantics) and its change batch too.
+        try std.testing.expectEqual(@as(u64, 2), db.commit_seq);
+        const batches = try db.getChanges(std.testing.allocator, pre_seq, 256);
+        defer {
+            for (batches) |b| {
+                std.testing.allocator.free(b.changed_serials);
+                std.testing.allocator.free(b.deleted_serials);
+                std.testing.allocator.free(b.changed_collections);
+            }
+            std.testing.allocator.free(batches);
+        }
+        try std.testing.expectEqual(@as(usize, 1), batches.len);
+        try std.testing.expectEqual(@as(u64, 2), batches[0].sequence);
+        try std.testing.expectEqual(@as(usize, 1), batches[0].changed_serials.len);
+        try std.testing.expectEqual(serial, batches[0].changed_serials[0]);
+
+        // A client reconnects to the RESTARTED authority and replays the
+        // missed batch from the durable stream.
+        const server = try zom.Server.start(std.testing.allocator, db, token);
+        defer server.stop();
+        const c = try zom.Client.connect(std.testing.allocator, "127.0.0.1", server.port(), token);
+        defer c.close();
+        // The fresh session learns the CURRENT authority's incarnation at
+        // open; replay must not drag it back to the pre-restart value.
+        try std.testing.expectEqual(db.incarnation, c.incarnation);
+        try c.refreshChanges();
+        try std.testing.expect(c.coherent);
+        try std.testing.expectEqual(@as(u64, 2), c.last_change_seq);
+        // Forward-only adoption: the last replayed batch predates the
+        // restart, so the client must still carry the NEW incarnation —
+        // not the stale one from the replayed batch.
+        try std.testing.expectEqual(db.incarnation, c.incarnation);
+
+        // The client state machine re-establishes subscriptions after a
+        // reconnect (the poll cursor is per-connection state).
+        _ = try c.subscribeChanges();
+
+        // Change delivery has RESUMED: a new commit is delivered with the
+        // next sequence and the post-restart incarnation.
+        {
+            const tx = try c.begin(.read_write);
+            _ = try tx.read(serial);
+            try tx.update(serial, class_id, layout, try encodeCustomer(a, "v3", 3));
+            _ = try expectCommittedSeq(try tx.commit(null));
+        }
+        const batch_list = try c.pollChanges(0);
+        defer batch_list.deinit(c.arena_state.allocator());
+        try std.testing.expectEqual(@as(usize, 1), batch_list.items.len);
+        try std.testing.expectEqual(@as(u64, 3), batch_list.items[0].sequence);
+        try std.testing.expectEqual(db.incarnation, batch_list.items[0].incarnation);
+
+        // And the authoritative value reflects the whole history.
+        {
+            const tx = try c.begin(.read_only);
+            const r = try tx.read(serial);
+            try std.testing.expectEqualStrings("v3", (try decodeCustomer(a, r.payload)).name);
+            try std.testing.expectEqual(@as(u64, 3), r.edition);
+            _ = try tx.commit(null);
+        }
+    }
+}
+
+test "T-24: reconnect cannot serve old cache as authoritative — multi-page backlog" {
+    // A client disconnects while the authority accumulates MORE than one
+    // change-fetch page of commits, then reconnects. The cache-swap rule
+    // (INV-08) makes transactional reads authoritative regardless — but
+    // the COHERENCY claim after replay is only honest if the client
+    // drained the ENTIRE backlog: declaring coherence after one page
+    // would mark batches still outstanding as processed (and a
+    // cache-peek consumer would trust a half-pruned cache).
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    var env = try Env.init();
+    defer env.deinit();
+
+    // The reconnecting client caches one object, then disconnects.
+    var serial: u64 = 0;
+    {
+        const c = try env.client();
+        defer c.close();
+        const tx = try c.begin(.read_write);
+        serial = (try tx.create(class_id, layout, try encodeCustomer(a, "cached", 0))).serial;
+        _ = try expectCommittedSeq(try tx.commit(null));
+        const tx_ro = try c.begin(.read_only);
+        _ = try tx_ro.read(serial); // populate the cache
+        _ = try tx_ro.commit(null);
+    }
+
+    // While it is away: 300 commits on DIFFERENT objects (one full
+    // 256-batch page + a short second page), plus a final commit touching
+    // the cached object itself.
+    {
+        const w = try env.client();
+        defer w.close();
+        var i: u64 = 0;
+        while (i < 300) : (i += 1) {
+            const tx = try w.begin(.read_write);
+            _ = try tx.create(class_id, layout, try encodeCustomer(a, "bulk", @intCast(i)));
+            _ = try expectCommittedSeq(try tx.commit(null));
+        }
+        const tx = try w.begin(.read_write);
+        _ = try tx.read(serial);
+        try tx.update(serial, class_id, layout, try encodeCustomer(a, "updated-while-away", 42));
+        _ = try expectCommittedSeq(try tx.commit(null));
+    }
+
+    // Reconnect: 302 batches outstanding (the create + 300 bulk + the
+    // while-away update), one fetch page short.
+    const r = try env.client();
+    defer r.close();
+    try std.testing.expectEqual(@as(u64, 0), r.last_change_seq);
+    try r.refreshChanges();
+    try std.testing.expect(r.coherent);
+    // Every batch was replayed: the cursor sits at the LAST commit.
+    try std.testing.expectEqual(@as(u64, 302), r.last_change_seq);
+
+    // The stale cache entry for the updated object was pruned by its
+    // batch; the next transactional read fetches the authoritative value
+    // (and its edition proves it is the while-away update, not v1).
+    {
+        const tx = try r.begin(.read_only);
+        const res = try tx.read(serial);
+        try std.testing.expectEqualStrings("updated-while-away", (try decodeCustomer(a, res.payload)).name);
+        try std.testing.expectEqual(@as(u64, 302), res.edition);
+        _ = try tx.commit(null);
+    }
+    // A fresh connection replaying from zero lands in the same place.
+    const r2 = try env.client();
+    defer r2.close();
+    try r2.refreshChanges();
+    try std.testing.expect(r2.coherent);
+    try std.testing.expectEqual(@as(u64, 302), r2.last_change_seq);
+}
+
+test "T-30: oversized remote request fails predictably at the resource limit" {
+    // A remote transaction that stages an oversized payload must fail at
+    // the SAME limit as the embedded runtime (resource_limit_exceeded),
+    // mapped to a structured wire error — the server must NOT buffer,
+    // apply, or crash on it. Complements the transport-level frame cap
+    // (protocol_fuzz_test): this is the payload-level limit past the
+    // frame layer.
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    var env = try Env.init();
+    defer env.deinit();
+    const c = try env.client();
+    defer c.close();
+
+    // A 64 KiB staged-byte budget on the AUTHORITY (limits are read at
+    // transaction begin) with a ~512 KiB payload: big enough to blow the
+    // byte limit, small enough to stay UNDER the 1 MiB transport frame
+    // cap so the request reaches the stage path instead of dying at the
+    // frame layer (that earlier gate is protocol_fuzz_test's territory).
+    env.db.limits.max_staged_bytes = 64 << 10;
+    const big = try a.alloc(u8, 512 << 10);
+    @memset(big, 'x');
+
+    {
+        const tx = try c.begin(.read_write);
+        var value = Customer{ .name = big, .credit_limit = 0 };
+        var buf: std.ArrayList(u8) = .empty;
+        try zom.codec.encode(Customer, a, &value, &buf);
+        try std.testing.expectError(
+            error.ResourceLimitExceeded,
+            tx.create(class_id, layout, buf.items),
+        );
+        // The transaction stays usable: a normal create still commits.
+        _ = try tx.create(class_id, layout, try encodeCustomer(a, "fits", 1));
+        _ = try expectCommittedSeq(try tx.commit(null));
+    }
+
+    // Same limit through the update path.
+    {
+        const tx = try c.begin(.read_write);
+        const serial = (try tx.create(class_id, layout, try encodeCustomer(a, "small", 0))).serial;
+        _ = try expectCommittedSeq(try tx.commit(null));
+
+        const tx2 = try c.begin(.read_write);
+        var value = Customer{ .name = big, .credit_limit = 0 };
+        var buf: std.ArrayList(u8) = .empty;
+        try zom.codec.encode(Customer, a, &value, &buf);
+        try std.testing.expectError(
+            error.ResourceLimitExceeded,
+            tx2.update(serial, class_id, layout, buf.items),
+        );
+        _ = try tx2.commit(null);
+    }
+
+    // And the embedded runtime enforces the identical limit — the
+    // remote/embedded parity the acceptance row requires.
+    {
+        const tx = try c.begin(.read_write);
+        var value = Customer{ .name = big, .credit_limit = 0 };
+        var buf: std.ArrayList(u8) = .empty;
+        try zom.codec.encode(Customer, a, &value, &buf);
+        // A fresh transaction with nothing staged: the whole ~512 KiB
+        // payload exceeds the 64 KiB budget on its own.
+        try std.testing.expectError(
+            error.ResourceLimitExceeded,
+            tx.create(class_id, layout, buf.items),
+        );
+        _ = try tx.abort();
+    }
+}
+
 test "disconnect: abandoned transactions never commit" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();

@@ -25,27 +25,51 @@ pub fn applyLocalCommit(cl: *Client, txn_id: u64, seq: u64) void {
     if (seq > cl.last_change_seq) cl.last_change_seq = seq;
 }
 
+/// Replay page size for `refreshChanges` (kept in lockstep with the page
+/// `getChanges` requests from the authority).
+const change_page: u32 = 256;
+
 /// Replay the ordered change stream after `last_change_seq`, prune the
 /// cache, and detect gaps/incarnation changes (client state machine:
 /// Coherent -> GapDetected -> Synchronising -> Coherent).
 pub fn refreshChanges(cl: *Client) !void {
-    const batches = try getChanges(cl, cl.last_change_seq);
-    defer batches.deinit(cl.arena_state.allocator());
     cl.coherent = false; // GapDetected -> Synchronising
-    for (batches.items) |b| {
-        const gap = (cl.last_change_seq != 0 and b.sequence != cl.last_change_seq + 1) or
-            (cl.last_change_seq == 0 and b.sequence > 1);
-        const incarnation_changed = b.incarnation != cl.incarnation;
-        if (gap or incarnation_changed) {
-            // Missed invalidations cannot be reconstructed: drop the
-            // whole cache (mark untrusted) and resynchronise from
-            // authoritative validation.
-            cl.cache.clearRetainingCapacity();
-            cl.incarnation = b.incarnation;
+    // Page through the backlog until the stream is exhausted: a FULL page
+    // may have a successor, and declaring coherence with missed batches
+    // outstanding is exactly the T-24 failure (a reconnecting client
+    // trusting a stale cache as authoritative). A short page means we
+    // are caught up.
+    var pages: usize = 0;
+    while (true) {
+        pages += 1;
+        // Bounded: a stream that never exhausts is a protocol failure,
+        // not a reason to spin forever.
+        if (pages > 4096) return error.ProtocolMismatch;
+        const batches = try getChanges(cl, cl.last_change_seq);
+        defer batches.deinit(cl.arena_state.allocator());
+        for (batches.items) |b| {
+            const gap = (cl.last_change_seq != 0 and b.sequence != cl.last_change_seq + 1) or
+                (cl.last_change_seq == 0 and b.sequence > 1);
+            const incarnation_changed = b.incarnation != cl.incarnation;
+            if (gap or incarnation_changed) {
+                // Missed invalidations cannot be reconstructed: drop the
+                // whole cache (mark untrusted) and resynchronise from
+                // authoritative validation.
+                cl.cache.clearRetainingCapacity();
+                // Adopt a changed incarnation FORWARD-ONLY: batches
+                // replayed from BEFORE an authority restart carry the old
+                // incarnation (each open bumps it), and adopting that
+                // would make every later request header carry a stale
+                // value the server rejects (protocol_mismatch). The
+                // current authority's incarnation is by definition the
+                // newest this stream can describe.
+                if (b.incarnation > cl.incarnation) cl.incarnation = b.incarnation;
+            }
+            cl.last_change_seq = b.sequence;
+            for (b.changed_serials) |s| _ = cl.cache.remove(s);
+            for (b.deleted_serials) |s| _ = cl.cache.remove(s);
         }
-        cl.last_change_seq = b.sequence;
-        for (b.changed_serials) |s| _ = cl.cache.remove(s);
-        for (b.deleted_serials) |s| _ = cl.cache.remove(s);
+        if (batches.items.len < change_page) break;
     }
     cl.coherent = true; // Coherent again (cache trusted as of last seq)
 }
@@ -108,7 +132,7 @@ pub fn getChanges(cl: *Client, since: u64) !ChangeBatchList {
     const a = cl.arena_state.allocator();
     var enc = protocol.Encoder.init();
     try enc.u64v(a, since);
-    try enc.u32v(a, 256);
+    try enc.u32v(a, change_page);
     const body = try cl.request(.get_changes, enc.buf.items);
     var dec = protocol.Decoder.init(body);
     const count = try dec.u32v();
