@@ -335,6 +335,82 @@ test "T-21 events are digest inputs: same key with different events is rejected"
     }
 }
 
+// Wire parity for the events mutation class: the remote commit path
+// inherits the has_writes classifier (events-only transaction must
+// persist, not route to validateOnly), the digest (retry with a
+// different event stream is DuplicateRequestKey, exact retry replays
+// idempotently without double-writing), and the staged-slice dupes
+// (topic/payload arrive from the connection frame arena). Pinned by
+// tests/p2_notifications_test.zig embedded-side; this is the wire half.
+test "wire: events are first-class mutations through the remote commit path" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+
+    var env = try Env.init();
+    defer env.deinit();
+    const c = try env.client();
+    defer c.close();
+
+    const wire_client: [16]u8 = @splat(0xE8);
+    const wire_req: [16]u8 = @splat(0x0A);
+
+    // Events-only transaction over the wire commits and persists the
+    // outbox row (has_writes must count tx.events on the remote path).
+    // Keyed, so the retries below exercise the digest on the wire.
+    {
+        const tx = try c.begin(.read_write);
+        try tx.emitEvent("wire-solo", "payload-w1");
+        _ = try expectCommittedSeq(try tx.commit(.{
+            .client_id = wire_client,
+            .request_id = wire_req,
+        }));
+        const events = try env.db.readOutbox(std.testing.allocator, null, 0, 16);
+        defer env.db.freeOutboxEvents(std.testing.allocator, events);
+        try std.testing.expectEqual(@as(usize, 1), events.len);
+        try std.testing.expectEqualStrings("wire-solo", events[0].topic);
+        try std.testing.expectEqualStrings("payload-w1", events[0].payload);
+    }
+    {
+        // Same key, different event stream: DuplicateRequestKey — the
+        // digest covers events on the remote path too.
+        const tx = try c.begin(.read_write);
+        try tx.emitEvent("wire-solo", "payload-w2");
+        try std.testing.expectError(error.DuplicateRequestKey, tx.commit(.{
+            .client_id = wire_client,
+            .request_id = wire_req,
+        }));
+    }
+    {
+        // Exact retry: replays the recorded outcome idempotently —
+        // still one outbox row, no double-write.
+        const tx = try c.begin(.read_write);
+        try tx.emitEvent("wire-solo", "payload-w1");
+        const seq = try expectCommittedSeq(try tx.commit(.{
+            .client_id = wire_client,
+            .request_id = wire_req,
+        }));
+        try std.testing.expectEqual(@as(u64, 1), seq);
+        const events = try env.db.readOutbox(std.testing.allocator, null, 0, 16);
+        defer env.db.freeOutboxEvents(std.testing.allocator, events);
+        try std.testing.expectEqual(@as(usize, 1), events.len);
+    }
+    {
+        // Events alongside an object write in one wire transaction:
+        // the staged frame-arena slices survive to durable rows, and
+        // the event lands in the SAME commit as the object.
+        const tx = try c.begin(.read_write);
+        _ = try tx.create(class_id, layout, try encodeCustomer(arena_state.allocator(), "evt", 5));
+        try tx.emitEvent("wire-mixed", "payload-w3");
+        _ = try expectCommittedSeq(try tx.commit(null));
+        const events = try env.db.readOutbox(std.testing.allocator, null, 1, 16);
+        defer env.db.freeOutboxEvents(std.testing.allocator, events);
+        try std.testing.expectEqual(@as(usize, 1), events.len);
+        try std.testing.expectEqualStrings("wire-mixed", events[0].topic);
+        try std.testing.expectEqualStrings("payload-w3", events[0].payload);
+        try std.testing.expectEqual(@as(u64, 2), events[0].commit_sequence);
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Remote: batched reads, wire statistics, registered server execution
 // ---------------------------------------------------------------------------
