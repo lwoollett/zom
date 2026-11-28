@@ -542,6 +542,123 @@ test "cascade is atomic: a mid-cascade failure leaves nothing deleted" {
     }
 }
 
+// ---------------------------------------------------------------------------
+// T-26: fail allocation during relationship planning
+// ---------------------------------------------------------------------------
+
+test "T-26 fault during planning: nullify staged state rolls back cleanly" {
+    var tdb = try TestDb.init();
+    defer tdb.deinit();
+
+    const db = try tdb.open();
+    defer db.close();
+    var session = db.session();
+    defer session.deinit();
+
+    var asm_oid: zom.Oid = undefined;
+    var o1_oid: zom.Oid = undefined;
+    var o2_oid: zom.Oid = undefined;
+    {
+        var tx = try session.begin(.read_write);
+        defer tx.deinit();
+        const assembly = try tx.create(Customer, .{ .name = "Assembly", .credit_limit = 0 });
+        const o1 = try tx.create(Order, .{ .order_number = 1, .amount = 1, .customer = assembly });
+        const o2 = try tx.create(Order, .{ .order_number = 2, .amount = 1, .customer = assembly });
+        asm_oid = assembly.oid;
+        o1_oid = o1.oid;
+        o2_oid = o2.oid;
+        _ = try expectCommitted(try tx.commit());
+    }
+    {
+        // The fault fires INSIDE planDeletions, after the first nullify
+        // has already staged an updated payload for o1 — a class of
+        // failure no existing fault point reaches (they all fire after
+        // planning completes). The commit's errdefer must roll the
+        // whole storage transaction back: neither the delete nor the
+        // staged nullification may survive.
+        db.fault_point = .during_plan;
+        var tx = try session.begin(.read_write);
+        defer tx.deinit();
+        try tx.delete(Ref(Customer).fromOid(asm_oid));
+        try std.testing.expectError(error.InjectedFault, tx.commit());
+        db.fault_point = .none;
+    }
+    {
+        // Durable state unchanged: owner alive, both orders still
+        // reference it (the staged nullify of o1 was discarded with the
+        // transaction).
+        var tx = try session.begin(.read_only);
+        defer tx.deinit();
+        try std.testing.expectEqualStrings("Assembly", try tx.get(Ref(Customer).fromOid(asm_oid), .name));
+        try std.testing.expectEqual(@as(u64, 2), try tx.inverseCount(Ref(Customer).fromOid(asm_oid), Order, .customer));
+        _ = try tx.commit();
+        var report = try db.certify(std.testing.allocator);
+        defer report.deinit();
+        try std.testing.expect(report.ok());
+    }
+    {
+        // A fresh transaction after the fault commits normally: the
+        // fault consumed itself (takeFault resets to .none), so the
+        // nullify runs to completion and the orders survive cleared.
+        var tx = try session.begin(.read_write);
+        defer tx.deinit();
+        try tx.delete(Ref(Customer).fromOid(asm_oid));
+        _ = try expectCommitted(try tx.commit());
+    }
+    {
+        var tx = try session.begin(.read_only);
+        defer tx.deinit();
+        // Owner gone; orders survive with the reference nulled.
+        try std.testing.expectEqual(@as(u64, 2), try tx.allInstancesCount(Order));
+        _ = try tx.commit();
+    }
+}
+
+test "T-26 fault during planning: cascade expansion rolls back cleanly" {
+    var tdb = try TestDb.init();
+    defer tdb.deinit();
+
+    const db = try tdb.open();
+    defer db.close();
+    var session = db.session();
+    defer session.deinit();
+
+    var asm_oid: zom.Oid = undefined;
+    var p1_oid: zom.Oid = undefined;
+    var p2_oid: zom.Oid = undefined;
+    {
+        var tx = try session.begin(.read_write);
+        defer tx.deinit();
+        const assembly = try tx.create(Customer, .{ .name = "Root", .credit_limit = 0 });
+        const p1 = try tx.create(Part, .{ .label = "p1", .assembly = assembly });
+        const p2 = try tx.create(Part, .{ .label = "p2", .assembly = assembly });
+        asm_oid = assembly.oid;
+        p1_oid = p1.oid;
+        p2_oid = p2.oid;
+        _ = try expectCommitted(try tx.commit());
+    }
+    {
+        // The fault fires after the FIRST cascade expansion staged its
+        // deletion; the second part is never even planned.
+        db.fault_point = .during_plan;
+        var tx = try session.begin(.read_write);
+        defer tx.deinit();
+        try tx.delete(Ref(Customer).fromOid(asm_oid));
+        try std.testing.expectError(error.InjectedFault, tx.commit());
+        db.fault_point = .none;
+    }
+    {
+        var tx = try session.begin(.read_only);
+        defer tx.deinit();
+        try std.testing.expectEqualStrings("Root", try tx.get(Ref(Customer).fromOid(asm_oid), .name));
+        try std.testing.expectEqualStrings("p1", try tx.get(Ref(Part).fromOid(p1_oid), .label));
+        try std.testing.expectEqualStrings("p2", try tx.get(Ref(Part).fromOid(p2_oid), .label));
+        _ = try tx.commit();
+        var report = try db.certify(std.testing.allocator);
+        defer report.deinit();
+        try std.testing.expect(report.ok());
+    }
+}
 test "cascade refuses frozen children; authority thaw unlocks (zom_issues #10)" {
     var tdb = try TestDb.init();
     defer tdb.deinit();
