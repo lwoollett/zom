@@ -948,3 +948,72 @@ Next cycle:
 - Orb emulator still absent — option B beyond runner-only scm work
   remains gated.
 
+### 2026-11-28 — cycle: wire parity for events-as-mutations (commit 5734409, pushed)
+
+Done (option A — the exact follow-up flagged last cycle: verify the
+remote commit path inherits the has_writes + digest fixes):
+
+- New test in tests/p2_notifications_test.zig: "wire: events are
+  first-class mutations through the remote commit path". Four windows
+  through RemoteTxn, no src changes needed:
+  1. Events-only transaction over the wire commits and persists its
+     outbox row — the has_writes classifier counts tx.events on the
+     remote path too (validateOnly misclassification would apply
+     nothing).
+  2. Retry with the same request key but a different event stream is
+     DuplicateRequestKey — computeDigest covers events on the wire.
+  3. The exact retry replays the recorded outcome idempotently
+     (commit_sequence 1) with no double-write (still one row).
+  4. A mixed object+event transaction lands the event in the SAME
+     commit as the object; the topic/payload staged from the
+     connection frame arena survive to durable rows (dispatch dupes
+     through Transaction.emitEvent — audited, no post-free reads).
+- RED verified honestly against 3280948^ (`git checkout 3280948^ --
+  src/`, run, restore): the events-only wire commit fails without the
+  fix. Note for stash-less cycles: the fix was already committed, so
+  `git stash push src/` has nothing to grab — checking out the parent
+  commit's src/ is the equivalent loop, and `git checkout HEAD -- src/`
+  restores.
+
+Verified: `zig build test` Debug 22/22 steps exit 0 (230/230 in the
+all.zig ReleaseSafe binary, run directly); ReleaseSafe exit 0; `zig
+build run` embedded demo OK; `zig build examples` OK. Pushed to origin
+(5734409).
+
+Learned:
+- **Transient ReleaseSafe flake, new sighting:** the FIRST ReleaseSafe
+  run reported `failed command: .../scm_interp_test/test
+  --seed=0x45155d49`; re-running that exact binary on that exact seed
+  passed 230/230 three times, and the second full-suite run was green.
+  This is the first sighting of the class the auction_test 0xb0b5ccf3
+  note describes — cross-binary concurrency (multiple test binaries
+  binding ports / hitting the same cache dir simultaneously) is the
+  likely shape. Convention going forward: a lone `failed command` for a
+  binary that passes standalone on the same seed is a FLAKE — rerun the
+  binary directly before debugging.
+- The request-key wire retry needs EVERY commit in the retry chain
+  keyed with the same key — the first draft committed the original
+  transaction with `commit(null)` and the retry with a key, which is
+  not a retry of anything (the embedded T-21 test got this right; copy
+  its shape).
+- readOutbox `since` counts outbox POSITIONS (one row per event), while
+  `commit_sequence` counts COMMITS (one per commit, many events) — the
+  mixed-window assertions mix both: since=1 after 2 commits (rows 1,2),
+  commit_sequence 2 on the second. Draw the two ladders separately
+  before asserting.
+- Leftover binaries in .zig-cache/o from RED-verification checkouts
+  keep failing forever — when hunting the current binary by `strings |
+  grep`, check the mtime too (or loop ALL matches and read the newest).
+
+Next cycle:
+- The wire-events item is closed; no flagged runtime work remains.
+  Biggest open item is spec.md v0.1 drift (predates protocol v6,
+  dynamic-class membership ops, scm runner, subscription targets,
+  events-as-mutations) — a deliberate reconciliation pass, worth doing
+  in one sitting rather than piecemeal cron edits.
+- The auction_test seed-0xb0b5ccf3 flake + the new scm_interp ReleaseSafe
+  flake suggest one shared root cause if they recur: chase WHICH
+  resource collides (ports? .zig-cache tmp DBs?) before chasing seeds.
+- Orb emulator still absent — option B beyond runner-only scm work
+  remains gated.
+
