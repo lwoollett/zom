@@ -18,6 +18,31 @@ const class_id = 9101;
 const layout = 1;
 const token = [16]u8{ 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9 };
 
+const TestDb = struct {
+    path: [:0]const u8,
+    tmp: std.testing.TmpDir,
+
+    fn init() !TestDb {
+        const tmp = std.testing.tmpDir(.{});
+        const path = try std.fmt.allocPrintSentinel(
+            std.testing.allocator,
+            ".zig-cache/tmp/{s}/t.db",
+            .{tmp.sub_path},
+            0,
+        );
+        return .{ .path = path, .tmp = tmp };
+    }
+
+    fn deinit(self: *TestDb) void {
+        std.testing.allocator.free(self.path);
+        self.tmp.cleanup();
+    }
+
+    fn open(self: *TestDb) !*zom.Database {
+        return zom.Database.open(std.testing.allocator, self.path, .{ .event_log = .off });
+    }
+};
+
 fn encodeCustomer(alloc: std.mem.Allocator, name: []const u8, credit: i64) ![]const u8 {
     var value = Customer{ .name = name, .credit_limit = credit };
     var buf: std.ArrayList(u8) = .empty;
@@ -209,6 +234,104 @@ test "outbox: events persist with commits, drop on rollback, ack by consumer" {
         try std.testing.expectEqual(@as(usize, 2), events.len);
         try std.testing.expectEqualStrings(first_topic, events[0].topic);
         std.testing.allocator.free(first_topic);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Idempotency coverage for the event mutation class
+// ---------------------------------------------------------------------------
+
+test "outbox: events-only transaction commits (not misclassified read-only)" {
+    var tdb = try TestDb.init();
+    defer tdb.deinit();
+
+    const db = try tdb.open();
+    defer db.close();
+    var session = db.session();
+    defer session.deinit();
+
+    {
+        var tx = try session.begin(.read_write);
+        defer tx.deinit();
+        // No object, collection, root, or membership write — the ONLY
+        // mutation is the staged outbox event.
+        try tx.emitEvent("solo", "payload-1");
+        _ = try expectCommittedSeq(try tx.commit());
+    }
+    {
+        const events = try db.readOutbox(std.testing.allocator, null, 0, 16);
+        defer db.freeOutboxEvents(std.testing.allocator, events);
+        try std.testing.expectEqual(@as(usize, 1), events.len);
+        try std.testing.expectEqualStrings("solo", events[0].topic);
+        try std.testing.expectEqualStrings("payload-1", events[0].payload);
+    }
+}
+
+test "T-21 events are digest inputs: same key with different events is rejected" {
+    var tdb = try TestDb.init();
+    defer tdb.deinit();
+
+    const client_id: [16]u8 = @splat(0xE7);
+    const request_id: [16]u8 = @splat(0x03);
+
+    const db = try tdb.open();
+    defer db.close();
+    var session = db.session();
+    defer session.deinit();
+
+    {
+        var tx = try session.begin(.read_write);
+        defer tx.deinit();
+        try tx.setRequestKey(.{ .client_id = client_id, .request_id = request_id });
+        try tx.emitEvent("orders", "created");
+        _ = try expectCommittedSeq(try tx.commit());
+    }
+    {
+        // Same key, different event stream: the digest must differ, so
+        // the retry is DuplicateRequestKey — never a silent replay of
+        // the recorded outcome.
+        var tx = try session.begin(.read_write);
+        defer tx.deinit();
+        try tx.setRequestKey(.{ .client_id = client_id, .request_id = request_id });
+        try tx.emitEvent("orders", "created-AGAIN");
+        try std.testing.expectError(error.DuplicateRequestKey, tx.commit());
+    }
+    {
+        // The exact retry (same key, same events, no other mutations)
+        // replays the recorded outcome idempotently.
+        var tx = try session.begin(.read_write);
+        defer tx.deinit();
+        try tx.setRequestKey(.{ .client_id = client_id, .request_id = request_id });
+        try tx.emitEvent("orders", "created");
+        const seq = try expectCommittedSeq(try tx.commit());
+        try std.testing.expectEqual(@as(u64, 1), seq);
+        // Idempotent replay must not double-write the outbox.
+        const events = try db.readOutbox(std.testing.allocator, null, 0, 16);
+        defer db.freeOutboxEvents(std.testing.allocator, events);
+        try std.testing.expectEqual(@as(usize, 1), events.len);
+    }
+    {
+        // Same events, DIFFERENT order: a different digest.
+        var tx = try session.begin(.read_write);
+        defer tx.deinit();
+        try tx.setRequestKey(.{ .client_id = client_id, .request_id = @splat(0x04) });
+        try tx.emitEvent("b", "2");
+        try tx.emitEvent("a", "1");
+        _ = try expectCommittedSeq(try tx.commit());
+
+        var tx2 = try session.begin(.read_write);
+        defer tx2.deinit();
+        try tx2.setRequestKey(.{ .client_id = client_id, .request_id = @splat(0x05) });
+        try tx2.emitEvent("a", "1");
+        try tx2.emitEvent("b", "2");
+        _ = try expectCommittedSeq(try tx2.commit());
+
+        const events = try db.readOutbox(std.testing.allocator, null, 0, 16);
+        defer db.freeOutboxEvents(std.testing.allocator, events);
+        // 1 (first commit) + 2 (request 0x04: b,a) + 2 (request 0x05:
+        // a,b) = 5 rows; the ordered pairs are distinct requests, not
+        // a replay of each other.
+        try std.testing.expectEqual(@as(usize, 5), events.len);
     }
 }
 

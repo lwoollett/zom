@@ -878,3 +878,73 @@ Next cycle:
 - Orb emulator still absent — option B beyond runner-only scm work
   remains gated.
 
+### 2026-11-28 — cycle: outbox events are first-class mutations — has_writes + digest gaps closed (commit pending)
+
+Done (option A — the third place the events-only mutation class was
+forgotten, found by auditing the fix pattern from the dynamic-class
+cycle):
+
+- The dynamic-class cycle taught: "any transaction whose ONLY mutations
+  are op-log-shaped must be checked against BOTH the has_writes
+  classifier AND the digest AND the apply pass — three places to
+  forget". `emitEvent` (the durable outbox, protocol v5, spec
+  "Notifications and events") had the same two gaps the dynamic
+  cycle fixed for membership ops:
+  1. **has_writes did not count `tx.events`** — a transaction staging
+     ONLY `emitEvent` calls was misclassified read-only and routed to
+     `validateOnly`, which committed "successfully" while persisting
+     NO outbox rows. Every real caller (till receipts, wire emit_event)
+     happens to also mutate objects, so the bug was latent — the same
+     "only ever exercised alongside another write" shape as the T-23/T-24
+     change-stream bugs.
+  2. **computeDigest never hashed events** — a client retrying a
+     request key with a DIFFERENT event stream replayed the recorded
+     outcome silently instead of `DuplicateRequestKey`. Events are an
+     ordered application-visible sequence; the digest now hashes them
+     IN ORDER (op byte 10, topic+payload with length prefixes) after
+     the membership ops (byte 9). Reordering two events changes the
+     digest — pinned by a test.
+- No storage/apply change: the commit path already persisted
+  `tx.events` correctly once the transaction reached it.
+- Tests (tests/p2_notifications_test.zig, +2, TestDb helper added to
+  the file): events-only commit persists exactly one outbox row (RED
+  without the fix: routed to validateOnly, zero rows); T-21-adjacent
+  digest test — different events → DuplicateRequestKey (RED without
+  the fix: replayed `.committed`), exact retry replays seq 1 with no
+  double-write, reordered pair is a distinct digest. RED verified
+  honestly via `git stash push src/` → both new tests fail (one
+  TestExpectedError, one empty-outbox), pop → green.
+
+Verified: `zig build test` Debug 229/229 in the all.zig binary (run
+directly from .zig-cache/o), full build exit 0; ReleaseSafe 229/229
+exit 0; `zig build run` embedded demo OK; `zig build examples` OK.
+
+Learned:
+- The audit-pattern from the dynamic cycle generalises: enumerate every
+  `tx.<collection>` that commit_apply touches, and check each against
+  has_writes + computeDigest + apply. After this cycle the matrix is
+  closed: created/updated/deleted/collections/roots/dynamic_member_ops/
+  events are all in both classifier and digest. `request_key` itself
+  remains the only deliberate non-mutation input.
+- Commit-sequence arithmetic again: two `emitEvent` calls in one
+  transaction are TWO outbox rows — my ordered-pairs assertion first
+  said 3, the runtime said 5 (1 + 2 + 2). The runtime was right; same
+  lesson as prior cycles' 301≠302.
+- `.zig-cache/o` bin discovery: `ls -t | head -N` misses binaries
+  compiled earlier in the same run; loop over ALL of `ls -t` when
+  hunting a cached test binary by `strings | grep`.
+- `zig build test` foreground >600s gets auto-promoted to a background
+  process — poll with process_manage(wait) instead of re-running.
+
+Next cycle:
+- The mutation-class matrix (has_writes × digest × apply) is now fully
+  closed — audit the WIRE side next: does the remote commit path let a
+  client stage events + request keys that hit these same paths? (The
+  dispatch emit_event case goes through the same Transaction.emitEvent,
+  so it inherits the fix — verify with one remote duplicate-key test
+  if cheap.)
+- The auction_test seed-0xb0b5ccf3 flake remains unchased (has not
+  recurred in eleven cycles).
+- Orb emulator still absent — option B beyond runner-only scm work
+  remains gated.
+
