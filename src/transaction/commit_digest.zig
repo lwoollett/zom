@@ -151,6 +151,20 @@ pub fn computeDigest(tx: *Transaction) Error![32]u8 {
         hasher.update(&[1]u8{@intFromBool(op.remove)});
     }
 
+    // Durable outbox events: hashed in ORDER (events are an ordered
+    // application-visible sequence — reordering or dropping an event
+    // must not replay as the same request). Op byte 10 distinguishes
+    // the class from objects/collections/roots/membership ops.
+    for (tx.events.items) |e| {
+        var eh: [1 + 4 + 4]u8 = undefined;
+        eh[0] = 10;
+        std.mem.writeInt(u32, eh[1..5], @intCast(e.topic.len), .little);
+        std.mem.writeInt(u32, eh[5..9], @intCast(e.payload.len), .little);
+        hasher.update(&eh);
+        hasher.update(e.topic);
+        hasher.update(e.payload);
+    }
+
     var out: [32]u8 = undefined;
     hasher.final(&out);
     return out;
