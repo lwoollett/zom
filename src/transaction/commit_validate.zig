@@ -18,6 +18,7 @@ const registry_mod = @import("../model/registry.zig");
 const types = @import("types.zig");
 const Transaction = @import("transaction.zig").Transaction;
 const staging = @import("staging.zig");
+const commit = @import("commit.zig");
 
 const Error = types.Error;
 const Conflict = types.Conflict;
@@ -174,6 +175,12 @@ pub fn planDeletions(tx: *Transaction) Error!void {
                         try tx.deleted.put(a, r.from, {});
                         try queue.append(a, r.from);
                         tx.db.event_log.log("cascade_delete", "parent={d} child={d}", .{ d, r.from });
+                        // Fault injection (T-26): fail after the cascade
+                        // expansion staged its deletions; the enclosing
+                        // commit's errdefer must roll the whole plan back.
+                        if (tx.db.takeFault(.during_plan)) {
+                            return commit.injectedFault(tx);
+                        }
                     }
                 },
             }
@@ -220,6 +227,12 @@ pub fn nullIncomingEdge(tx: *Transaction, from_serial: u64, to_serial: u64) Erro
             .flags = r.flags,
         });
         tx.db.event_log.log("nullify_reference", "referrer={d} target={d}", .{ from_serial, to_serial });
+        // Fault injection: fail AFTER a nullify has staged state — the
+        // enclosing commit's errdefer must roll the whole plan back
+        // cleanly (spec T-26: fail allocation during planning).
+        if (tx.db.takeFault(.during_plan)) {
+            return commit.injectedFault(tx);
+        }
         return;
     }
 }

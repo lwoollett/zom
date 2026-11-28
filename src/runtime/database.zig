@@ -88,6 +88,10 @@ pub const FaultPoint = enum {
     before_apply,
     /// Fail after the first mutation is applied (partial apply test).
     during_apply,
+    /// Fail mid-relationship-planning: at least one policy action
+    /// (nullify or cascade expansion) has already staged transaction
+    /// state when the failure fires (spec T-26).
+    during_plan,
     /// Fail after everything is staged in the storage txn, before COMMIT.
     before_backend_commit,
     /// Fail after the durable COMMIT, before the result is returned.
