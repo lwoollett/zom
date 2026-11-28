@@ -819,3 +819,62 @@ Next cycle:
 - Orb emulator still absent — option B beyond runner-only scm work
   remains gated.
 
+### 2026-11-28 — cycle: T-26 planner fault injection — the last uncovered fault window (commit 274008b, pushed)
+
+Done (option A — spec acceptance T-26 "fail allocation during
+relationship planning → clean abort, no leaked partial durable state"):
+
+- Survey of the T-01..T-34 acceptance band found T-26 named but only
+  HALF-covered: the existing `.during_apply` fault test exercises
+  "fail during apply", but `planDeletions` (the relationship planner)
+  runs BEFORE every existing fault point (`before_apply`,
+  `during_apply`, `before_backend_commit`, `after_backend_commit`) —
+  a failure mid-planning, after a policy action has already staged
+  transaction state, was reachable by no test.
+- New `.during_plan` FaultPoint, firing at two sites inside
+  planDeletions: after `nullIncomingEdge` stages a nullified payload,
+  and after a cascade expansion stages its deletion
+  (src/transaction/commit_validate.zig). It routes through the same
+  `injectedFault` helper (event log + tx.abort + InjectedFault); the
+  commit's `errdefer`/`durable_committed` guard does the rollback —
+  no new rollback machinery was needed, the existing guard simply had
+  no test reaching it.
+- Tests (tests/relationships_test.zig, +2): a two-order nullify (fault
+  after the FIRST order's nullify staged — owner alive, both edges
+  intact, certifier green, retry commit then nullifies cleanly) and a
+  two-part cascade (fault after the FIRST expansion — nothing
+  deleted, certifier green). RED verified honestly: `git stash push
+  src/` fails to compile (the enum member is gone) — the compile
+  failure IS the red proof for an injection-point test; both tests
+  exercise state the old code never reached.
+
+Verified: `zig build test` Debug 22/22 steps exit 0; ReleaseSafe
+306/306 tests passed exit 0; `zig build run` embedded demo OK;
+`zig build examples` OK. Pushed to origin (274008b).
+
+Learned:
+- An injection-point test's honest RED is a compile error, not a
+  test failure: `git stash push src/` removes the enum member, and
+  the tests cannot compile without it. Stash-run-pop is still the
+  right loop — the red is the compile errors naming the missing
+  member, then green after pop (touch the sources after pop; the
+  cached-binary trap bit once more).
+- relationships_test's Order.customer has NO member_key — mkGet/
+  mkCount are compile errors on it (inverseCount is the plain
+  inverse count; allInstancesCount does class extents). Two compile
+  iterations burned re-learning this; the fixture classes differ
+  from p1_completion_test's identically-named Order, which DOES have
+  a member key.
+- `tx.get(...)` on a []const-u8 field can't be compared `== null` —
+  strings compare via expectEqualStrings, absence via count checks.
+
+Next cycle:
+- The T-01..T-34 band is now fully covered including all four fault
+  windows. If anything remains, it is spec-drift reconciliation:
+  spec.md v0.1 predates protocol v6, dynamic-class membership ops,
+  and the scm runner — a deliberate review pass, not cron work.
+- The auction_test seed-0xb0b5ccf3 flake remains unchased (has not
+  recurred in ten cycles).
+- Orb emulator still absent — option B beyond runner-only scm work
+  remains gated.
+
