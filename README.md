@@ -320,7 +320,7 @@ const result = try tx.read(serial);                   // + readBatch with editio
 try tx.commit(.{ .client_id = id, .request_id = rid, .request_seq = seq });
 ```
 
-- Token-authenticated TCP, protocol version 7 (wire handshake gates
+- Token-authenticated TCP, protocol version 8 (wire handshake gates
   compatibility, not the zom version string).
 - The client caches reads and validates them by edition certificate
   inside the server's transaction snapshot — stale caches never serve
@@ -336,8 +336,12 @@ try tx.commit(.{ .client_id = id, .request_id = rid, .request_seq = seq });
   the caller's transaction — the transaction is aborted if it tries),
   `max_input_bytes` (enforced before the body runs), plus
   input/output schema and authorisation-policy labels. `getSchema()`
-  (protocol v7) returns every registered method descriptor, so wire
-  clients discover the callable surface.
+  (protocol v8) returns every registered method descriptor **with a
+  deterministic `descriptor_hash` pin** over its fields — hold it from
+  discovery and compare later: a mismatch means the descriptor changed
+  under a stable method id. `registerMethod` rejects duplicate ids
+  outright (a re-register used to shadow the first silently), so wire
+  clients discover the callable surface and can DETECT it moving.
 - **Ordered change stream:** `subscribeChanges()` → cursor,
   `pollChanges(timeout_ms)` → durable change batches.
 - **Event outbox:** events staged with `tx.emitEvent` are persisted

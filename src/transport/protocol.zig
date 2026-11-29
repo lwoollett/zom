@@ -22,7 +22,11 @@ const std = @import("std");
 /// resource_limits.max_input_bytes, input/output schema and
 /// authorisation_policy labels) — wire clients discover the callable
 /// surface instead of hardcoding ids.
-pub const protocol_version: u32 = 7;
+/// v8: each method descriptor entry in `get_metadata` also carries a
+/// `descriptor_hash` pin (deterministic over every descriptor field) so
+/// a client that pinned a surface can DETECT a descriptor changed under
+/// a stable method_id; `registerMethod` rejects duplicate ids outright.
+pub const protocol_version: u32 = 8;
 pub const max_frame_len: u32 = 1 << 20;
 
 pub const Op = enum(u16) {

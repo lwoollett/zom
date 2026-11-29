@@ -663,13 +663,13 @@ test "server execution: descriptor enforcement — pure method, staged-write abo
     }
 }
 
-test "getSchema carries registered method descriptors (protocol v7)" {
+test "getSchema carries registered method descriptors (protocol v8)" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
 
     var env = try Env.init();
     defer env.deinit();
-    try env.server.registerMethod(.{
+    const m21 = zom.Method{
         .method_id = 21,
         .transaction_mode = .read_only,
         .max_input_bytes = 1024,
@@ -677,7 +677,8 @@ test "getSchema carries registered method descriptors (protocol v7)" {
         .output_schema = "text",
         .authorisation_policy = "public",
         .run = echoMethod,
-    });
+    };
+    try env.server.registerMethod(m21);
     try env.server.registerMethod(.{ .method_id = 22, .transaction_mode = .read_write, .run = seedCustomersMethod });
     const c = try env.client();
     defer c.close();
@@ -692,12 +693,40 @@ test "getSchema carries registered method descriptors (protocol v7)" {
     try std.testing.expectEqualStrings("text", m1.input_schema);
     try std.testing.expectEqualStrings("text", m1.output_schema);
     try std.testing.expectEqualStrings("public", m1.authorisation_policy);
+    // Protocol v8: the wire pin matches the locally computed descriptor
+    // hash — client and server agree on what a descriptor IS.
+    try std.testing.expectEqual(zom.Method.descriptorHash(m21), m1.descriptor_hash);
 
     const m2 = info.methods[1];
     try std.testing.expectEqual(@as(u32, 22), m2.method_id);
     try std.testing.expectEqual(zom.TransactionMode.read_write, m2.transaction_mode);
     try std.testing.expectEqual(zom.protocol.max_frame_len, m2.max_input_bytes); // default
     try std.testing.expectEqualStrings("", m2.input_schema); // default labels
+}
+
+test "protocol v8: duplicate method id rejected; the pin detects a changed descriptor" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+
+    var env = try Env.init();
+    defer env.deinit();
+    try env.server.registerMethod(.{ .method_id = 31, .transaction_mode = .read_write, .run = echoMethod });
+    // Protocol v8 contract: a duplicate id is REJECTED at registration —
+    // the old append silently shadowed the first descriptor while
+    // get_metadata advertised whichever landed last.
+    try std.testing.expectError(error.DuplicateMethodId, env.server.registerMethod(.{
+        .method_id = 31,
+        .transaction_mode = .read_only,
+        .run = echoMethod,
+    }));
+
+    // The pin detects a descriptor changed under a stable id: hash the
+    // surface the client pinned at discovery, change ONE field, hash
+    // again — the pins differ, so a later getSchema() on a server whose
+    // descriptor moved cannot pass unnoticed.
+    const pinned = zom.Method.descriptorHash(.{ .method_id = 31, .transaction_mode = .read_write, .max_input_bytes = 1024, .run = echoMethod });
+    const changed = zom.Method.descriptorHash(.{ .method_id = 31, .transaction_mode = .read_write, .max_input_bytes = 2048, .run = echoMethod });
+    try std.testing.expect(pinned != changed);
 }
 
 test "remote commits deliver runtime notifications on the server" {

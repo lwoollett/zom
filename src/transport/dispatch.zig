@@ -77,6 +77,10 @@ pub fn dispatch(state: *Server.ConnState, hdr: protocol.RequestHeader, dec: *pro
                     try enc.bytes(a, m.input_schema);
                     try enc.bytes(a, m.output_schema);
                     try enc.bytes(a, m.authorisation_policy);
+                    // Protocol v8: deterministic descriptor pin — a client
+                    // that pinned the surface detects a descriptor changed
+                    // under a stable method_id.
+                    try enc.u64v(a, server_mod.Method.descriptorHash(m));
                 }
             }
         },
