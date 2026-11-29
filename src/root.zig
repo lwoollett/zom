@@ -133,6 +133,7 @@ pub const Mutex = @import("runtime/mutex.zig").Mutex;
 pub const fillRandomBytes = @import("runtime/entropy.zig").fillRandomBytes;
 pub const randomBelow = @import("runtime/entropy.zig").randomBelow;
 pub const Method = @import("transport/server.zig").Method;
+pub const TransactionMode = @import("transport/server.zig").TransactionMode;
 pub const protocol = @import("transport/protocol.zig");
 pub const Server = @import("transport/server.zig").Server;
 pub const sleepMs = @import("transport/server.zig").sleepMs;

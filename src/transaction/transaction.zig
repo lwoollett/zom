@@ -2991,6 +2991,18 @@ pub const Transaction = struct {
 
     // ---- commit -----------------------------------------------------------
 
+    /// True when the transaction stages ANY mutation of ANY class
+    /// (objects, collections, roots handled by `hasCollectionWrites`,
+    /// dynamic membership ops, durable outbox events). The commit
+    /// classifier and the server-execution `read_only` mode check share
+    /// this one query so neither can drift from the other.
+    pub fn hasStagedWrites(self: *Transaction) bool {
+        return self.created.count() + self.updated.count() + self.deleted.count() > 0 or
+            self.dynamic_member_ops.items.len > 0 or
+            self.events.items.len > 0 or
+            commit_mod.hasCollectionWrites(self);
+    }
+
     /// Apply the transaction. Returns `Error!CommitResult`: OPTIMISTIC
     /// CONFLICTS ARE VALUES (`.conflict` with kind/serial/expected/found),
     /// deterministic rule violations are errors. Because the result is an
@@ -3009,10 +3021,7 @@ pub const Transaction = struct {
             self.abort();
             return error.TransactionExpired;
         }
-        const has_writes = self.created.count() + self.updated.count() + self.deleted.count() > 0 or
-            self.dynamic_member_ops.items.len > 0 or
-            self.events.items.len > 0 or
-            commit_mod.hasCollectionWrites(self);
+        const has_writes = self.hasStagedWrites();
         if (self.mode == .read_only or !has_writes) {
             return commit_mod.validateOnly(self);
         }

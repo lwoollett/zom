@@ -529,7 +529,7 @@ pub fn run(io: Io, arena: std.mem.Allocator, args: []const []const u8) !void {
         },
         else => return err,
     };
-    try server.registerMethod(.{ .method_id = model.method_settle, .require_write = true, .run = settleRun });
+    try server.registerMethod(.{ .method_id = model.method_settle, .transaction_mode = .read_write, .run = settleRun });
     registrar.web.sessions = std.StringHashMap(registrar.WebSession).init(std.heap.page_allocator);
     registrar.web.client = zom.Client.connect(std.heap.page_allocator, "127.0.0.1", wire_port, token) catch {
         std.debug.print("cannot open loopback bid client on {d}\n", .{wire_port});

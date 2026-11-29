@@ -51,7 +51,7 @@ const Env = struct {
         try model.registerClasses(db);
         try model.ensureHouse(db);
         const server = try zom.Server.startOn(std.testing.allocator, db, token, 0);
-        try server.registerMethod(.{ .method_id = model.method_settle, .require_write = true, .run = serve.settleRun });
+        try server.registerMethod(.{ .method_id = model.method_settle, .transaction_mode = .read_write, .run = serve.settleRun });
         return .{ .path = path, .db = db, .server = server };
     }
 
@@ -245,7 +245,7 @@ test "consign, bid, settle, tamper, cascade, restart — the full story" {
     try model.registerClasses(db2);
     const server2 = try zom.Server.startOn(std.testing.allocator, db2, token, 0);
     defer server2.stop();
-    try server2.registerMethod(.{ .method_id = model.method_settle, .require_write = true, .run = serve.settleRun });
+    try server2.registerMethod(.{ .method_id = model.method_settle, .transaction_mode = .read_write, .run = serve.settleRun });
     const carol = try zom.Client.connect(std.testing.allocator, "127.0.0.1", server2.port(), token);
     defer carol.close();
 

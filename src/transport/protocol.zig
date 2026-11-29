@@ -17,7 +17,12 @@ const std = @import("std");
 /// absent entries), so wire clients can discriminate subclass instances
 /// without decoding payloads; certificate entries carry it too because
 /// the server reads the stored row either way.
-pub const protocol_version: u32 = 6;
+/// v7: `get_metadata` also carries every REGISTERED METHOD descriptor
+/// (spec "Server execution": method_id, transaction_mode,
+/// resource_limits.max_input_bytes, input/output schema and
+/// authorisation_policy labels) — wire clients discover the callable
+/// surface instead of hardcoding ids.
+pub const protocol_version: u32 = 7;
 pub const max_frame_len: u32 = 1 << 20;
 
 pub const Op = enum(u16) {

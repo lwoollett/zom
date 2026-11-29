@@ -32,10 +32,35 @@ pub const Error = error{
 /// A pre-registered server method (spec "Server execution"): the client
 /// sends an id and an input payload — never code. Methods run inside the
 /// caller's open transaction (same authoritative context).
+///
+/// The descriptor carries the six fields the spec names: method_id,
+/// input_schema, output_schema, authorisation_policy, transaction_mode,
+/// resource_limits (here: `max_input_bytes`, enforced by the dispatch
+/// path BEFORE the method body runs). The schema/policy fields are
+/// LABELS: no P2 schema or authorisation language exists yet, so they
+/// are descriptive strings a registry/discipline can key on — the
+/// enforceable parts (mode, input limit) are wired end to end.
+pub const TransactionMode = enum(u8) {
+    /// Runs in (and may stage writes to) a read-write transaction.
+    read_write = 0,
+    /// Declared pure: invoked in a read-only transaction, or a
+    /// read-write transaction it must not stage writes into.
+    read_only = 1,
+};
+
 pub const Method = struct {
     method_id: u32,
-    /// Requires a read-write transaction context.
-    require_write: bool = true,
+    /// Spec transaction_mode: `.read_write` methods reject read-only
+    /// transaction contexts; `.read_only` methods reject staging ANY
+    /// writes into the caller's transaction (checked after `run`).
+    transaction_mode: TransactionMode = .read_write,
+    /// resource_limits (descriptor field): largest accepted input
+    /// payload, enforced server-side before the body runs. The default
+    /// matches the transport frame cap.
+    max_input_bytes: u32 = protocol.max_frame_len,
+    input_schema: []const u8 = "",
+    output_schema: []const u8 = "",
+    authorisation_policy: []const u8 = "",
     /// Execute against the caller's transaction; the output payload is
     /// allocated from the connection arena. Intermediate allocations
     /// (key arrays, candidate lists, …) should use `tx.arena()` —

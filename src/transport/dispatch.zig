@@ -64,6 +64,21 @@ pub fn dispatch(state: *Server.ConnState, hdr: protocol.RequestHeader, dec: *pro
                 try enc.u8v(a, @backingInt(d.kind));
                 try enc.u8v(a, @intFromBool(d.optional));
             }
+            // Protocol v7: registered method descriptors (spec "Server
+            // execution") — the callable surface is discoverable.
+            {
+                state.server.mutex.lock();
+                defer state.server.mutex.unlock();
+                try enc.u32v(a, @intCast(state.server.methods.items.len));
+                for (state.server.methods.items) |m| {
+                    try enc.u32v(a, m.method_id);
+                    try enc.u8v(a, @backingInt(m.transaction_mode));
+                    try enc.u32v(a, m.max_input_bytes);
+                    try enc.bytes(a, m.input_schema);
+                    try enc.bytes(a, m.output_schema);
+                    try enc.bytes(a, m.authorisation_policy);
+                }
+            }
         },
         .begin_transaction => {
             const mode_raw = try dec.u8v();
@@ -528,6 +543,10 @@ pub fn dispatch(state: *Server.ConnState, hdr: protocol.RequestHeader, dec: *pro
         .execute_method => {
             // Registered server execution: a pre-registered operation with
             // an id and input payload — no arbitrary code from clients.
+            // Descriptor enforcement (spec "Server execution"):
+            // transaction_mode and resource_limits.max_input_bytes are
+            // checked HERE, before the body runs; both decisions land in
+            // the event log so <db>.events.log stays the debugging trail.
             const txn_id = try dec.u64v();
             const tx = try txnFor(state, txn_id);
             const method_id = try dec.u32v();
@@ -535,10 +554,24 @@ pub fn dispatch(state: *Server.ConnState, hdr: protocol.RequestHeader, dec: *pro
             const m = state.server.methodFor(method_id) orelse {
                 return error.NotFound;
             };
-            if (m.require_write and tx.mode == .read_only) {
+            if (m.transaction_mode == .read_write and tx.mode == .read_only) {
+                state.server.db.event_log.log("method_reject", "op=execute_method method={d} reason=read_only_context", .{method_id});
                 return error.WriteToReadOnly;
             }
+            if (input.len > m.max_input_bytes) {
+                state.server.db.event_log.log("method_reject", "op=execute_method method={d} reason=input_limit len={d} max={d}", .{ method_id, input.len, m.max_input_bytes });
+                return error.ResourceLimitExceeded;
+            }
             const out = try m.run(tx, input, a);
+            if (m.transaction_mode == .read_only and tx.hasStagedWrites()) {
+                // A declared-pure method staged writes into the caller's
+                // transaction: abort the whole transaction — its staged
+                // state is now untrusted (it may include writes the
+                // caller never asked for).
+                state.server.db.event_log.log("method_reject", "op=execute_method method={d} reason=pure_method_staged_writes writes={d}", .{ method_id, tx.created.count() + tx.updated.count() + tx.deleted.count() });
+                tx.abort();
+                return error.LifetimeViolation;
+            }
             try enc.bytes(a, out);
         },
         .get_changes => {
