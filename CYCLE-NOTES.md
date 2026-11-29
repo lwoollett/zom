@@ -948,6 +948,82 @@ Next cycle:
 - Orb emulator still absent — option B beyond runner-only scm work
   remains gated.
 
+### 2026-11-29 — cycle: poll-side gap — subscribing past unread history (commit eb95079, pushed)
+
+Done (option A — the flagged long-poll variant of T-24; it found a REAL
+client bug):
+
+- The flagged item asked: "a long-poll variant of T-24 (client
+  subscribed, connection drops mid-stream, pollChanges with a gap)".
+  Building it exposed the mirror-image hole: refreshChanges (replay)
+  detects gaps and drops the whole cache, but **subscribeChanges never
+  did**. The subscription cursor starts at the authority's CURRENT
+  committed sequence, so batches committed BEFORE subscribing are
+  permanently undeliverable via poll — the server skips straight past
+  them on every poll. A poll-driven consumer that cached objects (via
+  ordinary reads, without ever replaying) and then subscribed claimed
+  `coherent = true` over a window it can never see. INV-08 keeps
+  transactional reads authoritative regardless (the cached-edition
+  certificate check never trusts stale entries), but the coherency
+  STATE was dishonest — exactly the T-24 shape on the poll side.
+- Fix (src/transport/client_changes.zig, client-side only): adopting a
+  subscription point AHEAD of the replay position (`current >
+  last_change_seq`) is a gap — the whole cache is dropped
+  (`clearRetainingCapacity`, the same treatment a replay gap gets) and
+  the position adopts the subscription point. Spec-anchored: the client
+  state machine orders it exactly so ("Clear or mark affected cache
+  contents untrusted. Re-establish subscriptions."). Callers that want
+  the missed history replayed call `refreshChanges()` BEFORE
+  subscribing; position-based replay still reaches the skipped batches.
+  No protocol, server, or storage change.
+- Tests (tests/remote_test.zig, +2): the gap window (cache populated,
+  update lands behind it, subscribe drops the cache, live delivery
+  resumes from the subscription point with the right batch) and the
+  ordered recovery path (refresh BEFORE subscribe → replay prunes from
+  batch contents, entries refreshed by the replay survive, subscribe
+  adopts the same position, no drop). RED verified honestly:
+  `git stash push src/` → the gap test fails (stale entry survived
+  subscribe); pop → green.
+
+Verified: `zig build test` Debug 22/22 steps exit 0; ReleaseSafe
+22/22 steps, 255/255 exit 0 (plus the recurring lone `failed command:
+scm_interp_test --seed=0x41b10713` ghost line — that binary passed
+232/232 twice standalone on the same seed, third sighting of the
+class, convention held); `zig build run` embedded demo OK; `zig build
+examples` OK. Pushed to origin (eb95079).
+
+Learned:
+- **A read-only remote commit advances last_change_seq.**
+  `validateOnly` returns the CURRENT `commit_seq` as the commit
+  sequence, and the client's `applyLocalCommit` adopts it — so the
+  first test draft's assumption "watcher that never replayed is at
+  position 0" was wrong; its cache-populating read-only transaction
+  moved it to 1. Not a bug (the position genuinely reflects "state as
+  of seq N"), but any test reasoning about positions must count
+  read-only commits too.
+- The T-23/T-24 bugs and this one are all the same genus: change-stream
+  state paths only ever exercised on the happy path (subscribe at
+  start, short history). The flagged-acceptance-test well has now paid
+  out four cycles running.
+- Foreground `zig build test` past 600s gets auto-promoted to a
+  background process — but piping through `grep` in the same command
+  still let a 420s tool timeout kill a foreground attempt mid-suite.
+  For full suites, launch the background+redirect form from the start.
+- Running the ReleaseSafe all.zig cached binary standalone takes
+  >420s on this pi (232 wire tests, each with a server) — give the
+  direct-binary verification its own background job.
+
+Next cycle:
+- The spec-drift reconciliation pass remains the biggest open item
+  (spec.md v0.1 predates protocol v6, dynamic-class membership ops,
+  scm runner, subscription targets, events-as-mutations, and now the
+  subscribe-side gap rule) — worth one deliberate sitting.
+- The two flakes (auction 0xb0b5ccf3, scm_interp twice now) reinforce
+  the shared-root-cause question: chase WHICH resource collides
+  (ports? .zig-cache tmp DBs?) before chasing seeds.
+- Orb emulator still absent — option B beyond runner-only scm work
+  remains gated.
+
 ### 2026-11-28 — cycle: wire parity for events-as-mutations (commit 5734409, pushed)
 
 Done (option A — the exact follow-up flagged last cycle: verify the
