@@ -76,10 +76,30 @@ pub fn refreshChanges(cl: *Client) !void {
 
 /// Establish this session's change subscription; returns the starting
 /// sequence (the current committed sequence).
+///
+/// The subscription cursor starts at the authority's CURRENT sequence, so
+/// batches committed before it are permanently undeliverable via poll —
+/// the server skips straight past them on every poll. If the client
+/// holds cache entries (or a replay position) older than that point, it
+/// would claim coherence over a window it can never see (the poll-side
+/// shape of the T-24 half-pruned-cache bug). INV-08 keeps transactional
+/// reads authoritative regardless, but the coherency state must be
+/// honest: subscribing past unread history is a gap — the whole cache is
+/// dropped (the same treatment a replay gap gets) and the replay
+/// position adopts the subscription point. Callers that want the missed
+/// history replayed call `refreshChanges()` BEFORE subscribing
+/// (position-based replay still reaches the skipped batches); the
+/// spec's client state machine orders it exactly so ("Clear or mark
+/// affected cache contents untrusted. Re-establish subscriptions.").
 pub fn subscribeChanges(cl: *Client) !u64 {
     const body = try cl.request(.subscribe_changes, &.{});
     var dec = protocol.Decoder.init(body);
-    return dec.u64v();
+    const current = try dec.u64v();
+    if (current > cl.last_change_seq) {
+        cl.cache.clearRetainingCapacity();
+        cl.last_change_seq = current;
+    }
+    return current;
 }
 
 /// Long-poll the ordered change stream until new batches arrive or the
