@@ -897,6 +897,14 @@ pub fn enqueueNotifications(tx: *Transaction, commit_seq: u64) void {
     if (tx.root_writes.items.len > 0) {
         q.enqueue(.{ .kind = .roots_changed, .commit_sequence = commit_seq });
     }
+    // Named application topics (spec "Subscription targets"): each durable
+    // outbox event also fires a best-effort topic_event wake-up. The
+    // durable record is the outbox row; this notification is a hint only,
+    // so duplicate/reordered delivery and OOM-degraded empty topics are
+    // permitted by contract.
+    for (tx.events.items) |e| {
+        q.enqueue(.{ .kind = .topic_event, .commit_sequence = commit_seq, .topic = e.topic });
+    }
 }
 
 pub fn applyRoots(tx: *Transaction, conn: sqlite.Conn, new_seq: u64) Error!void {

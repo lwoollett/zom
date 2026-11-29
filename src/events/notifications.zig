@@ -17,6 +17,10 @@ pub const Kind = enum(u8) {
     /// Queue overflowed: subscribers must resynchronise (re-read state);
     /// this is an indication, not a replay of missed notifications.
     resync = 5,
+    /// A durable outbox event committed on an application topic (spec
+    /// "Subscription targets": Named application topic). Best-effort
+    /// wake-up; the durable record is the outbox row, not this hint.
+    topic_event = 6,
 };
 
 pub const Notification = struct {
@@ -26,13 +30,18 @@ pub const Notification = struct {
     /// Changed/deleted object's class (0 when unknown or when `serial`
     /// is a collection — collection_changed serials are collections).
     class_id: u64 = 0,
+    /// Topic name for `topic_event` (empty otherwise). QUEUE-OWNED: the
+    /// queue dupes it on enqueue and frees it after delivery/eviction —
+    /// the staging arena dies when the commit returns.
+    topic: []const u8 = "",
 };
 
 /// Subscription target (spec.md "Notifications and events — Subscription
-/// targets": P2 SHOULD support Object, Class, Collection). The default
-/// `.all` preserves the pre-target behaviour (every notification).
-/// `resync` indications bypass every filter: they are liveness signals,
-/// not change records, and every subscriber must see them.
+/// targets": P2 SHOULD support Object, Class, Collection, Named
+/// application topic). The default `.all` preserves the pre-target
+/// behaviour (every notification). `resync` indications bypass every
+/// filter: they are liveness signals, not change records, and every
+/// subscriber must see them.
 pub const Subscription = union(enum) {
     /// Every notification (the default).
     all,
@@ -42,6 +51,10 @@ pub const Subscription = union(enum) {
     class: u64,
     /// collection_changed for one collection serial.
     collection: u64,
+    /// topic_event for one named application topic. The bytes are NOT
+    /// copied — they must outlive the subscription (like `ctx` and the
+    /// callback, the subscriber owns everything the registration names).
+    topic: []const u8,
 };
 
 pub const Callback = *const fn (ctx: *anyopaque, n: Notification) void;
@@ -59,6 +72,7 @@ pub const Subscriber = struct {
             .object => |s| s == n.serial and (n.kind == .object_changed or n.kind == .object_deleted),
             .class => |c| c == n.class_id and (n.kind == .object_changed or n.kind == .object_deleted),
             .collection => |s| s == n.serial and n.kind == .collection_changed,
+            .topic => |t| std.mem.eql(u8, t, n.topic) and n.kind == .topic_event,
         };
     }
 };
@@ -81,6 +95,12 @@ pub fn Queue(comptime capacity: usize) type {
         }
 
         pub fn deinit(self: *Self) void {
+            // Drain undelivered queue-owned topic bytes (non-topic
+            // notifications carry none).
+            var i: usize = 0;
+            while (i < self.len) : (i += 1) {
+                self.freeTopic(&self.items[(self.head + i) % capacity]);
+            }
             self.subscribers.deinit(self.subscriber_alloc);
         }
 
@@ -107,12 +127,26 @@ pub fn Queue(comptime capacity: usize) type {
             }
         }
 
+        /// Free one notification's queue-owned topic bytes (no-op when
+        /// empty — non-topic notifications carry no allocation).
+        fn freeTopic(self: *Self, n: *const Notification) void {
+            if (n.topic.len > 0) self.subscriber_alloc.free(n.topic);
+        }
+
         /// Enqueue one notification; drops the oldest entry on overflow and
-        /// latches the resynchronisation indication.
-        pub fn enqueue(self: *Self, n: Notification) void {
+        /// latches the resynchronisation indication. Queue-owns the topic
+        /// bytes (the staging arena dies with the commit); an allocation
+        /// failure degrades to an un-named hint (best-effort contract),
+        /// never a dropped callback-wake.
+        pub fn enqueue(self: *Self, n_in: Notification) void {
             self.mutex.lock();
             defer self.mutex.unlock();
+            var n = n_in;
+            if (n.topic.len > 0) {
+                n.topic = self.subscriber_alloc.dupe(u8, n_in.topic) catch "";
+            }
             if (self.len == capacity) {
+                self.freeTopic(&self.items[self.head]);
                 self.head = (self.head + 1) % capacity;
                 self.len -= 1;
                 self.overflowed = true;
@@ -149,10 +183,15 @@ pub fn Queue(comptime capacity: usize) type {
             self.len = 0;
             self.mutex.unlock();
 
+            // Delivery contract: callbacks run without the queue lock and
+            // receive the notification by value; the queue-owned topic
+            // bytes are safe for the duration of the callback and freed
+            // afterwards (callbacks must not retain the slice).
             for (0..n) |i| {
                 for (subs.items) |s| {
                     if (s.wants(batch[i])) s.callback(s.ctx, batch[i]);
                 }
+                self.freeTopic(&batch[i]);
             }
         }
     };

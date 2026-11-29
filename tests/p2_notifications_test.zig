@@ -76,6 +76,7 @@ const Collector = struct {
             .collection_changed => _ = self.collections.fetchAdd(1, .monotonic),
             .roots_changed => _ = self.roots.fetchAdd(1, .monotonic),
             .resync => _ = self.resync.fetchAdd(1, .monotonic),
+            .topic_event => {},
         }
     }
 };
@@ -635,7 +636,7 @@ test "notifications: class_id on changed and deleted objects" {
 // ---------------------------------------------------------------------------
 
 const TargetCollector = struct {
-    counts: [4]u64 = .{ 0, 0, 0, 0 }, // by slot index
+    counts: [5]u64 = .{ 0, 0, 0, 0, 0 }, // by slot index
 
     fn cb(ctx: *anyopaque, n: zom.Notification) void {
         const self: *TargetCollector = @ptrCast(@alignCast(ctx));
@@ -644,6 +645,7 @@ const TargetCollector = struct {
             .object_deleted => self.counts[1] += 1,
             .collection_changed => self.counts[2] += 1,
             .resync => self.counts[3] += 1,
+            .topic_event => self.counts[4] += 1,
             .roots_changed => {},
         }
     }
@@ -768,4 +770,138 @@ test "subscription targets: end to end through commit" {
     db.notifications.dispatch();
     try std.testing.expectEqual(@as(u64, 1), class_sub.counts[1]);
     try std.testing.expectEqual(@as(u64, 0), class_sub.counts[2]);
+}
+
+// ---------------------------------------------------------------------------
+// Subscription targets — Named application topic (spec "Notifications and
+// events — Subscription targets", fourth bullet): each durable outbox event
+// also fires a best-effort `topic_event` runtime notification; a
+// `.topic`-targeted subscriber filters on the topic name.
+// ---------------------------------------------------------------------------
+
+const TopicCollector = struct {
+    topics: [4][64]u8 = undefined,
+    lens: [4]usize = .{ 0, 0, 0, 0 },
+    seen: usize = 0,
+
+    fn cb(ctx: *anyopaque, n: zom.Notification) void {
+        const self: *TopicCollector = @ptrCast(@alignCast(ctx));
+        if (n.kind != .topic_event) return;
+        // Copy inside the callback: the queue frees the bytes after it.
+        const n_copy = @min(n.topic.len, self.topics[0].len);
+        if (self.seen < self.lens.len) {
+            @memcpy(self.topics[self.seen][0..n_copy], n.topic[0..n_copy]);
+            self.lens[self.seen] = n_copy;
+            self.seen += 1;
+        }
+    }
+};
+
+test "subscription targets: topic filter and direct enqueue" {
+    var tmp = std.testing.tmpDir(.{});
+    const path = try std.fmt.allocPrintSentinel(std.testing.allocator, ".zig-cache/tmp/{s}/t.db", .{tmp.sub_path}, 0);
+    defer std.testing.allocator.free(path);
+    defer tmp.cleanup();
+
+    const db = try zom.Database.open(std.testing.allocator, path, .{ .event_log = .off });
+    defer db.close();
+
+    var order_sub = TargetCollector{};
+    var other_sub = TargetCollector{};
+    var all_sub = TargetCollector{};
+    try db.notifications.subscribe(.{ .ctx = &order_sub, .callback = TargetCollector.cb, .target = .{ .topic = "orders.placed" } });
+    try db.notifications.subscribe(.{ .ctx = &other_sub, .callback = TargetCollector.cb, .target = .{ .topic = "orders.cancelled" } });
+    try db.notifications.subscribe(.{ .ctx = &all_sub, .callback = TargetCollector.cb });
+
+    db.notifications.enqueue(.{ .kind = .topic_event, .commit_sequence = 1, .topic = "orders.placed" });
+    db.notifications.enqueue(.{ .kind = .topic_event, .commit_sequence = 2, .topic = "orders.placed" });
+    db.notifications.enqueue(.{ .kind = .topic_event, .commit_sequence = 3, .topic = "orders.cancelled" });
+    db.notifications.enqueue(.{ .kind = .topic_event, .commit_sequence = 4, .topic = "unrelated" });
+    db.notifications.enqueue(.{ .kind = .object_changed, .serial = 1, .commit_sequence = 5, .class_id = 42 });
+    db.notifications.dispatch();
+
+    try std.testing.expectEqual(@as(u64, 2), order_sub.counts[4]);
+    try std.testing.expectEqual(@as(u64, 0), order_sub.counts[0]); // object events stay filtered
+    try std.testing.expectEqual(@as(u64, 1), other_sub.counts[4]);
+    // .all sees every topic event (2 placed + 1 cancelled + 1 unrelated)
+    // plus the object event.
+    try std.testing.expectEqual(@as(u64, 4), all_sub.counts[4]);
+    try std.testing.expectEqual(@as(u64, 1), all_sub.counts[0]);
+}
+
+test "subscription targets: topic events fire through commit (emitter path)" {
+    var tmp = std.testing.tmpDir(.{});
+    const path = try std.fmt.allocPrintSentinel(std.testing.allocator, ".zig-cache/tmp/{s}/t.db", .{tmp.sub_path}, 0);
+    defer std.testing.allocator.free(path);
+    defer tmp.cleanup();
+
+    const db = try zom.Database.open(std.testing.allocator, path, .{ .event_log = .off });
+    defer db.close();
+
+    var tc = TopicCollector{};
+    var plain = TargetCollector{};
+    try db.notifications.subscribe(.{ .ctx = &tc, .callback = TopicCollector.cb, .target = .{ .topic = "orders.placed" } });
+    try db.notifications.subscribe(.{ .ctx = &plain, .callback = TargetCollector.cb, .target = .{ .topic = "orders.cancelled" } });
+
+    var session = db.session();
+    defer session.deinit();
+    {
+        var tx = try session.begin(.read_write);
+        defer tx.deinit();
+        try tx.emitEvent("orders.placed", "payload-1");
+        // Same-commit object write proves the hint rides a mixed commit.
+        _ = try tx.create(Customer, .{ .name = "T", .credit_limit = 1 });
+        try tx.emitEvent("orders.cancelled", "payload-2");
+        _ = try expectCommittedSeq(try tx.commit());
+    }
+    // Rollback emits nothing (spec: notifications only after commit).
+    {
+        var tx = try session.begin(.read_write);
+        defer tx.deinit();
+        try tx.emitEvent("orders.placed", "never");
+        tx.abort();
+    }
+    db.notifications.dispatch();
+
+    try std.testing.expectEqual(@as(usize, 1), tc.seen);
+    try std.testing.expectEqualStrings("orders.placed", tc.topics[0][0..tc.lens[0]]);
+    // Both staged topics fired; each targeted subscriber saw only its own.
+    try std.testing.expectEqual(@as(u64, 1), plain.counts[4]);
+}
+
+test "subscription targets: topic bytes survive queue overflow (ownership)" {
+    var tmp = std.testing.tmpDir(.{});
+    const path = try std.fmt.allocPrintSentinel(std.testing.allocator, ".zig-cache/tmp/{s}/t.db", .{tmp.sub_path}, 0);
+    defer std.testing.allocator.free(path);
+    defer tmp.cleanup();
+
+    const db = try zom.Database.open(std.testing.allocator, path, .{ .event_log = .off });
+    defer db.close();
+
+    const OverflowCollector = struct {
+        var seen: usize = 0;
+        var last_topic: [64]u8 = undefined;
+        var last_len: usize = 0;
+        fn cb(_: *anyopaque, n: zom.Notification) void {
+            if (n.kind != .topic_event) return;
+            const n_copy = @min(n.topic.len, last_topic.len);
+            @memcpy(last_topic[0..n_copy], n.topic[0..n_copy]);
+            last_len = n_copy;
+            seen += 1;
+        }
+    };
+    try db.notifications.subscribe(.{ .ctx = undefined, .callback = OverflowCollector.cb });
+
+    // Overflow the bounded queue with topic events: evicted entries must
+    // free their owned bytes, survivors must still carry valid topics.
+    var i: u64 = 0;
+    while (i < zom.notification_capacity + 5) : (i += 1) {
+        db.notifications.enqueue(.{ .kind = .topic_event, .commit_sequence = 1, .topic = "bulk.topic" });
+    }
+    db.notifications.dispatch();
+    try std.testing.expectEqual(@as(usize, zom.notification_capacity), OverflowCollector.seen);
+    try std.testing.expectEqualStrings("bulk.topic", OverflowCollector.last_topic[0..OverflowCollector.last_len]);
+    // Leave one undelivered: db.close() -> queue deinit must drain its
+    // owned bytes (leak-checked by the testing allocator).
+    db.notifications.enqueue(.{ .kind = .topic_event, .commit_sequence = 2, .topic = "undelivered.topic" });
 }
