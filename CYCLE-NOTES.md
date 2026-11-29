@@ -1252,3 +1252,73 @@ Next cycle:
 - Orb emulator still absent — option B beyond runner-only scm work
   remains gated.
 
+### 2026-11-29 — cycle: peekCached — explicitly stale local-cache reads (commit 5dfffda, pushed)
+
+Done (option A — spec.md "Explicitly stale reads", the MAY row no cycle
+had claimed: `peekCached` with freshness metadata, named so it cannot be
+mistaken for an authoritative read):
+
+- `Client.peekCached(serial) ?Peeked` serves the LOCAL cache with NO
+  round trip (spec: "An optional non-transactional API MAY provide
+  stale cached values"). Returns serial + entry edition + arena-owned
+  payload, or null when no entry exists. `Client.isCoherent()` exposes
+  the freshness metadata (the cache has been revalidated through the
+  change stream as of `last_change_seq` — NOT that any entry is current
+  at read time). Client-side only; no protocol, server, or storage
+  change.
+- The "MUST NOT feed writes or integrity decisions" rule is enforced
+  STRUCTURALLY, not by convention: every write path stages against an
+  edition obtained through `RemoteTxn.read` (server-validated inside
+  the transaction snapshot); there is no API to stage a peeked payload.
+  Documented on the method and in README's remote-access section.
+- Tests (tests/remote_test.zig, +2): stale-serve window (cache holds v1
+  while B commits v2 — the peek STILL returns edition-1 v1 bytes with
+  isCoherent true, the honest answer to "what does my cache hold"),
+  null for unknown serials, and post-refresh revalidation tracking
+  (edition 2 after an authoritative read repopulates). Plus the gap
+  case: a subscribe-side gap (commit eb95079's whole-cache drop) makes
+  the peek null — a peeked value can never survive a cache drop as a
+  half-pruned leftover. RED verified honestly: `git stash push src/`
+  → compile errors naming the missing `peekCached`; pop → green.
+
+Verified: `zig build test` Debug exit 0; ReleaseSafe exit 0 (each with
+the known lone scm_interp_test ghost `failed command`, which passed
+239/239 standalone on the exact failing seed in BOTH modes — the
+rerun convention held for the twelfth consecutive cycle); `zig build
+run` embedded demo OK; `zig build examples` OK. Pushed to origin
+(5dfffda).
+
+Learned:
+- **A write transaction's own commit prunes its staged serials from the
+  client cache** (`pruneTxn` via `pending_writes`) — including an
+  object the txn CREATED. Populating the cache for a peek test must go
+  through a read from a LATER transaction; the first draft read inside
+  the create txn and the commit erased the entry. Same arithmetic trap
+  as prior cycles' commit-sequence counting: trace which path mutates
+  which state, don't assume setup survives.
+- **A read-only commit advances `last_change_seq`** (noted two cycles
+  ago, bit again): the gap test's first draft had no ACTUAL gap — A's
+  own commits kept it caught up, so subscribing dropped nothing and
+  `coherent` stayed true. The runtime was right both times; the test's
+  model of "subscribe jumps the cursor" needed B to commit behind A's
+  position first.
+- `isCoherent()` after a gap-drop reads true-or-false depending on
+  whether A's own commits already consumed the batches — the honesty
+  mechanism is the EMPTY CACHE, not the flag. Assert on the peek
+  result, not the flag, when other clients are committing.
+- Zig trap re-bitten: `_ = try a.subscribeChanges()` — the cursor
+  return value must be discarded explicitly (same class as
+  RemoteTxn.abort from the T-30 cycle).
+
+Next cycle:
+- The re-entrancy P2 SHOULD ("reject client callbacks from within
+  server-executed transactional methods") still needs its design pass:
+  there is no callback channel today, so the SHOULD is likely vacuously
+  satisfied — document that in spec/README rather than inventing one.
+- get_metadata method-descriptor hash/pin (detect a descriptor CHANGED
+  under a stable id) — cheap protocol v8 when needed.
+- The two named flakes remain unchased (both passed standalone on the
+  exact seeds again this cycle).
+- Orb emulator still absent — option B beyond runner-only scm work
+  remains gated.
+
