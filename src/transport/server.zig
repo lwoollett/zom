@@ -67,7 +67,33 @@ pub const Method = struct {
     /// transaction-lifetime scratch — rather than borrowing `out_alloc`,
     /// whose contract is only "return bytes to the caller".
     run: *const fn (tx: *Transaction, input: []const u8, out_alloc: std.mem.Allocator) anyerror![]const u8,
+
+    /// Deterministic pin over every descriptor field EXCEPT `run` (a
+    /// function pointer is an address, not a contract). Wire entries
+    /// carry it (protocol v8) so a client that pinned a surface can
+    /// detect a descriptor CHANGED under a stable method_id. Must stay
+    /// field-complete: a new descriptor field that forgets this hash
+    /// reintroduces the silent-change hazard it exists to close — pair
+    /// any `Method` field addition with an update here.
+    pub fn descriptorHash(m: Method) u64 {
+        var h = std.hash.Wyhash.init(0x7a6f6d5f6d657468); // "zom_meth" constant seed
+        h.update(std.mem.asBytes(&m.method_id));
+        h.update(std.mem.asBytes(&@intFromEnum(m.transaction_mode)));
+        h.update(std.mem.asBytes(&m.max_input_bytes));
+        hashLabel(&h, m.input_schema);
+        hashLabel(&h, m.output_schema);
+        hashLabel(&h, m.authorisation_policy);
+        return h.final();
+    }
 };
+
+fn hashLabel(h: *std.hash.Wyhash, label: []const u8) void {
+    // Length-prefix so ("ab","c") and ("a","bc") cannot collide.
+    var len_bytes: [8]u8 = undefined;
+    std.mem.writeInt(u64, &len_bytes, label.len, .little);
+    h.update(&len_bytes);
+    h.update(label);
+}
 
 pub const Server = struct {
     alloc: std.mem.Allocator,
@@ -127,9 +153,19 @@ pub const Server = struct {
     }
 
     /// Register a server-executed method (call before serving clients).
+    /// A duplicate method_id is REJECTED (protocol v8 contract): the old
+    /// append silently shadowed the first registration while
+    /// `get_metadata` advertised whichever landed last — a descriptor
+    /// could change under a stable id with nothing on the wire to show
+    /// for it. If replacement is genuinely needed, the surface changes:
+    /// make it a distinct, visible act (bump the descriptor, new id) not
+    /// a silent overwrite.
     pub fn registerMethod(self: *Server, m: Method) !void {
         self.mutex.lock();
         defer self.mutex.unlock();
+        for (self.methods.items) |existing| {
+            if (existing.method_id == m.method_id) return error.DuplicateMethodId;
+        }
         try self.methods.append(self.alloc, m);
     }
 
@@ -300,4 +336,45 @@ fn errorResponse(alloc: std.mem.Allocator, request_id: u64, status: protocol.Err
     var out = protocol.Encoder.init();
     try protocol.encodeResponseHeader(&out, alloc, .{ .status = status, .request_id = request_id });
     return out.buf.items;
+}
+
+fn hashTestBody(tx: *Transaction, input: []const u8, out_alloc: std.mem.Allocator) anyerror![]const u8 {
+    _ = tx;
+    _ = input;
+    _ = out_alloc;
+    return "";
+}
+
+fn hashTestOther(tx: *Transaction, input: []const u8, out_alloc: std.mem.Allocator) anyerror![]const u8 {
+    _ = tx;
+    _ = input;
+    _ = out_alloc;
+    return "";
+}
+
+test "Method.descriptorHash: deterministic, field-sensitive, run-pointer-insensitive" {
+    const base = Method{ .method_id = 42, .transaction_mode = .read_write, .run = hashTestBody };
+    // Deterministic: same descriptor, same hash.
+    try std.testing.expectEqual(Method.descriptorHash(base), Method.descriptorHash(base));
+    // Every field except `run` moves the hash; `run` itself does not.
+    const variants = [_]Method{
+        .{ .method_id = 43, .transaction_mode = .read_write, .run = hashTestBody },
+        .{ .method_id = 42, .transaction_mode = .read_only, .run = hashTestBody },
+        .{ .method_id = 42, .transaction_mode = .read_write, .max_input_bytes = 7, .run = hashTestBody },
+        .{ .method_id = 42, .transaction_mode = .read_write, .input_schema = "x", .run = hashTestBody },
+        .{ .method_id = 42, .transaction_mode = .read_write, .output_schema = "x", .run = hashTestBody },
+        .{ .method_id = 42, .transaction_mode = .read_write, .authorisation_policy = "x", .run = hashTestBody },
+    };
+    for (variants) |v| {
+        try std.testing.expect(Method.descriptorHash(base) != Method.descriptorHash(v));
+    }
+    try std.testing.expectEqual(
+        Method.descriptorHash(base),
+        Method.descriptorHash(.{ .method_id = 42, .transaction_mode = .read_write, .run = hashTestOther }),
+    );
+    // Length-prefixing: label split across fields cannot collide with a
+    // different split of the same concatenation.
+    const split_a = Method.descriptorHash(.{ .method_id = 1, .run = hashTestBody, .input_schema = "ab", .output_schema = "c" });
+    const split_b = Method.descriptorHash(.{ .method_id = 1, .run = hashTestBody, .input_schema = "a", .output_schema = "bc" });
+    try std.testing.expect(split_a != split_b);
 }

@@ -836,6 +836,9 @@ pub const Client = struct {
     pub const ClassInfo = struct { class_id: u64, layout_version: u32, parent_class_id: u64 };
     pub const DynPropInfo = struct { class_id: u64, property_id: u32, name: []const u8, kind: u8, optional: bool };
     /// Registered method descriptor (protocol v7, spec "Server execution").
+    /// `descriptor_hash` (protocol v8) is the server-computed pin over
+    /// every descriptor field; hold it from discovery and compare later —
+    /// a mismatch means the descriptor CHANGED under the stable id.
     pub const MethodInfo = struct {
         method_id: u32,
         transaction_mode: server_mod.TransactionMode,
@@ -843,6 +846,7 @@ pub const Client = struct {
         input_schema: []const u8,
         output_schema: []const u8,
         authorisation_policy: []const u8,
+        descriptor_hash: u64,
     };
     pub const SchemaInfo = struct { classes: []ClassInfo, dynamic: []DynPropInfo, methods: []MethodInfo };
 
@@ -891,6 +895,8 @@ pub const Client = struct {
             m.input_schema = try a.dupe(u8, try dec.bytes());
             m.output_schema = try a.dupe(u8, try dec.bytes());
             m.authorisation_policy = try a.dupe(u8, try dec.bytes());
+            // Protocol v8: the descriptor pin.
+            m.descriptor_hash = try dec.u64v();
         }
         return .{ .classes = classes, .dynamic = dyn, .methods = methods };
     }
