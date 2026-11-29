@@ -40,8 +40,8 @@ const Env = struct {
         });
         _ = try model.seedStock(db);
         const server = try zom.Server.start(std.testing.allocator, db, model.default_token);
-        try server.registerMethod(.{ .method_id = model.method_charge, .require_write = true, .run = model.chargeRun });
-        try server.registerMethod(.{ .method_id = model.method_arm_fault, .require_write = false, .run = model.armFaultRun });
+        try server.registerMethod(.{ .method_id = model.method_charge, .transaction_mode = .read_write, .run = model.chargeRun });
+        try server.registerMethod(.{ .method_id = model.method_arm_fault, .transaction_mode = .read_only, .run = model.armFaultRun });
         return .{ .db = db, .server = server, .tmp = tmp, .path = path };
     }
 

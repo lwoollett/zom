@@ -437,6 +437,28 @@ fn seedCustomersMethod(tx: *zom.Transaction, input: []const u8, out_alloc: std.m
     return packed_out;
 }
 
+/// A declared-pure (`.read_only`) method that stages a write — the
+/// violation the transaction_mode contract must catch.
+fn sneakyWriteMethod(tx: *zom.Transaction, input: []const u8, out_alloc: std.mem.Allocator) anyerror![]const u8 {
+    _ = input;
+    _ = try tx.createRaw(class_id, layout, try encodeCustomer(out_alloc, "sneaky", 1));
+    return try out_alloc.dupe(u8, "ok");
+}
+
+/// Echo: declared pure, stages nothing — the legal read_only case.
+fn echoMethod(_: *zom.Transaction, input: []const u8, out_alloc: std.mem.Allocator) anyerror![]const u8 {
+    return try out_alloc.dupe(u8, input);
+}
+
+/// Appends the input length (8-byte LE) to the output — used to prove
+/// the body NEVER ran when the input-limit gate rejects.
+fn probeMethod(_: *zom.Transaction, input: []const u8, out_alloc: std.mem.Allocator) anyerror![]const u8 {
+    const out = try out_alloc.alloc(u8, 8 + input.len);
+    std.mem.writeInt(u64, out[0..8], input.len, .little);
+    @memcpy(out[8..], input);
+    return out;
+}
+
 const Env = struct {
     path: [:0]u8,
     tmp: std.testing.TmpDir,
@@ -525,7 +547,7 @@ test "registered server execution: methods run in the caller's transaction" {
 
     var env = try Env.init();
     defer env.deinit();
-    try env.server.registerMethod(.{ .method_id = 7, .require_write = true, .run = seedCustomersMethod });
+    try env.server.registerMethod(.{ .method_id = 7, .transaction_mode = .read_write, .run = seedCustomersMethod });
     const c = try env.client();
     defer c.close();
 
@@ -561,6 +583,121 @@ test "registered server execution: methods run in the caller's transaction" {
         try std.testing.expectError(error.WriteToReadOnly, tx.executeMethod(7, &input));
         _ = try tx.commit(null);
     }
+}
+
+test "server execution: descriptor enforcement — pure method, staged-write abort, input limit" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    var env = try Env.init();
+    defer env.deinit();
+    try env.server.registerMethod(.{ .method_id = 10, .transaction_mode = .read_only, .run = echoMethod });
+    try env.server.registerMethod(.{
+        .method_id = 11,
+        .transaction_mode = .read_only,
+        .max_input_bytes = 64,
+        .input_schema = "u8 len-prefixed blob",
+        .output_schema = "same blob echoed",
+        .authorisation_policy = "none (test)",
+        .run = probeMethod,
+    });
+    try env.server.registerMethod(.{ .method_id = 12, .transaction_mode = .read_only, .run = sneakyWriteMethod });
+    try env.server.registerMethod(.{ .method_id = 13, .transaction_mode = .read_write, .run = seedCustomersMethod });
+    const c = try env.client();
+    defer c.close();
+
+    // A declared-pure method runs legally in a read-only transaction and
+    // even in a read-write one (as long as it stages nothing).
+    {
+        const tx = try c.begin(.read_only);
+        const out = try tx.executeMethod(10, "ping");
+        try std.testing.expectEqualStrings("ping", out);
+        _ = try tx.commit(null);
+    }
+
+    // resource_limits: over the descriptor's max_input_bytes →
+    // ResourceLimitExceeded BEFORE the body runs (the probe would have
+    // echoed 200 bytes had it executed). The transaction survives.
+    {
+        const tx = try c.begin(.read_only);
+        const big = try a.alloc(u8, 200);
+        @memset(big, 0xAB);
+        try std.testing.expectError(error.ResourceLimitExceeded, tx.executeMethod(11, big));
+        // Under the limit: the body runs and echoes.
+        const out = try tx.executeMethod(11, "hi");
+        try std.testing.expectEqual(@as(u64, 2), std.mem.readInt(u64, out[0..8], .little));
+        try std.testing.expectEqualStrings("hi", out[8..]);
+        _ = try tx.commit(null);
+    }
+
+    // transaction_mode: a declared-pure method that stages a write gets
+    // caught AFTER the body runs — the whole transaction is aborted
+    // (untrusted staged state), and nothing durable lands.
+    {
+        const tx = try c.begin(.read_write);
+        try std.testing.expectError(error.LifetimeViolation, tx.executeMethod(12, ""));
+        // The transaction is now closed (aborted server-side): commit fails.
+        try std.testing.expectError(error.TransactionClosed, tx.commit(null));
+        const tx2 = try c.begin(.read_only);
+        const scan = try tx2.allInstances(class_id);
+        try std.testing.expectEqual(@as(usize, 0), scan.len);
+        _ = try tx2.commit(null);
+    }
+
+    // A read_write method still runs inside a read-write transaction and
+    // its staged writes commit with the caller's transaction.
+    {
+        const tx = try c.begin(.read_write);
+        var input: [12]u8 = undefined;
+        std.mem.writeInt(u32, input[0..4], 1, .little);
+        std.mem.writeInt(i64, input[4..12], 7, .little);
+        const out = try tx.executeMethod(13, &input);
+        _ = try expectCommittedSeq(try tx.commit(null));
+        const serial = std.mem.readInt(u64, out[0..8], .little);
+        const tx2 = try c.begin(.read_only);
+        const r = try tx2.read(serial);
+        const value = try zom.codec.decode(Customer, r.payload, a);
+        try std.testing.expectEqual(@as(i64, 7), value.credit_limit);
+        _ = try tx2.commit(null);
+    }
+}
+
+test "getSchema carries registered method descriptors (protocol v7)" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+
+    var env = try Env.init();
+    defer env.deinit();
+    try env.server.registerMethod(.{
+        .method_id = 21,
+        .transaction_mode = .read_only,
+        .max_input_bytes = 1024,
+        .input_schema = "text",
+        .output_schema = "text",
+        .authorisation_policy = "public",
+        .run = echoMethod,
+    });
+    try env.server.registerMethod(.{ .method_id = 22, .transaction_mode = .read_write, .run = seedCustomersMethod });
+    const c = try env.client();
+    defer c.close();
+
+    const info = try c.getSchema();
+    try std.testing.expectEqual(@as(usize, 2), info.methods.len);
+
+    const m1 = info.methods[0];
+    try std.testing.expectEqual(@as(u32, 21), m1.method_id);
+    try std.testing.expectEqual(zom.TransactionMode.read_only, m1.transaction_mode);
+    try std.testing.expectEqual(@as(u32, 1024), m1.max_input_bytes);
+    try std.testing.expectEqualStrings("text", m1.input_schema);
+    try std.testing.expectEqualStrings("text", m1.output_schema);
+    try std.testing.expectEqualStrings("public", m1.authorisation_policy);
+
+    const m2 = info.methods[1];
+    try std.testing.expectEqual(@as(u32, 22), m2.method_id);
+    try std.testing.expectEqual(zom.TransactionMode.read_write, m2.transaction_mode);
+    try std.testing.expectEqual(zom.protocol.max_frame_len, m2.max_input_bytes); // default
+    try std.testing.expectEqualStrings("", m2.input_schema); // default labels
 }
 
 test "remote commits deliver runtime notifications on the server" {

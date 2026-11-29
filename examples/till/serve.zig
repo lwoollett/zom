@@ -69,8 +69,8 @@ pub fn run(io: std.Io, arena: std.mem.Allocator, args: []const []const u8) !void
 
     const server = try zom.Server.startOn(std.heap.page_allocator, db, token, port);
     defer server.stop();
-    try server.registerMethod(.{ .method_id = model.method_charge, .require_write = true, .run = model.chargeRun });
-    try server.registerMethod(.{ .method_id = model.method_arm_fault, .require_write = false, .run = model.armFaultRun });
+    try server.registerMethod(.{ .method_id = model.method_charge, .transaction_mode = .read_write, .run = model.chargeRun });
+    try server.registerMethod(.{ .method_id = model.method_arm_fault, .transaction_mode = .read_only, .run = model.armFaultRun });
 
     db.notifications.subscribe(.{ .ctx = @ptrFromInt(@alignOf(u8)), .callback = onNotification }) catch {};
 

@@ -13,6 +13,7 @@ const net = @import("net.zig");
 const protocol = @import("protocol.zig");
 const transaction_mod = @import("../transaction/transaction.zig");
 const changes_mod = @import("client_changes.zig");
+const server_mod = @import("server.zig");
 
 pub const Error = anyerror;
 
@@ -834,7 +835,16 @@ pub const Client = struct {
     /// rollback).
     pub const ClassInfo = struct { class_id: u64, layout_version: u32, parent_class_id: u64 };
     pub const DynPropInfo = struct { class_id: u64, property_id: u32, name: []const u8, kind: u8, optional: bool };
-    pub const SchemaInfo = struct { classes: []ClassInfo, dynamic: []DynPropInfo };
+    /// Registered method descriptor (protocol v7, spec "Server execution").
+    pub const MethodInfo = struct {
+        method_id: u32,
+        transaction_mode: server_mod.TransactionMode,
+        max_input_bytes: u32,
+        input_schema: []const u8,
+        output_schema: []const u8,
+        authorisation_policy: []const u8,
+    };
+    pub const SchemaInfo = struct { classes: []ClassInfo, dynamic: []DynPropInfo, methods: []MethodInfo };
 
     /// Full schema metadata over the wire (protocol v5): registered
     /// classes (layout version + parent) and every dynamic-property
@@ -868,7 +878,21 @@ pub const Client = struct {
             d.kind = try dec.u8v();
             d.optional = (try dec.u8v()) != 0;
         }
-        return .{ .classes = classes, .dynamic = dyn };
+        // Protocol v7: registered method descriptors.
+        const nmeth = try dec.u32v();
+        if (nmeth > 65536) return error.CorruptionDetected;
+        const methods = try a.alloc(MethodInfo, nmeth);
+        for (methods) |*m| {
+            m.method_id = try dec.u32v();
+            const mode_raw = try dec.u8v();
+            if (mode_raw > 1) return error.ProtocolMismatch;
+            m.transaction_mode = @fromBackingInt(mode_raw);
+            m.max_input_bytes = try dec.u32v();
+            m.input_schema = try a.dupe(u8, try dec.bytes());
+            m.output_schema = try a.dupe(u8, try dec.bytes());
+            m.authorisation_policy = try a.dupe(u8, try dec.bytes());
+        }
+        return .{ .classes = classes, .dynamic = dyn, .methods = methods };
     }
 
     pub fn lookupOutcome(self: *Client, client_id: [16]u8, request_id: [16]u8) !?u64 {
