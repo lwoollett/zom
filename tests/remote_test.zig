@@ -1027,6 +1027,163 @@ test "T-25 invalidation with an active reader: returned values remain unchanged"
     try std.testing.expectEqualStrings("v3", (try decodeCustomer(a, r2.payload)).name);
 }
 
+test "poll-side gap: subscribing past unread history drops the cache, not the honesty" {
+    // The spec's client state machine orders the recovery steps
+    // explicitly: on a gap, "Clear or mark affected cache contents
+    // untrusted. Re-establish subscriptions." The subscription cursor
+    // starts at the authority's CURRENT committed sequence, so batches
+    // committed BEFORE it are permanently undeliverable via poll — the
+    // server skips straight past them. A poll-driven consumer that
+    // cached objects while disconnected (or simply never replayed) and
+    // then subscribes must not claim coherence over that window: the
+    // stale cache entries can never be invalidated by the stream. This
+    // is the poll-side shape of the T-24 bug (the half-pruned cache);
+    // INV-08 keeps transactional reads authoritative regardless, but the
+    // coherency state must be honest.
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    var env = try Env.init();
+    defer env.deinit();
+
+    // Commit seq 1: the object the late subscriber will hold stale.
+    var serial: u64 = 0;
+    {
+        const w = try env.client();
+        defer w.close();
+        const tx = try w.begin(.read_write);
+        serial = (try tx.create(class_id, layout, try encodeCustomer(a, "stale-v1", 1))).serial;
+        _ = try expectCommittedSeq(try tx.commit(null));
+    }
+
+    // The watcher caches the object, then goes idle. Its read-only
+    // transaction "commits" at the current sequence (validateOnly
+    // returns seq_now), so its replay position is 1 — consistent with a
+    // cache populated as of seq 1.
+    const watcher = try env.client();
+    defer watcher.close();
+    {
+        const tx = try watcher.begin(.read_only);
+        _ = try tx.read(serial); // populate the cache
+        _ = try tx.commit(null);
+        try std.testing.expect(watcher.coherent);
+    }
+    try std.testing.expectEqual(@as(u64, 1), watcher.last_change_seq);
+    try std.testing.expectEqual(@as(usize, 1), watcher.cache.count());
+
+    {
+        const w = try env.client();
+        defer w.close();
+        const tx = try w.begin(.read_write);
+        _ = try tx.read(serial);
+        try tx.update(serial, class_id, layout, try encodeCustomer(a, "stale-v2", 2));
+        _ = try expectCommittedSeq(try tx.commit(null));
+    }
+
+    // Subscribing adopts the subscription point (seq 2) and drops the
+    // whole cache: a gap over unread history is treated exactly like a
+    // replay gap. The stale entry cannot survive a subscribe whose
+    // cursor jumped past its only invalidation.
+    const start = try watcher.subscribeChanges();
+    try std.testing.expectEqual(@as(u64, 2), start);
+    try std.testing.expectEqual(@as(u64, 2), watcher.last_change_seq);
+    try std.testing.expectEqual(@as(usize, 0), watcher.cache.count());
+
+    // The stream resumes FROM the subscription point: no batch for the
+    // missed update is ever delivered (there is nothing to prune — the
+    // cache is already honest), and a read fetches the authoritative
+    // value fresh.
+    {
+        const tx = try watcher.begin(.read_only);
+        const r = try tx.read(serial);
+        try std.testing.expectEqualStrings("stale-v2", (try decodeCustomer(a, r.payload)).name);
+        try std.testing.expectEqual(@as(u64, 2), r.edition);
+        _ = try tx.commit(null);
+    }
+    // New commits land and are delivered normally from here.
+    {
+        const w = try env.client();
+        defer w.close();
+        const tx = try w.begin(.read_write);
+        _ = try tx.read(serial);
+        try tx.update(serial, class_id, layout, try encodeCustomer(a, "stale-v3", 3));
+        _ = try expectCommittedSeq(try tx.commit(null));
+    }
+    const batches = try watcher.pollChanges(2000);
+    defer batches.deinit(watcher.arena_state.allocator());
+    try std.testing.expectEqual(@as(usize, 1), batches.items.len);
+    try std.testing.expectEqual(@as(u64, 3), batches.items[0].sequence);
+    try std.testing.expectEqual(@as(usize, 1), batches.items[0].changed_serials.len);
+    try std.testing.expectEqual(serial, batches.items[0].changed_serials[0]);
+}
+
+test "poll-side ordering: refresh BEFORE subscribe replays history and keeps entries" {
+    // The ordered recovery path: replay first (`refreshChanges` drains
+    // the backlog and prunes from the batch contents), then subscribe.
+    // The subscription point then equals the replay position, no gap is
+    // declared, and cache entries refreshed by the replay survive.
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    var env = try Env.init();
+    defer env.deinit();
+
+    var serial: u64 = 0;
+    {
+        const w = try env.client();
+        defer w.close();
+        const tx = try w.begin(.read_write);
+        serial = (try tx.create(class_id, layout, try encodeCustomer(a, "replay-v1", 1))).serial;
+        _ = try expectCommittedSeq(try tx.commit(null));
+    }
+    {
+        const w = try env.client();
+        defer w.close();
+        const tx = try w.begin(.read_write);
+        _ = try tx.read(serial);
+        try tx.update(serial, class_id, layout, try encodeCustomer(a, "replay-v2", 2));
+        _ = try expectCommittedSeq(try tx.commit(null));
+    }
+
+    // Same shape as the gap test: cached while at seq 0, never replayed.
+    const watcher = try env.client();
+    defer watcher.close();
+    {
+        const tx = try watcher.begin(.read_only);
+        _ = try tx.read(serial);
+        _ = try tx.commit(null);
+    }
+    try std.testing.expectEqual(@as(usize, 1), watcher.cache.count());
+
+    // ORDER: replay first. The seq-2 batch prunes the stale entry by
+    // serial; the replay position lands on the current sequence.
+    try watcher.refreshChanges();
+    try std.testing.expect(watcher.coherent);
+    try std.testing.expectEqual(@as(u64, 2), watcher.last_change_seq);
+
+    // Subscribing now adopts the SAME position — no gap (current ==
+    // position), nothing to drop.
+    const start = try watcher.subscribeChanges();
+    try std.testing.expectEqual(@as(u64, 2), start);
+    try std.testing.expectEqual(@as(u64, 2), watcher.last_change_seq);
+
+    // Live delivery continues from the subscription point.
+    {
+        const w = try env.client();
+        defer w.close();
+        const tx = try w.begin(.read_write);
+        _ = try tx.read(serial);
+        try tx.update(serial, class_id, layout, try encodeCustomer(a, "replay-v3", 3));
+        _ = try expectCommittedSeq(try tx.commit(null));
+    }
+    const batches = try watcher.pollChanges(2000);
+    defer batches.deinit(watcher.arena_state.allocator());
+    try std.testing.expectEqual(@as(usize, 1), batches.items.len);
+    try std.testing.expectEqual(@as(u64, 3), batches.items[0].sequence);
+}
+
 test "fault injection: one-shot arming fires once and self-clears" {
     var env = try Env.init();
     defer env.deinit();
