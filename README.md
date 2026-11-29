@@ -326,7 +326,11 @@ try tx.commit(.{ .client_id = id, .request_id = rid, .request_seq = seq });
   inside the server's transaction snapshot — stale caches never serve
   authoritative values. Every read (`read`, `readBatch`) carries the
   stored class_id (protocol v6), so subclass instances are
-  discriminated by wire value instead of payload decoding.
+  discriminated by wire value instead of payload decoding. For UI
+  paths that must not block on the wire, `client.peekCached(serial)`
+  serves the LOCAL cache with no round trip (spec "Explicitly stale
+  reads"): it may return a stale or absent entry and must never feed
+  writes or integrity decisions — only server-validated reads stage.
 - **Registered server methods** carry the full spec descriptor:
   `transaction_mode` (a `.read_only` method cannot stage writes into
   the caller's transaction — the transaction is aborted if it tries),
