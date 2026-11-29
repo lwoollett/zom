@@ -1093,3 +1093,76 @@ Next cycle:
 - Orb emulator still absent — option B beyond runner-only scm work
   remains gated.
 
+### 2026-11-29 — cycle: named application topic target — the fourth subscription target (commit a802288, pushed)
+
+Done (option A — spec drift reconciliation started piecemeal after all:
+the "Subscription targets" P2 SHOULD lists FOUR targets; commit 841053c
+implemented three and skipped "Named application topic"):
+
+- `emitEvent` persisted durable outbox rows but fired NO runtime
+  notification — an embedded subscriber could learn about object
+  changes instantly but about application topics only by polling the
+  outbox. Now every staged outbox event ALSO fires a best-effort
+  `topic_event` runtime notification from `enqueueNotifications` (after
+  the durable commit, spec: notifications only after commit; rollback
+  emits nothing — pinned by test). The durable record remains the
+  outbox row; the notification is a wake-up hint exactly like
+  object_changed.
+- `Kind.topic_event = 6`; `Notification.topic` is QUEUE-OWNED bytes
+  (dupe on enqueue, freed after delivery / overflow eviction / deinit
+  drain) because the staging arena dies when the commit returns.
+  Allocation failure degrades the hint to an empty topic name
+  (best-effort contract) — never a dropped notification.
+- `Subscription.topic: []const u8` — the FOURTH target; subscriber owns
+  the bytes (same rule as ctx/callback). `resync` still bypasses every
+  filter; `.all` sees topic events. No wire/storage change (embedded
+  surface only, same scope as 841053c).
+- Tests (tests/p2_notifications_test.zig, +3): filter matrix with two
+  topic subscribers + .all (foreign topics and object events stay
+  filtered out), emitter path through a MIXED commit (object + 2 events
+  in one transaction) + rollback silence, and queue-overflow ownership:
+  capacity+5 topic events evict cleanly, survivors deliver valid
+  topics, and one deliberately-undelivered entry exercises the deinit
+  drain under the leak-checked testing allocator. RED verified
+  honestly: `git stash push src/` fails to compile (no .topic target /
+  topic_event kind) — the compile failure is the red for a
+  target-filter test; pop → green.
+
+Verified: `zig build test` Debug 22/22 steps, 235/235 tests exit 0;
+ReleaseSafe 22/22 steps, 235/235 exit 0 (both runs printed the known
+cosmetic lone "failed command ... --listen=-" ghost line; convention
+held: verdict = steps succeeded + N/N passed + exit code); `zig build
+run` embedded demo OK; `zig build examples` OK. Pushed to origin.
+
+Learned:
+- The spec/implementation drift audit pays immediately: reading the
+  "Subscription targets" section LINE BY LINE against 841053c showed
+  the fourth bullet was silently unimplemented while the commit message
+  claimed the section. The other P2 SHOULDs deserve the same treatment
+  (client callbacks from server-executed transactional methods —
+  "P2 SHOULD reject" — is unchecked).
+- Notification queue ownership is now three-way: subscribers own
+  ctx/callback/target bytes, the queue owns per-notification topic
+  bytes (callback must copy before returning), the caller's staging
+  arena dies at commit return. The `wants` filter runs BEFORE free in
+  dispatch, so topic comparison is against valid bytes.
+- Zig trap re-confirmed: a fn-scope `const S = struct { fn cb(...)
+  { ... S ... } }` cannot reference itself by name — "use of undeclared
+  identifier" — move the collector to file scope (bit the garage
+  cycle, bit again).
+- Exhaustive `switch (n.kind)` collectors in EXISTING tests are part of
+  the blast radius of a new Kind value — the full-suite compile caught
+  one the filtered run didn't touch (run the full suite before
+  declaring victory, not just the filtered binary).
+
+Next cycle:
+- Continue the spec-drift pass, one section per cycle, checking line
+  by line (this cycle's method): next candidates — "Server execution"
+  method descriptor completeness (input/output schema, authz policy,
+  transaction_mode, resource_limits — how many does the registry
+  actually carry?), and the P2 SHOULD on rejecting client callbacks
+  inside server-executed transactional methods.
+- The two named flakes remain unchased (neither recurred this cycle).
+- Orb emulator still absent — option B beyond runner-only scm work
+  remains gated.
+
