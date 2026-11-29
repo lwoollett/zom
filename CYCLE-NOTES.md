@@ -1156,13 +1156,99 @@ Learned:
   declaring victory, not just the filtered binary).
 
 Next cycle:
-- Continue the spec-drift pass, one section per cycle, checking line
-  by line (this cycle's method): next candidates — "Server execution"
-  method descriptor completeness (input/output schema, authz policy,
-  transaction_mode, resource_limits — how many does the registry
-  actually carry?), and the P2 SHOULD on rejecting client callbacks
-  inside server-executed transactional methods.
-- The two named flakes remain unchased (neither recurred this cycle).
+- Continue the spec-drift pass — this cycle took the "Server execution"
+  section. Remaining candidates: the P2 SHOULD on rejecting client
+  callbacks inside server-executed transactional methods (re-entrancy);
+  the schema/authz LABEL fields are descriptive strings only — a real
+  input/output schema language or authorisation policy engine is a
+  deliberate design act, not cron work.
+- The two named flakes remain unchased (both suites green this cycle;
+  the scm_interp ghost appeared once per suite and passed 237/237
+  standalone on the exact seeds).
+- Orb emulator still absent — option B beyond runner-only scm work
+  remains gated.
+
+### 2026-11-29 — cycle: full method descriptor + wire discovery, protocol v7 (commit f2e1e6e, pushed)
+
+Done (option A — the exact "next cycle" candidate from last cycle: the
+"Server execution" method descriptor, checked line by line against the
+spec):
+
+- The spec lists SIX descriptor fields (method_id, input_schema,
+  output_schema, authorisation_policy, transaction_mode,
+  resource_limits); `Method` carried only method_id + `require_write`.
+  Now:
+  - **transaction_mode** (`TransactionMode` enum, exported from
+    root.zig) replaces the bool. `.read_write` = old behaviour
+    (read-only txn context rejected, WriteToReadOnly). `.read_only` is
+    NEW enforcement: a declared-pure method that stages ANY write into
+    the caller's transaction aborts the WHOLE transaction (server-side
+    `tx.abort()`, wire error LifetimeViolation, commit then fails
+    TransactionClosed) — staged state from a method that lied about
+    being pure is untrusted. The check shares
+    `Transaction.hasStagedWrites()` with the commit classifier, so the
+    third "place to forget" from the mutation-class matrix cannot
+    drift again.
+  - **max_input_bytes** (resource_limits): enforced in dispatch BEFORE
+    the body runs; ResourceLimitExceeded leaves the transaction usable
+    (verified by a follow-up in-limit call in the same txn). Default =
+    the transport frame cap.
+  - **input/output_schema + authorisation_policy**: descriptive labels
+    (dupe'd into the client arena on decode). No P2 schema/authz
+    language exists — the enforceable parts (mode, limit) are wired
+    end to end; the labels are honest about being labels.
+- **Protocol v7**: get_metadata appends every registered method
+  descriptor; client `getSchema()` gains `MethodInfo[]`. Wire clients
+  can discover the callable surface — previously method ids were
+  pure out-of-band folklore.
+- `method_reject` events logged at every enforcement site (event log
+  stays the debugging trail). All existing `require_write` call sites
+  migrated (till, auction-house, tests).
+- Tests (+2 in p2_notifications_test.zig): the enforcement window
+  (pure method legal in read-only txn; input-limit gate with a probe
+  proving the body never ran; sneaky-write abort leaving zero durable
+  rows and a dead transaction; read_write method still commits through
+  the caller's txn) and the v7 descriptor round-trip (explicit labels
+  + defaults). RED verified honestly: `git stash push src/` → compile
+  errors naming the missing `transaction_mode` field; pop → green.
+
+Verified: `zig build test` Debug exit 0; ReleaseSafe exit 0 (each with
+the known lone scm_interp_test ghost `failed command`, which passed
+237/237 standalone on the exact failing seed in BOTH modes — rerun
+convention held); `zig build run` embedded demo OK; `zig build
+examples` OK. Pushed to origin (f2e1e6e).
+
+Learned:
+- The filtered-run `--summary all` output can show everything `cached`
+  with no verdict at all — per-suite confirmation needs running the
+  cached binary from .zig-cache/o directly (loop ALL of `ls -t`, check
+  mtime; two stale binaries from mid-cycle iterations were still lying
+  around failing forever).
+- `allInstances` needs the class REGISTERED (`descendantsOf` walks the
+  registry) — the p2 fixture never registers Customer, so the extent
+  scan returns empty and an extent-based assertion reads 0 forever.
+  Read the created serial back instead (executeMethod's CreateResult
+  pattern: the seed method returns serials in its output payload).
+- Per-test Env: each test builds its own server, so method ids from
+  one test's registry don't exist in another's — first draft reused
+  id 7 across tests and got NotFound.
+- The `tx.abort()` server-side after a pure-method violation is
+  observable from the client: the subsequent `commit(null)` fails
+  TransactionClosed. That's the pin, not the error from execute_method.
+- Honest-RED on a descriptor-field change is a compile error (the test
+  file itself fails to build against stashed src/) — same class as the
+  T-26 injection-point red.
+
+Next cycle:
+- The re-entrancy P2 SHOULD: "SHOULD reject client callbacks from
+  within server-executed transactional methods" — needs a design pass
+  on what a "client callback" even is in the current architecture
+  (there is no callback channel today; the SHOULD may be vacuously
+  satisfied — document that in spec/README rather than inventing one).
+- The label fields invite one future question: should get_metadata's
+  method list carry a hash/pin so clients can detect a descriptor
+  CHANGED under a stable id? Cheap to add as v8 when needed.
+- The two named flakes remain unchased.
 - Orb emulator still absent — option B beyond runner-only scm work
   remains gated.
 
