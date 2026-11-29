@@ -1322,3 +1322,69 @@ Next cycle:
 - Orb emulator still absent — option B beyond runner-only scm work
   remains gated.
 
+
+### 2026-11-29 — cycle: method descriptor pin + duplicate-id rejection, protocol v8 (commit cea4ea8, pushed)
+
+Done (option A — the exact "next cycle" item from the peekCached cycle:
+get_metadata method-descriptor hash/pin, "cheap protocol v8 when needed"
+— turned out to be exactly as cheap as advertised):
+
+- **Method.descriptorHash** (src/transport/server.zig): deterministic
+  Wyhash pin over every descriptor field EXCEPT `run` (a function
+  pointer is an address, not a contract — two registrations of the same
+  surface hash equal regardless of where the body lives). Labels are
+  length-prefixed into the hash so ("ab","c") ≠ ("a","bc"). The doc
+  comment carries the maintenance rule: any new `Method` field must be
+  paired with an update here or the silent-change hazard this exists to
+  close comes back.
+- **Wire (protocol v8):** every get_metadata method entry now ends with
+  the pin; client `MethodInfo` gains `descriptor_hash`. The discovery
+  idiom: pin the hash at getSchema() time, compare on later discovery —
+  a mismatch is PROOF the descriptor changed under a stable id, which
+  until now was invisible (the server would just answer differently).
+- **registerMethod rejects duplicate ids** (`error.DuplicateMethodId`):
+  while there, the same audit found the append accepted a second
+  registration of an existing id and SILENTLY SHADOWED the first —
+  `methodFor` scans in order and get_metadata advertised whichever
+  landed last. The pin would have caught it on the wire; registration
+  now fails loudly instead. All existing call sites register each id
+  once, so nothing needed migrating.
+- Tests: file-scope unit test (determinism, per-field sensitivity incl.
+  mode/limit/each label, run-pointer insensitivity, label-split
+  collision guard) in server.zig; the v7 descriptor round-trip test is
+  now v8 and asserts the SERVED pin equals the locally computed hash
+  (client and server agree on what a descriptor IS); new test pins
+  duplicate rejection + one-field-change moving the pin.
+
+Verified: `zig build test` Debug 22/22 steps, 269/269 exit 0;
+ReleaseSafe 22/22 steps, 320/320 exit 0 — each with the known lone
+scm_interp_test ghost `failed command`, which passed 240/240 standalone
+on the exact failing seed in BOTH modes (thirteenth consecutive cycle of
+the rerun convention). `zig build run` embedded demo OK; `zig build
+examples` OK. Pushed to origin (cea4ea8).
+
+Learned:
+- `zig build test -Dtest-filter=X --summary all` prints ONLY the tail of
+  a failure — the grep for "error" must run on a SECOND invocation (the
+  first consumed the compile diagnostics in its own truncated output).
+- The `fn`-inside-test compile trap bit AGAIN (server.zig hash test) —
+  move helpers to file scope; it is now the most-repeated trap in these
+  notes. Consider a shared test-runfn helper if a fourth use appears.
+- The `--listen=-` ghost line appears right after a suite's last stdout
+  (the classify(55) demo output) with no error context — grep -B5 around
+  it identifies the binary; `strings | grep` + standalone rerun on the
+  exact seed is the established dismissal procedure and worked again.
+- A "cheap protocol vN when needed" flag is only cheap if the field
+  list it pins is CLOSED — descriptorHash must stay field-complete, so
+  the doc comment makes the pairing rule explicit where the next editor
+  of Method will read it.
+
+Next cycle:
+- The re-entrancy P2 SHOULD ("reject client callbacks from within
+  server-executed transactional methods") still needs its design pass —
+  likely vacuously satisfied (no callback channel exists); document in
+  spec/README rather than inventing one.
+- The two named flakes remain unchased (both dismissed standalone on
+  the exact seeds again).
+- Orb emulator still absent — option B beyond runner-only scm work
+  remains gated.
