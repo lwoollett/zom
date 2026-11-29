@@ -913,6 +913,41 @@ pub const Client = struct {
         return changes_mod.refreshChanges(self);
     }
 
+    /// Peek at the LOCAL cache without contacting the authority (spec
+    /// "Explicitly stale reads": an optional non-transactional API MAY
+    /// provide stale cached values). Returns null when this client holds
+    /// no cached entry for the serial. The payload is arena-owned and
+    /// valid until `client.close()` or a refresh of this entry; the
+    /// `coherent` flag is the freshness metadata (a `true` value means
+    /// the cache has been revalidated through the change stream as of
+    /// `last_change_seq`, NOT that the object is current at read time).
+    ///
+    /// Named `peekCached` so it cannot be mistaken for an authoritative
+    /// read: the result MUST NOT feed writes or integrity decisions —
+    /// every write path stages against an edition obtained through
+    /// `RemoteTxn.read` (server-validated), and nothing here participates
+    /// in validation. There is deliberately no write-side consumer.
+    pub const Peeked = struct {
+        serial: u64,
+        /// Cache entry edition (the edition as of when this client last
+        /// read the object, not the authority's current edition).
+        edition: u64,
+        /// Arena-owned payload bytes (owned by the client arena).
+        payload: []const u8,
+    };
+
+    pub fn peekCached(self: *Client, serial: u64) ?Peeked {
+        const entry = self.cache.get(serial) orelse return null;
+        return .{ .serial = serial, .edition = entry.edition, .payload = entry.payload };
+    }
+
+    /// Whether the local cache is currently trusted (the change stream
+    /// has been replayed/subscribed to `last_change_seq` with no gap).
+    /// Freshness metadata for `peekCached` consumers.
+    pub fn isCoherent(self: *Client) bool {
+        return self.coherent;
+    }
+
     /// Establish this session's change subscription; returns the starting
     /// sequence (the current committed sequence).
     pub fn subscribeChanges(self: *Client) !u64 {

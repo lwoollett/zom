@@ -438,6 +438,121 @@ test "cache correctness: reads through transactions always see fresh values" {
     try std.testing.expectEqual(@as(u64, 2), a.last_change_seq);
 }
 
+// ---------------------------------------------------------------------------
+// Explicitly stale reads (spec.md "Explicitly stale reads"): peekCached
+// serves the LOCAL cache without contacting the authority. Freshness
+// metadata + a name that cannot be mistaken for an authoritative read;
+// the value never feeds writes or integrity decisions (all write paths
+// stage through RemoteTxn.read's server-validated edition — pinned
+// structurally: there is no API to stage a peeked payload).
+// ---------------------------------------------------------------------------
+
+test "peekCached: local cache without a round trip, never authoritative" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a_alloc = arena_state.allocator();
+
+    var env = try Env.init();
+    defer env.deinit();
+    const a = try env.client();
+    defer a.close();
+    const b = try env.client();
+    defer b.close();
+
+    // A creates the object, then READS it from a separate read-only
+    // transaction — the write transaction's own commit prunes its staged
+    // serials from the cache (client_changes.pruneTxn), so the cache is
+    // populated by the read, not the create.
+    var serial: u64 = 0;
+    {
+        const tx = try a.begin(.read_write);
+        serial = (try tx.create(class_id, layout, try encodeCustomer(a_alloc, "v1", 1))).serial;
+        _ = try expectCommittedSeq(try tx.commit(null));
+    }
+    {
+        const tx = try a.begin(.read_only);
+        _ = try tx.read(serial);
+        _ = try tx.commit(null);
+    }
+
+    // The peek serves the cached v1 payload with NO round trip: the same
+    // bytes the transactional read returned, same cached edition.
+    const peek1 = a.peekCached(serial) orelse return error.PeekShouldHit;
+    try std.testing.expectEqual(serial, peek1.serial);
+    try std.testing.expectEqual(@as(u64, 1), peek1.edition);
+    try std.testing.expectEqualStrings("v1", (try decodeCustomer(a_alloc, peek1.payload)).name);
+
+    // An unknown serial peeks null (no entry, no wire traffic, no error).
+    try std.testing.expect(a.peekCached(0xDEAD_BEEF) == null);
+
+    // Another node commits v2. The peek STILL returns the stale v1 copy:
+    // it is explicitly a stale read and never claims currency (freshness
+    // metadata: coherent stays true from the earlier replay, but the
+    // entry itself is behind the authority's edition).
+    {
+        const tx = try b.begin(.read_write);
+        _ = try tx.read(serial);
+        try tx.update(serial, class_id, layout, try encodeCustomer(a_alloc, "v2", 2));
+        _ = try expectCommittedSeq(try tx.commit(null));
+    }
+    const peek2 = a.peekCached(serial) orelse return error.PeekShouldHit;
+    try std.testing.expectEqual(@as(u64, 1), peek2.edition); // stale
+    try std.testing.expectEqualStrings("v1", (try decodeCustomer(a_alloc, peek2.payload)).name);
+
+    // After the change stream is refreshed, the entry is pruned and
+    // re-populated only by an authoritative read — the peek still serves
+    // the (now revalidated) cached copy, edition metadata tracks it.
+    try a.refreshChanges();
+    {
+        const tx = try a.begin(.read_only);
+        const r = try tx.read(serial);
+        try std.testing.expectEqual(@as(u64, 2), r.edition);
+        _ = try tx.commit(null);
+    }
+    const peek3 = a.peekCached(serial) orelse return error.PeekShouldHit;
+    try std.testing.expectEqual(@as(u64, 2), peek3.edition);
+    try std.testing.expectEqualStrings("v2", (try decodeCustomer(a_alloc, peek3.payload)).name);
+    try std.testing.expect(a.isCoherent());
+}
+
+test "peekCached: null after a gap drops the cache (stale never served as trusted)" {
+    var env = try Env.init();
+    defer env.deinit();
+    const a = try env.client();
+    defer a.close();
+    const b = try env.client();
+    defer b.close();
+
+    var serial: u64 = 0;
+    {
+        const tx = try a.begin(.read_write);
+        serial = (try tx.create(class_id, layout, try encodeCustomer(a.arena_state.allocator(), "one", 1))).serial;
+        _ = try expectCommittedSeq(try tx.commit(null));
+    }
+    {
+        const tx = try a.begin(.read_only);
+        _ = try tx.read(serial);
+        _ = try tx.commit(null);
+    }
+    try std.testing.expect(a.peekCached(serial) != null);
+
+    // B commits BEHIND A's replay position (seq 2 > A's last_change_seq 1):
+    // now subscribing jumps the cursor over batch 2 without replaying it.
+    {
+        const tx = try b.begin(.read_write);
+        _ = try tx.read(serial);
+        try tx.update(serial, class_id, layout, try encodeCustomer(a.arena_state.allocator(), "two", 2));
+        _ = try expectCommittedSeq(try tx.commit(null));
+    }
+
+    // Subscribe-side gap (poll-side honesty, commit eb95079): the whole
+    // cache is dropped. The peek reflects that honestly: null, not a
+    // half-pruned leftover. (The coherency FLAG is not the honesty
+    // mechanism here — an EMPTY cache has nothing to mis-serve.)
+    _ = try a.subscribeChanges();
+    try std.testing.expect(a.peekCached(serial) == null);
+}
+
 test "INV-13: lost commit response resolves via durable outcome" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
