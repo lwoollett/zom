@@ -45,7 +45,7 @@ inline note marks it; the notes below state what the implementation actually doe
 | Cache policy hints | thaw "requires an explicit protocol" | Freeze/thaw are explicit wire operations (freeze_object/thaw_object); `flag_immutable` rejects mutation. Volatile/stable hints not implemented. |
 | Conditional relationships (P3 MAY) | conditional inverse membership | Implemented: `relationship.condition` (property-equality, satisfying every "Initial conditions MUST" bullet), evaluated at commit apply, member-key indexing, restart rebuild, inverse reads, and certified both directions. |
 | Dynamic properties (P3 MAY) | runtime-added fields | Implemented beyond the MAY: `tx.getDynamic`/`tx.setDynamic` + wire ops, plus dynamic membership ops (`dynamicMemberAdd`/`Remove`) used by the Jade schema interpreter; dynamic ops are first-class mutation classes (counted in `has_writes`, digested, applied, version-bumped). |
-| Inspection API (P1 MUST) | eleven inspection points | `Database.inspect()` exposes authority state, epochs, object/collection/edge/outcome counts. Per-session transaction and cache-hit/latency counters, commit-latency and conflict-reason histograms, notification backlog size are NOT yet exposed — remaining gap. |
+| Inspection API (P1 MUST) | eleven inspection points | `Database.inspect()` exposes ALL eleven points: authority state, epochs, object/collection/edge/outcome counts, per-open transaction begun/completed/discarded counters, snapshot position, object/collection access counts, commit-latency estimate + per-`ConflictKind` conflict histogram, notification backlog/subscribers, WAL checkpoint + freelist status, migration-shadow state; the wire `get_status` op (protocol v9) serves the same snapshot remotely. |
 | Resource controls | lifetime, read-set, staged-byte, cursor limits | `Limits` enforces max_duration_ms, max_reads, max_staged_objects, max_staged_bytes, max_iterators per transaction; the wire adds per-method `max_input_bytes` and a 1 MiB frame cap. Cursor-count limit not implemented. |
 
 Known divergences NOT yet reconciled: the acceptance-test band (T-01..T-34) is fully
@@ -1760,12 +1760,22 @@ Inspectors MUST enforce authorisation and avoid exposing sensitive payloads by d
 
 > [Implemented (spec v0.2 reconciliation)] `Database.inspect()` exposes
 > authority state (incarnation, commit/schema epochs), object/collection/
-> entry/edge/outcome counts, and registration totals. NOT yet exposed:
-> per-session transaction listing, snapshot age, read/write-set sizes,
-> cache hit/miss/eviction counters, commit-latency and conflict-reason
-> statistics, collection/object access counters, notification backlog
-> size, and checkpoint status. That remainder is the open part of this
-> P1 MUST — see "Implementation status".
+> entry/edge/outcome counts, and registration totals — and, as of the
+> v0.2 diagnostics work, ALL remaining points: per-open transaction
+> begun/completed/discarded counters (live = begun − completed −
+> discarded), the current snapshot position (compare a transaction's
+> `snapshot_seq` against it for snapshot age), read/write-set access
+> counters (object reads and collection revision dependencies recorded),
+> an EMA commit-latency estimate with sample count, a per-`ConflictKind`
+> conflict histogram, notification backlog/subscriber/overflow counters,
+> WAL checkpoint + freelist storage status, and the migration-shadow row
+> count (non-zero = migration preparation in flight). The wire serves
+> the same snapshot through the `get_status` op (protocol v9) —
+> `Client.getStatus()` — so remote consumers inspect without embedded
+> access. Client-side cache hit/miss/eviction counters live on
+> `Client.stats` (a certificate reply is a hit, a value reply a miss, a
+> pruned entry an eviction). Counters are per-open and in-memory;
+> durable history remains in the event log and `commit_outcomes`.
 
 ### Trace correlation
 

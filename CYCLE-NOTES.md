@@ -1523,3 +1523,85 @@ Next cycle:
 - The two named flakes remain unchased.
 - Orb emulator still absent — option B beyond runner-only scm work
   remains gated.
+
+### 2026-11-30 — cycle: Inspection API completed + wire get_status, protocol v9 (commit pending)
+
+Done (option A — the top candidate the spec v0.2 cycle flagged: the
+Inspection API is a P1 MUST and was only half-exposed):
+
+- **All eleven spec inspection points now live on `Database.inspect()`:**
+  the pre-existing authority/epoch/count fields plus the remainder —
+  per-open transaction begun/completed/discarded counters (live =
+  begun − completed − discarded), the current snapshot position (a
+  caller ages its own snapshot by comparing `snapshot_seq` against it),
+  object/collection access counters (recorded where the read
+  dependencies are recorded — the single choke point each), an EMA
+  commit-latency estimate (7/8 old + 1/8 sample, ns) with sample count,
+  a per-`ConflictKind` conflict histogram (arity derived COMPTIME from
+  the enum, so a new kind widens it automatically), notification
+  backlog + subscriber count + sticky ever-overflowed flag, WAL
+  checkpoint counters + freelist pages, and migration-shadow rows
+  (non-zero = preparation in flight). Counters live in `Database.diag`
+  and update on the paths that already hold the writer coordinator or
+  queue locks — no new locking.
+- **Wire surface (protocol v9):** new `get_status` op (no transaction
+  context, read-only), client mirror `Client.getStatus()` →
+  `StatusInfo`. The conflict histogram is count-prefixed on the wire so
+  the client allocates the SERVER's arity (bounded at 256) — an older
+  client can skip extra buckets.
+- **Client cache stats:** `Client.stats` gains cache_hits/cache_misses/
+  cache_evictions. A certificate reply is a HIT, a value reply a MISS,
+  any removal (own-commit prune, change-batch prune, replay/gap
+  whole-cache drop, subscribe-side drop) an EVICTION — instrumented at
+  every removal site in client_changes.zig.
+- Tests (+4 embedded in p1_completion_test, +2 wire in remote_test):
+  lifecycle arithmetic (completed + discarded = begun), latency sampled
+  exactly once per durable commit (validateOnly not sampled),
+  conflict-bucket pinning with all-other-buckets-empty, backlog drain
+  via enqueue-without-dispatch (a commit's enqueue+dispatch pair
+  drains instantly, so the observable backlog state is driven
+  directly), WAL/checkpoint sanity, wire round-trip with histogram
+  arity, and the cache hit→miss→eviction ladder. All embedded tests
+  verified against REAL behaviour first (see Learned — three first
+  drafts were wrong about the runtime, and the runtime was right each
+  time).
+
+Verified: full Debug suite 241/241 (all.zig binary run standalone);
+final full `zig build test` + ReleaseSafe pass recorded in the log
+below. `zig build run` embedded demo OK.
+
+Learned:
+- Three test-model errors in a row, all mine, all caught by the
+  runtime: (1) a commit's enqueue+dispatch happens BEFORE commit()
+  returns, so a normal commit never leaves backlog behind — the
+  inspector-visible backlog state only exists between enqueue and
+  dispatch; (2) read-your-writes never touches the snapshot, so
+  object_reads counts only genuine snapshot reads; (3)
+  `PRAGMA wal_checkpoint` returns (busy, log, checkpointed) — index
+  1/2, not 0/1, and `meta` values are 8-byte LE BLOBs (columnInt
+  reads 0 silently). The established pattern: when a diagnostic
+  assertion fails, assume the counter model is wrong before assuming
+  the counter is.
+- `@typeInfo(E).@"enum"` has parallel arrays in 0.17 —
+  `field_names.len`, not `fields.len` (AGENTS gotcha, hit once more).
+- Meta values are BLOBs: any new meta reader must
+  `readInt(u64, blob[0..8], .little)` like staging.readMetaU64 —
+  columnInt on a blob column returns 0 without error.
+- README patching with overlapping bullets: one patch matched the
+  wrong anchor and duplicated a section; verify with `git diff` after
+  every docs patch (caught and fixed in the same cycle).
+- Commit-result VALUES vs errors bit once more: a `.conflict` return
+  is not an error — a `try` on commit() returns it as success. The
+  completed/discarded counters must classify on `r == .committed`,
+  not on error-vs-success.
+
+Next cycle:
+- The client cache-stats surface is embedded-only (`Client.stats`);
+  a wire surface would be protocol v10 — only worth it if a remote
+  consumer asks.
+- The cursor-count limit (spec "Resource controls") is now the last
+  named gap in the Implementation-status table.
+- The two named flakes (auction 0xb0b5ccf3, scm_interp ghost) remain
+  unchased (did not recur this cycle).
+- Orb emulator still absent — option B beyond runner-only scm work
+  remains gated.

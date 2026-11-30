@@ -193,6 +193,7 @@ pub const Transaction = struct {
         errdefer arena_state.deinit();
 
         db.event_log.log("txn_begin", "mode={s} snapshot_seq={d}", .{ @tagName(mode), seq });
+        db.diag.txns_begun += 1;
         return .{
             .db = db,
             .mode = mode,
@@ -215,6 +216,12 @@ pub const Transaction = struct {
         }
         if (self.state == .active) {
             self.state = .aborted;
+            // Inspection diagnostics: a transaction still active at abort
+            // never produced a commit result (conflict rollback, expiry,
+            // explicit abort, or plain deinit-without-commit). Commit
+            // paths that already finalised the state are not counted
+            // here — completed/discarded never double-count.
+            self.db.diag.txns_discarded += 1;
             self.db.event_log.logPlain("txn_abort");
         }
     }
@@ -366,6 +373,7 @@ pub const Transaction = struct {
         }
         const edition: u64 = @intCast(@max(stmt.columnInt(2), 0));
         try self.read_set.put(a, serial, edition);
+        self.db.diag.object_reads += 1;
         if (self.read_set.count() > self.limits.max_reads) {
             self.db.event_log.log("resource_limit", "limit=reads count={d} max={d}", .{ self.read_set.count(), self.limits.max_reads });
             return error.ResourceLimitExceeded;
@@ -638,6 +646,7 @@ pub const Transaction = struct {
         }
         const revision: u64 = @intCast(@max(stmt.columnInt(3), 0));
         try self.collection_read_set.put(self.arena(), serial, revision);
+        self.db.diag.collection_reads += 1;
         return .{
             .element_class_id = @intCast(@max(stmt.columnInt(0), 0)),
             .key_kind = @fromBackingInt(@intCast(std.math.clamp(stmt.columnInt(1), 0, 4))),
@@ -3023,16 +3032,32 @@ pub const Transaction = struct {
         }
         const has_writes = self.hasStagedWrites();
         if (self.mode == .read_only or !has_writes) {
-            return commit_mod.validateOnly(self);
+            const r = try commit_mod.validateOnly(self);
+            // A conflict VALUE already aborted the transaction inside
+            // rollbackConflict (counted as discarded there); only real
+            // completions count here.
+            if (r == .committed) self.db.diag.txns_completed += 1;
+            return r;
         }
-        const result = try commit_mod.commitWrite(self);
+        // Commit latency sample (ns) for the inspection API: measured
+        // around the whole write-commit pipeline (validation through
+        // durability + notification enqueue).
+        const t0 = @import("../diagnostics/events.zig").monotonicNanos();
+        const r = try commit_mod.commitWrite(self);
+        const latency_ns = @import("../diagnostics/events.zig").monotonicNanos() - t0;
+        self.db.diag.commit_latency_samples += 1;
+        self.db.diag.commit_latency_ema_ns = if (self.db.diag.commit_latency_ema_ns == 0)
+            latency_ns
+        else
+            self.db.diag.commit_latency_ema_ns * 7 / 8 + latency_ns / 8;
+        if (r == .committed) self.db.diag.txns_completed += 1;
         // Callbacks execute outside the writer coordinator (the commit
         // mutex was released inside commitWrite) and never inside the
         // committed transaction.
-        if (result == .committed) {
+        if (r == .committed) {
             self.db.notifications.dispatch();
         }
-        return result;
+        return r;
     }
 };
 

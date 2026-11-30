@@ -15,7 +15,7 @@ pub fn pruneTxn(cl: *Client, txn_id: u64) void {
     var it = cl.pending_writes.iterator();
     while (it.next()) |e| {
         if (e.value_ptr.* == txn_id) {
-            _ = cl.cache.remove(e.key_ptr.*);
+            if (cl.cache.remove(e.key_ptr.*)) cl.stats.cache_evictions += 1;
         }
     }
 }
@@ -55,6 +55,7 @@ pub fn refreshChanges(cl: *Client) !void {
                 // Missed invalidations cannot be reconstructed: drop the
                 // whole cache (mark untrusted) and resynchronise from
                 // authoritative validation.
+                cl.stats.cache_evictions += cl.cache.count();
                 cl.cache.clearRetainingCapacity();
                 // Adopt a changed incarnation FORWARD-ONLY: batches
                 // replayed from BEFORE an authority restart carry the old
@@ -66,8 +67,12 @@ pub fn refreshChanges(cl: *Client) !void {
                 if (b.incarnation > cl.incarnation) cl.incarnation = b.incarnation;
             }
             cl.last_change_seq = b.sequence;
-            for (b.changed_serials) |s| _ = cl.cache.remove(s);
-            for (b.deleted_serials) |s| _ = cl.cache.remove(s);
+            for (b.changed_serials) |s| {
+                if (cl.cache.remove(s)) cl.stats.cache_evictions += 1;
+            }
+            for (b.deleted_serials) |s| {
+                if (cl.cache.remove(s)) cl.stats.cache_evictions += 1;
+            }
         }
         if (batches.items.len < change_page) break;
     }
@@ -96,6 +101,7 @@ pub fn subscribeChanges(cl: *Client) !u64 {
     var dec = protocol.Decoder.init(body);
     const current = try dec.u64v();
     if (current > cl.last_change_seq) {
+        cl.stats.cache_evictions += cl.cache.count();
         cl.cache.clearRetainingCapacity();
         cl.last_change_seq = current;
     }
@@ -130,8 +136,12 @@ pub fn pollChanges(cl: *Client, timeout_ms: u32) !ChangeBatchList {
             .roots_changed = roots != 0,
         };
         if (seq > cl.last_change_seq) cl.last_change_seq = seq;
-        for (changed) |sr| _ = cl.cache.remove(sr);
-        for (deleted) |sr| _ = cl.cache.remove(sr);
+        for (changed) |sr| {
+            if (cl.cache.remove(sr)) cl.stats.cache_evictions += 1;
+        }
+        for (deleted) |sr| {
+            if (cl.cache.remove(sr)) cl.stats.cache_evictions += 1;
+        }
     }
     return .{ .items = items };
 }

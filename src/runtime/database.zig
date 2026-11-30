@@ -11,7 +11,8 @@ const sqlite = @import("../storage/sqlite.zig");
 const Mutex = @import("mutex.zig").Mutex;
 const EventLog = @import("../diagnostics/events.zig").EventLog;
 const notifications_mod = @import("../events/notifications.zig");
-const Transaction = @import("../transaction/transaction.zig").Transaction;
+const transaction_mod = @import("../transaction/transaction.zig");
+const Transaction = transaction_mod.Transaction;
 const schema_mod = @import("schema.zig");
 const migration_mod = @import("migration.zig");
 const le64 = schema_mod.le64;
@@ -52,6 +53,11 @@ pub const Error = error{
 /// Number of serials reserved per durable high-water write.
 const SERIAL_RESERVE: u64 = 1024;
 
+/// Number of conflict kinds (the conflict histogram's arity); kept in
+/// sync with `types.ConflictKind` comptime so a new kind widens the
+/// histogram automatically.
+pub const conflict_kind_count = @typeInfo(transaction_mod.ConflictKind).@"enum".field_names.len;
+
 pub const format_version: u64 = 1;
 
 /// Where structured database events are logged (spec.md "Trace
@@ -76,6 +82,40 @@ pub const Limits = struct {
     max_staged_bytes: u64 = 16 << 20,
     /// Maximum collection/object iterators opened by one transaction.
     max_iterators: u64 = 1_000,
+};
+
+/// Runtime diagnostic counters (spec.md "Diagnostics — Inspection API").
+/// All fields are monotonic and in-memory; they describe the CURRENT
+/// authority instance and reset on reopen (durable history lives in the
+/// event log and `commit_outcomes`, not here). Counter updates ride the
+/// paths that already hold the writer coordinator or queue locks, so no
+/// counter has its own lock; reads go through `Database.inspect()`.
+pub const Diagnostics = struct {
+    /// Transactions begun (any mode) / completed via commit or
+    /// validateOnly / aborted or otherwise discarded without a commit
+    /// result. begin - completed - discarded = live transactions.
+    txns_begun: u64 = 0,
+    txns_completed: u64 = 0,
+    txns_discarded: u64 = 0,
+    /// Commits that produced a NEW durable commit sequence (not
+    /// validateOnly, not idempotent replays).
+    commits: u64 = 0,
+    /// Conflict results returned by validation (per ConflictKind), plus
+    /// every rollback through `rollbackConflict`. Indexed by
+    /// `ConflictKind`.
+    conflicts: [conflict_kind_count]u64 = @splat(0),
+    /// Commit latency samples: EMA in nanoseconds (new = 7/8 old + 1/8
+    /// sample; 0 until the first commit) and the total commit count it
+    /// averages over.
+    commit_latency_ema_ns: u64 = 0,
+    commit_latency_samples: u64 = 0,
+    /// Authoritative object reads recorded in read sets (edition or
+    /// absence deps). Absence deps count too: an object probed and not
+    /// found is an access the inspector should see.
+    object_reads: u64 = 0,
+    /// Collection revision dependencies recorded (coarse + fine-grained
+    /// entry deps both count — a point read touches the collection).
+    collection_reads: u64 = 0,
 };
 
 /// Fault-injection points for the crash/failure harness (spec.md
@@ -173,6 +213,10 @@ pub const Database = struct {
     /// Prepared-statement cache for the WRITER connection's hot commit
     /// paths (guarded by `mutex`; SQL literals hash by content).
     stmt_cache: std.StringHashMapUnmanaged(sqlite.Stmt) = .empty,
+    /// Diagnostic counters (spec.md "Diagnostics — Inspection API").
+    /// Monotonic, in-memory, per-open (reset when the database reopens —
+    /// they describe THIS authority instance, not database history).
+    diag: Diagnostics = .{},
     /// Reserved ranges of auto-increment counters, keyed by counter
     /// identity (mirrors the serial reservation pattern; guarded by
     /// `mutex`). Lazy: a counter loads its durable high-water mark on
@@ -676,11 +720,58 @@ pub const Database = struct {
         collection_entries: u64,
         reference_edges: u64,
         commit_outcomes: u64,
+
+        // ---- Diagnostics extension (spec v0.2 Implementation-status gap):
+        // ---- the remaining P1 MUST inspection points.
+
+        /// BEGIN DEFERRED snapshot position of a transaction begun right
+        /// now — effectively the current committed sequence. Callers
+        /// compare their own transaction's `snapshot_seq` against it to
+        /// age their snapshot (spec: "Snapshot age").
+        snapshot_seq_current: u64,
+        /// Transactions begun / completed / discarded since open
+        /// (begin - completed - discarded = live transactions).
+        txns_begun: u64,
+        txns_completed: u64,
+        txns_discarded: u64,
+        /// Durable commits since open (new commit sequences only).
+        commits: u64,
+        /// Conflict results since open, one bucket per `ConflictKind`
+        /// (declaration order).
+        conflicts: [conflict_kind_count]u64,
+        /// Exponentially-weighted commit latency (nanoseconds; 0 = no
+        /// commit yet) and the number of commits it averages over.
+        commit_latency_ema_ns: u64,
+        commit_latency_samples: u64,
+        /// Authoritative object reads / collection revision deps recorded
+        /// since open.
+        object_reads: u64,
+        collection_reads: u64,
+        /// Notification backlog: queued-but-undelivered entries, live
+        /// subscriber count, and whether the queue ever overflowed since
+        /// open (the resync latch may have been cleared by a dispatch).
+        notification_backlog: u64,
+        notification_subscribers: u32,
+        notification_ever_overflowed: bool,
+        /// Storage status: WAL log pages, checkpointed (backfilled)
+        /// pages, and freelist pages (spec: "Storage checkpoint status").
+        wal_log_pages: u64,
+        wal_checkpointed_pages: u64,
+        freelist_pages: u64,
+        /// Offline/online migration state: 0 = idle. Non-zero = the row
+        /// count of the `migration_shadow` staging table (rows pending
+        /// activation), i.e. migration preparation in flight.
+        migration_shadow_rows: u64,
     };
 
     pub fn inspect(self: *Database) Error!Inspection {
         self.mutex.lock();
         defer self.mutex.unlock();
+        // The queue counters are read under the queue's own lock (they
+        // live on a different lock than the writer coordinator).
+        const backlog = self.notifications.backlogLen();
+        const subs = self.notifications.subscriberCount();
+        const ever = self.notifications.everOverflowed();
         return .{
             .incarnation = self.incarnation,
             .commit_seq = self.commit_seq,
@@ -694,7 +785,49 @@ pub const Database = struct {
             .collection_entries = try self.countRows("collection_entries"),
             .reference_edges = try self.countRows("reference_edges"),
             .commit_outcomes = try self.countRows("commit_outcomes"),
+
+            .snapshot_seq_current = try self.readMetaU64("commit_seq") orelse 0,
+            .txns_begun = self.diag.txns_begun,
+            .txns_completed = self.diag.txns_completed,
+            .txns_discarded = self.diag.txns_discarded,
+            .commits = self.diag.commits,
+            .conflicts = self.diag.conflicts,
+            .commit_latency_ema_ns = self.diag.commit_latency_ema_ns,
+            .commit_latency_samples = self.diag.commit_latency_samples,
+            .object_reads = self.diag.object_reads,
+            .collection_reads = self.diag.collection_reads,
+            .notification_backlog = backlog,
+            .notification_subscribers = subs,
+            .notification_ever_overflowed = ever,
+            // PRAGMA wal_checkpoint(PASSIVE) -> (busy, log, checkpointed);
+            // a PASSIVE checkpoint here is bounded and leaves the WAL
+            // intact (it only backfills pages already committed).
+            .wal_log_pages = try self.pragmaU64("wal_checkpoint(PASSIVE)", 1),
+            .wal_checkpointed_pages = try self.pragmaU64("wal_checkpoint(PASSIVE)", 2),
+            .freelist_pages = try self.pragmaU64("freelist_count", 0),
+            .migration_shadow_rows = try self.countRows("migration_shadow"),
         };
+    }
+
+    /// Read one integer out of a pragma result row (`col`-indexed).
+    fn pragmaU64(self: *Database, pragma: []const u8, col: usize) Error!u64 {
+        const sql = try std.fmt.allocPrintSentinel(self.allocator, "PRAGMA {s};", .{pragma}, 0);
+        defer self.allocator.free(sql);
+        var stmt = try self.writer.prepare(sql);
+        defer stmt.finalize();
+        const step = try stmt.step();
+        std.debug.assert(step == .row);
+        return @intCast(@max(stmt.columnInt(@intCast(col)), 0));
+    }
+
+    fn readMetaU64(self: *Database, key: []const u8) Error!?u64 {
+        var stmt = try self.writer.prepare("SELECT value FROM meta WHERE key = ?;");
+        defer stmt.finalize();
+        try stmt.bindText(1, key);
+        if (try stmt.step() != .row) return null;
+        const blob = stmt.columnBlob(0);
+        if (blob.len != 8) return error.StorageError;
+        return std.mem.readInt(u64, blob[0..8], .little);
     }
 
     fn countRows(self: *Database, table: []const u8) Error!u64 {
