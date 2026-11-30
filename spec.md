@@ -46,7 +46,7 @@ inline note marks it; the notes below state what the implementation actually doe
 | Conditional relationships (P3 MAY) | conditional inverse membership | Implemented: `relationship.condition` (property-equality, satisfying every "Initial conditions MUST" bullet), evaluated at commit apply, member-key indexing, restart rebuild, inverse reads, and certified both directions. |
 | Dynamic properties (P3 MAY) | runtime-added fields | Implemented beyond the MAY: `tx.getDynamic`/`tx.setDynamic` + wire ops, plus dynamic membership ops (`dynamicMemberAdd`/`Remove`) used by the Jade schema interpreter; dynamic ops are first-class mutation classes (counted in `has_writes`, digested, applied, version-bumped). |
 | Inspection API (P1 MUST) | eleven inspection points | `Database.inspect()` exposes ALL eleven points: authority state, epochs, object/collection/edge/outcome counts, per-open transaction begun/completed/discarded counters, snapshot position, object/collection access counts, commit-latency estimate + per-`ConflictKind` conflict histogram, notification backlog/subscribers, WAL checkpoint + freelist status, migration-shadow state; the wire `get_status` op (protocol v9) serves the same snapshot remotely. |
-| Resource controls | lifetime, read-set, staged-byte, cursor limits | `Limits` enforces max_duration_ms, max_reads, max_staged_objects, max_staged_bytes, max_iterators per transaction; the wire adds per-method `max_input_bytes` and a 1 MiB frame cap. Cursor-count limit not implemented. |
+| Resource controls | lifetime, read-set, staged-byte, cursor limits | `Limits` enforces max_duration_ms, max_reads, max_staged_objects, max_staged_bytes, max_iterators per transaction; the wire adds per-method `max_input_bytes` and a 1 MiB frame cap. `max_iterators` is the cursor-count limit: every materializing scan face (typed `setIter`/`dictIter`/`seqIter`/`mkIter`/`inverseOf`/`allInstances` and the Raw wire faces `setMembersRaw`/`seqMembersRaw`/`dictIterRaw`/`mkIterRaw`/`inverseOfRaw`) charges one shared per-transaction counter; point lookups (`mk_get`, `dict_get`, `set_contains`, reads) are covered by `max_reads` instead. |
 
 Known divergences NOT yet reconciled: the acceptance-test band (T-01..T-34) is fully
 covered by `tests/`, but the milestone tables' exit-criterion wording predates the
@@ -1573,7 +1573,9 @@ Remote transactions MUST have maximum lifetime, read-set size, staged-byte size,
 
 > [Implemented (spec v0.2 reconciliation)] Lifetime, read-set, staged-object and
 > staged-byte limits are enforced (`Limits` + per-method `max_input_bytes`). The
-> cursor-count limit is the one not-yet-implemented item; see "Implementation status".
+> cursor-count limit is `max_iterators`: every materializing scan face — the typed
+> iterators AND the Raw faces the wire uses — charges one shared per-transaction
+> counter (see "Implementation status").
 
 ### Server execution
 

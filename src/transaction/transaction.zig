@@ -1069,6 +1069,7 @@ pub const Transaction = struct {
         comptime field_sel: anytype,
     ) Error!SetIterator(Source) {
         try self.requireActive();
+        try self.chargeIterator();
         const rel_id = comptime registry_mod.relIdOf(Source, field_sel);
         const target = target_ref.oid.serial;
         try self.recordEdgeDep(target);
@@ -1461,6 +1462,7 @@ pub const Transaction = struct {
         comptime rel_sel: anytype,
     ) Error!DictIterator(Source, memberKeyType(Source, memberKeyInfo(Source, rel_sel).key_fields)) {
         try self.requireActive();
+        try self.chargeIterator();
         const info = comptime memberKeyInfo(Source, rel_sel);
         const K = memberKeyType(Source, info.key_fields);
         const a = self.arena();
@@ -2009,6 +2011,7 @@ pub const Transaction = struct {
 
     pub fn seqIter(self: *Transaction, seq: anytype) Error!SeqIterator(@TypeOf(seq).zom_element) {
         try self.requireActive();
+        try self.chargeIterator();
         const T = @TypeOf(seq).zom_element;
         const serial = seq.oid.serial;
         _ = try self.checkCollection(.sequence, serial);
@@ -2688,6 +2691,7 @@ pub const Transaction = struct {
     /// Raw seq members in position order (dynamic face).
     pub fn seqMembersRaw(self: *Transaction, coll_serial: u64, alloc: std.mem.Allocator) Error![]u64 {
         try self.requireActive();
+        try self.chargeIterator();
         _ = try self.checkCollection(.sequence, coll_serial);
         const entries = try self.finalEntries(coll_serial, self.arena());
         const out = alloc.alloc(u64, entries.items.len) catch return error.OutOfMemory;
@@ -2769,6 +2773,7 @@ pub const Transaction = struct {
 
     pub fn setMembersRaw(self: *Transaction, coll_serial: u64, alloc: std.mem.Allocator) Error![]u64 {
         try self.requireActive();
+        try self.chargeIterator();
         _ = try self.checkCollection(.set, coll_serial);
         const a = self.arena();
         var members: std.ArrayList(u64) = .empty;
@@ -2868,6 +2873,7 @@ pub const Transaction = struct {
     /// ordered by key then member. Caller owns the returned slice (alloc).
     pub fn dictIterRaw(self: *Transaction, coll_serial: u64, alloc: std.mem.Allocator) Error![]RawEntry {
         try self.requireActive();
+        try self.chargeIterator();
         const meta = try self.collectionMeta(coll_serial) orelse return error.NotFound;
         if (meta.key_kind == .set) return error.ClassMismatch;
         const a = self.arena();
@@ -2929,6 +2935,7 @@ pub const Transaction = struct {
     /// Inverse membership by relationship id (runtime form of inverseOf).
     pub fn inverseOfRaw(self: *Transaction, target: u64, rel_id: u32, alloc: std.mem.Allocator) Error![]u64 {
         try self.requireActive();
+        try self.chargeIterator();
         try self.recordEdgeDep(target);
         const members = try self.inverseMembersRaw(target, rel_id, self.arena());
         std.mem.sort(u64, members.items, {}, std.sort.asc(u64));
@@ -2983,6 +2990,7 @@ pub const Transaction = struct {
 
     pub fn mkIterRaw(self: *Transaction, owner: u64, rel_id: u32, alloc: std.mem.Allocator) Error![]RawMkEntry {
         try self.requireActive();
+        try self.chargeIterator();
         const rel = self.db.registry.relationship(rel_id) orelse return error.NotFound;
         if (rel.member_key_property_ids.len == 0) return error.ClassMismatch;
         try self.recordEdgeDep(owner);

@@ -280,7 +280,9 @@ at run time can never replay — pass timestamps in the request payload.
 
 Every transaction is bounded (`Limits`): max duration 60 s, 100 k
 recorded reads, 10 k staged objects, 16 MiB staged payload, 1 k
-iterators — tune via `OpenOptions.limits`.
+server-side cursors — every materializing scan (typed iterators and the
+Raw faces the wire uses) charges the same counter — tune via
+`OpenOptions.limits`.
 
 ## Storage and concurrency model
 
