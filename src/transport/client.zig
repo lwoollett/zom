@@ -51,7 +51,21 @@ pub const Client = struct {
     /// to prune this client's own cache on commit/abort.
     pending_writes: std.AutoHashMapUnmanaged(u64, u64) = .empty,
     /// Wire statistics (diagnostics; "Remote batched reads" evaluation).
-    stats: struct { round_trips: u64 = 0, bytes_sent: u64 = 0, bytes_received: u64 = 0 } = .{},
+    /// Cache counters serve the spec "Cache design — Inspection API"
+    /// points: a certificate reply is a HIT (the cached copy was valid,
+    /// no payload crossed), a value reply a MISS (the payload was
+    /// fetched), and every removal by pruning/invalidation an EVICTION.
+    /// `entries` lives in `cache.count()`; `evictions` counts removals,
+    /// NOT a bounded-capacity policy — the client cache is unbounded and
+    /// pruned by the change stream.
+    stats: struct {
+        round_trips: u64 = 0,
+        bytes_sent: u64 = 0,
+        bytes_received: u64 = 0,
+        cache_hits: u64 = 0,
+        cache_misses: u64 = 0,
+        cache_evictions: u64 = 0,
+    } = .{},
 
     /// Connect and open an authenticated session.
     pub fn connect(alloc: std.mem.Allocator, host: []const u8, port: u16, token: [16]u8) !*Client {
@@ -257,11 +271,13 @@ pub const Client = struct {
             if (entry.kind == .certificate) {
                 // Certificate: the cached copy is valid for this snapshot.
                 const cached = self.client.cache.get(serial) orelse return error.ProtocolMismatch;
+                self.client.stats.cache_hits += 1;
                 return .{ .edition = entry.edition, .class_id = entry.class_id, .payload = cached.payload };
             }
             // Value: replace the cache entry (immutable swap, INV-08).
             const owned = try self.client.arena_state.allocator().dupe(u8, entry.payload);
             try self.client.cache.put(a, serial, .{ .edition = entry.edition, .payload = owned });
+            self.client.stats.cache_misses += 1;
             return .{ .edition = entry.edition, .class_id = entry.class_id, .payload = owned };
         }
 
@@ -310,10 +326,12 @@ pub const Client = struct {
                 if (entry.kind == .absent) continue;
                 if (entry.kind == .certificate) {
                     const cached = self.client.cache.get(entry.serial) orelse return error.ProtocolMismatch;
+                    self.client.stats.cache_hits += 1;
                     out[i].payload = cached.payload;
                 } else {
                     const owned = try self.client.arena_state.allocator().dupe(u8, entry.payload);
                     try self.client.cache.put(a, entry.serial, .{ .edition = entry.edition, .payload = owned });
+                    self.client.stats.cache_misses += 1;
                     out[i].payload = owned;
                 }
             }
@@ -849,6 +867,64 @@ pub const Client = struct {
         descriptor_hash: u64,
     };
     pub const SchemaInfo = struct { classes: []ClassInfo, dynamic: []DynPropInfo, methods: []MethodInfo };
+
+    /// Server diagnostic snapshot (protocol v9 `get_status`; spec
+    /// "Diagnostics — Inspection API" remainder). Field meanings mirror
+    /// `Database.Inspection`; the conflict histogram is indexed by
+    /// `ConflictKind` declaration order (the count arrives on the wire
+    /// so an older client can skip extra buckets).
+    pub const StatusInfo = struct {
+        snapshot_seq_current: u64,
+        txns_begun: u64,
+        txns_completed: u64,
+        txns_discarded: u64,
+        commits: u64,
+        conflicts: []u64,
+        commit_latency_ema_ns: u64,
+        commit_latency_samples: u64,
+        object_reads: u64,
+        collection_reads: u64,
+        notification_backlog: u64,
+        notification_subscribers: u32,
+        notification_ever_overflowed: bool,
+        wal_log_pages: u64,
+        wal_checkpointed_pages: u64,
+        freelist_pages: u64,
+        migration_shadow_rows: u64,
+    };
+
+    /// Fetch the authority's diagnostic snapshot (protocol v9). Arena-
+    /// owned; valid until the next client-arena reset.
+    pub fn getStatus(self: *Client) !StatusInfo {
+        const a = self.arena_state.allocator();
+        const body = try self.request(.get_status, &.{});
+        var dec = protocol.Decoder.init(body);
+        var s: StatusInfo = undefined;
+        s.snapshot_seq_current = try dec.u64v();
+        s.txns_begun = try dec.u64v();
+        s.txns_completed = try dec.u64v();
+        s.txns_discarded = try dec.u64v();
+        s.commits = try dec.u64v();
+        const nkinds = try dec.u32v();
+        // Bounded: the count is the SERVER's ConflictKind arity; a
+        // hostile/garbled count must not drive a huge allocation.
+        if (nkinds > 256) return error.ProtocolMismatch;
+        const conflicts = try a.alloc(u64, nkinds);
+        for (conflicts) |*n| n.* = try dec.u64v();
+        s.conflicts = conflicts;
+        s.commit_latency_ema_ns = try dec.u64v();
+        s.commit_latency_samples = try dec.u64v();
+        s.object_reads = try dec.u64v();
+        s.collection_reads = try dec.u64v();
+        s.notification_backlog = try dec.u64v();
+        s.notification_subscribers = try dec.u32v();
+        s.notification_ever_overflowed = (try dec.u8v()) != 0;
+        s.wal_log_pages = try dec.u64v();
+        s.wal_checkpointed_pages = try dec.u64v();
+        s.freelist_pages = try dec.u64v();
+        s.migration_shadow_rows = try dec.u64v();
+        return s;
+    }
 
     /// Full schema metadata over the wire (protocol v5): registered
     /// classes (layout version + parent) and every dynamic-property

@@ -86,6 +86,11 @@ pub fn Queue(comptime capacity: usize) type {
         head: usize = 0,
         len: usize = 0,
         overflowed: bool = false,
+        /// Sticky inspection flag (spec "Notification backlog"): set on
+        /// the FIRST overflow and never cleared — an inspector must see
+        /// the history even after a dispatch consumed the per-delivery
+        /// `overflowed` resync latch above.
+        ever_overflowed: bool = false,
         mutex: Mutex = .{},
         subscribers: std.ArrayList(Subscriber) = .empty,
         subscriber_alloc: std.mem.Allocator,
@@ -133,6 +138,30 @@ pub fn Queue(comptime capacity: usize) type {
             if (n.topic.len > 0) self.subscriber_alloc.free(n.topic);
         }
 
+        /// Inspection API: queued-but-undelivered notification count
+        /// (spec "Notification backlog").
+        pub fn backlogLen(self: *Self) u64 {
+            self.mutex.lock();
+            defer self.mutex.unlock();
+            return self.len;
+        }
+
+        /// Inspection API: live subscriber count.
+        pub fn subscriberCount(self: *Self) u32 {
+            self.mutex.lock();
+            defer self.mutex.unlock();
+            return @intCast(self.subscribers.items.len);
+        }
+
+        /// Inspection API: has the queue ever dropped an entry to
+        /// overflow since init? Sticky (unlike the per-dispatch resync
+        /// latch) so an inspector sees the history even after delivery.
+        pub fn everOverflowed(self: *Self) bool {
+            self.mutex.lock();
+            defer self.mutex.unlock();
+            return self.ever_overflowed;
+        }
+
         /// Enqueue one notification; drops the oldest entry on overflow and
         /// latches the resynchronisation indication. Queue-owns the topic
         /// bytes (the staging arena dies with the commit); an allocation
@@ -150,6 +179,7 @@ pub fn Queue(comptime capacity: usize) type {
                 self.head = (self.head + 1) % capacity;
                 self.len -= 1;
                 self.overflowed = true;
+                self.ever_overflowed = true;
             }
             self.items[(self.head + self.len) % capacity] = n;
             self.len += 1;

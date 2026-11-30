@@ -1579,3 +1579,89 @@ test "v6: reads carry the stored class_id — base and subclass, value + certifi
         _ = try tx.commit(null);
     }
 }
+
+// ---------------------------------------------------------------------------
+// Protocol v9: get_status — the Inspection API over the wire
+// ---------------------------------------------------------------------------
+
+test "wire get_status: diagnostic snapshot round-trips and counts move" {
+    var env = try Env.init();
+    defer env.deinit();
+    const c = try env.client();
+    defer c.close();
+
+    // Baseline: counters reflect this authority's lifetime so far.
+    const s0 = try c.getStatus();
+    try std.testing.expectEqual(@as(u64, 0), s0.notification_backlog);
+    try std.testing.expectEqual(@as(u64, 0), s0.migration_shadow_rows);
+    // Conflict histogram arrives with the server's ConflictKind arity.
+    try std.testing.expectEqual(@as(usize, @intFromEnum(zom.ConflictKind.instance_conflict) + 1), s0.conflicts.len);
+    for (s0.conflicts) |n| try std.testing.expectEqual(@as(u64, 0), n);
+    const commits0 = s0.commits;
+
+    // Commit two objects remotely.
+    {
+        var tx = try c.begin(.read_write);
+        _ = try tx.create(class_id, layout, try encodeCustomer(c.arena_state.allocator(), "S1", 1));
+        _ = try tx.create(class_id, layout, try encodeCustomer(c.arena_state.allocator(), "S2", 2));
+        _ = try tx.commit(null);
+    }
+
+    const s1 = try c.getStatus();
+    try std.testing.expectEqual(commits0 + 1, s1.commits);
+    try std.testing.expectEqual(@as(u64, 1), s1.commit_latency_samples);
+    try std.testing.expect(s1.commit_latency_ema_ns > 0);
+    // begun = completed + discarded with no live transactions.
+    try std.testing.expectEqual(s1.txns_completed + s1.txns_discarded, s1.txns_begun);
+    // Storage status is present (checkpoint counters sane).
+    try std.testing.expect(s1.wal_checkpointed_pages <= s1.wal_log_pages);
+}
+
+test "wire client cache stats: hits, misses, evictions" {
+    var env = try Env.init();
+    defer env.deinit();
+    const c = try env.client();
+    defer c.close();
+
+    var serial: u64 = 0;
+    {
+        var tx = try c.begin(.read_write);
+        serial = (try tx.create(class_id, layout, try encodeCustomer(c.arena_state.allocator(), "W", 7))).serial;
+        _ = try tx.commit(null);
+    }
+    try std.testing.expectEqual(@as(u64, 0), c.stats.cache_misses);
+
+    // First read: MISS (payload fetched, entry cached).
+    {
+        var tx = try c.begin(.read_only);
+        _ = try tx.read(serial);
+        _ = try tx.commit(null);
+    }
+    try std.testing.expectEqual(@as(u64, 1), c.stats.cache_misses);
+    try std.testing.expectEqual(@as(u64, 0), c.stats.cache_hits);
+
+    // Second read in a NEW transaction: HIT (edition certificate; the
+    // snapshot still sees the same edition).
+    {
+        var tx = try c.begin(.read_only);
+        _ = try tx.read(serial);
+        _ = try tx.commit(null);
+    }
+    try std.testing.expectEqual(@as(u64, 1), c.stats.cache_hits);
+
+    // A remote commit of a change to the object prunes the client's own
+    // staged serial from the cache: one eviction.
+    {
+        var tx = try c.begin(.read_write);
+        _ = try tx.read(serial);
+        const payload = try zom.codec.decode(Customer, (try tx.read(serial)).payload, c.arena_state.allocator());
+        var updated = payload;
+        updated.credit_limit = 8;
+        var buf: std.ArrayList(u8) = .empty;
+        try zom.codec.encode(Customer, c.arena_state.allocator(), &updated, &buf);
+        try tx.update(serial, class_id, layout, buf.items);
+        _ = try tx.commit(null);
+    }
+    try std.testing.expectEqual(@as(u64, 1), c.stats.cache_evictions);
+    try std.testing.expectEqual(@as(usize, 0), c.cache.count());
+}

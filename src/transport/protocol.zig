@@ -26,7 +26,12 @@ const std = @import("std");
 /// `descriptor_hash` pin (deterministic over every descriptor field) so
 /// a client that pinned a surface can DETECT a descriptor changed under
 /// a stable method_id; `registerMethod` rejects duplicate ids outright.
-pub const protocol_version: u32 = 8;
+/// v9: new `get_status` op — the server's diagnostic snapshot (spec
+/// "Diagnostics — Inspection API" remainder: transaction/commit/conflict
+/// counters, commit-latency estimate, access counts, notification
+/// backlog, storage/checkpoint status, migration state). Read-only,
+/// no transaction context.
+pub const protocol_version: u32 = 9;
 pub const max_frame_len: u32 = 1 << 20;
 
 pub const Op = enum(u16) {
@@ -75,6 +80,9 @@ pub const Op = enum(u16) {
     emit_event = 40,
     mk_get = 41,
     mk_count = 42,
+    /// Server diagnostic snapshot (protocol v9; spec "Diagnostics —
+    /// Inspection API"). No transaction context; handled without one.
+    get_status = 43,
 };
 
 /// Stable error categories (spec.md "Error model"). Values never change.

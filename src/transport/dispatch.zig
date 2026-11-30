@@ -84,6 +84,31 @@ pub fn dispatch(state: *Server.ConnState, hdr: protocol.RequestHeader, dec: *pro
                 }
             }
         },
+        .get_status => {
+            // Protocol v9: the diagnostic snapshot (spec "Diagnostics —
+            // Inspection API"). Read-only, no transaction context.
+            const info = try state.server.db.inspect();
+            try enc.u64v(a, info.snapshot_seq_current);
+            try enc.u64v(a, info.txns_begun);
+            try enc.u64v(a, info.txns_completed);
+            try enc.u64v(a, info.txns_discarded);
+            try enc.u64v(a, info.commits);
+            // Conflict histogram: count first, then one u64v per kind in
+            // declaration order (the client reconstructs by index).
+            try enc.u32v(a, @intCast(info.conflicts.len));
+            for (info.conflicts) |n| try enc.u64v(a, n);
+            try enc.u64v(a, info.commit_latency_ema_ns);
+            try enc.u64v(a, info.commit_latency_samples);
+            try enc.u64v(a, info.object_reads);
+            try enc.u64v(a, info.collection_reads);
+            try enc.u64v(a, info.notification_backlog);
+            try enc.u32v(a, info.notification_subscribers);
+            try enc.u8v(a, @intFromBool(info.notification_ever_overflowed));
+            try enc.u64v(a, info.wal_log_pages);
+            try enc.u64v(a, info.wal_checkpointed_pages);
+            try enc.u64v(a, info.freelist_pages);
+            try enc.u64v(a, info.migration_shadow_rows);
+        },
         .begin_transaction => {
             const mode_raw = try dec.u8v();
             const mode: transaction_mod.Mode = switch (mode_raw) {

@@ -725,3 +725,188 @@ test "shared transients: discovery by type (no handle tables)" {
     try db.setSharedTransient(again, .credit_limit, @as(i64, 42));
     try std.testing.expectEqual(@as(i64, 42), try db.getSharedTransient(t, .credit_limit));
 }
+
+// ---------------------------------------------------------------------------
+// Inspection — diagnostics remainder (spec v0.2 Implementation-status gap)
+// ---------------------------------------------------------------------------
+
+test "inspection: diagnostics counters track the transaction lifecycle" {
+    var tdb = try TestDb.init();
+    defer tdb.deinit();
+
+    const db = try tdb.open();
+    defer db.close();
+    var session = db.session();
+    defer session.deinit();
+
+    var c: zom.Ref(Customer) = undefined;
+    {
+        var tx = try session.begin(.read_write);
+        defer tx.deinit();
+        c = try tx.create(Customer, .{ .name = "A", .credit_limit = 1 });
+        _ = try expectCommitted(try tx.commit());
+    }
+    // A discarded transaction: begin, write, abort (never committed).
+    {
+        var tx = try session.begin(.read_write);
+        defer tx.deinit();
+        _ = try tx.create(Customer, .{ .name = "B", .credit_limit = 2 });
+        tx.abort();
+    }
+    // A read-only transaction completes via validateOnly; its snapshot
+    // read of the committed customer records an object read.
+    {
+        var tx = try session.begin(.read_only);
+        defer tx.deinit();
+        _ = try tx.get(c, .name);
+        _ = try expectCommitted(try tx.commit());
+    }
+
+    const info = try db.inspect();
+    // begun = completed + discarded (no live transactions at inspect).
+    try std.testing.expectEqual(
+        info.txns_completed + info.txns_discarded,
+        info.txns_begun,
+    );
+    // One durable commit (the first), one validateOnly completion, one
+    // discard.
+    try std.testing.expectEqual(@as(u64, 1), info.commits);
+    try std.testing.expectEqual(@as(u64, 2), info.txns_completed);
+    try std.testing.expectEqual(@as(u64, 1), info.txns_discarded);
+    // Latency estimated from exactly the durable commits (validateOnly
+    // produces no new sequence and is not sampled).
+    try std.testing.expectEqual(@as(u64, 1), info.commit_latency_samples);
+    try std.testing.expect(info.commit_latency_ema_ns > 0);
+    // The read-only get went to the snapshot (read-your-writes on staged
+    // objects never touches it, so exactly one object read here).
+    try std.testing.expectEqual(@as(u64, 1), info.object_reads);
+    // Snapshot position is the current committed sequence.
+    try std.testing.expectEqual(info.commit_seq, info.snapshot_seq_current);
+}
+
+test "inspection: conflict histogram buckets by ConflictKind" {
+    var tdb = try TestDb.init();
+    defer tdb.deinit();
+
+    const db = try tdb.open();
+    defer db.close();
+    var session = db.session();
+    defer session.deinit();
+
+    var c: zom.Ref(Customer) = undefined;
+    {
+        var tx = try session.begin(.read_write);
+        defer tx.deinit();
+        c = try tx.create(Customer, .{ .name = "C", .credit_limit = 3 });
+        _ = try expectCommitted(try tx.commit());
+    }
+
+    // Hold a read-set entry on the customer, then let another commit
+    // change its edition, then commit: edition_mismatch conflict value.
+    var holder = try session.begin(.read_write);
+    defer holder.deinit();
+    _ = try holder.get(c, .name);
+    {
+        var tx = try session.begin(.read_write);
+        defer tx.deinit();
+        try tx.set(c, .credit_limit, @as(i64, 9));
+        _ = try expectCommitted(try tx.commit());
+    }
+    _ = try holder.get(c, .name);
+    const result = try holder.commit();
+    try std.testing.expect(result == .conflict);
+    try std.testing.expectEqual(zom.ConflictKind.edition_mismatch, result.conflict.kind);
+
+    const info = try db.inspect();
+    const idx = @intFromEnum(zom.ConflictKind.edition_mismatch);
+    try std.testing.expectEqual(@as(u64, 1), info.conflicts[idx]);
+    // All other buckets empty.
+    for (info.conflicts, 0..) |n, i| {
+        if (i != idx) try std.testing.expectEqual(@as(u64, 0), n);
+    }
+    // The conflicted transaction counts as discarded (aborted inside
+    // rollbackConflict), not completed.
+    try std.testing.expectEqual(
+        info.txns_completed + info.txns_discarded,
+        info.txns_begun,
+    );
+}
+
+test "inspection: notification backlog and subscriber counters" {
+    var tdb = try TestDb.init();
+    defer tdb.deinit();
+
+    const db = try tdb.open();
+    defer db.close();
+
+    const info0 = try db.inspect();
+    try std.testing.expectEqual(@as(u64, 0), info0.notification_backlog);
+    try std.testing.expectEqual(@as(u32, 0), info0.notification_subscribers);
+    try std.testing.expect(!info0.notification_ever_overflowed);
+
+    // A commit's enqueue+dispatch pair drains to zero subscribers, so
+    // the BACKLOG counter is exercised by enqueue-without-dispatch
+    // (exactly the state an inspector must be able to observe).
+    db.notifications.enqueue(.{ .kind = .object_changed, .serial = 42, .commit_sequence = 1 });
+    db.notifications.enqueue(.{ .kind = .object_deleted, .serial = 43, .commit_sequence = 2 });
+    const info1 = try db.inspect();
+    try std.testing.expectEqual(@as(u64, 2), info1.notification_backlog);
+
+    const Sink = struct {
+        seen: usize = 0,
+        fn cb(ctx: *anyopaque, n: zom.Notification) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.seen += 1;
+            _ = n;
+        }
+    };
+    var sink = Sink{};
+    try db.notifications.subscribe(.{
+        .ctx = &sink,
+        .callback = Sink.cb,
+    });
+    const info2 = try db.inspect();
+    try std.testing.expectEqual(@as(u32, 1), info2.notification_subscribers);
+    try std.testing.expectEqual(@as(u64, 2), info2.notification_backlog);
+
+    db.notifications.dispatch();
+    try std.testing.expectEqual(@as(usize, 2), sink.seen);
+    const info3 = try db.inspect();
+    try std.testing.expectEqual(@as(u64, 0), info3.notification_backlog);
+    try std.testing.expectEqual(@as(u32, 1), info3.notification_subscribers);
+}
+
+test "inspection: storage status, migration state, collection access" {
+    var tdb = try TestDb.init();
+    defer tdb.deinit();
+
+    const db = try tdb.open();
+    defer db.close();
+    var session = db.session();
+    defer session.deinit();
+
+    // Create a set collection and read its members in a LATER
+    // transaction (the snapshot path records the revision dependency).
+    var coll_serial: u64 = 0;
+    {
+        var tx = try session.begin(.read_write);
+        defer tx.deinit();
+        coll_serial = try tx.createSetRaw(8001);
+        _ = try expectCommitted(try tx.commit());
+    }
+    {
+        var tx = try session.begin(.read_only);
+        defer tx.deinit();
+        const mem = try tx.setMembersRaw(coll_serial, std.testing.allocator);
+        defer std.testing.allocator.free(mem);
+        _ = try expectCommitted(try tx.commit());
+    }
+
+    const info = try db.inspect();
+    // Storage/checkpoint status: checkpointed pages can never exceed
+    // the WAL's log pages; the migration state is idle (no shadow rows).
+    try std.testing.expect(info.wal_checkpointed_pages <= info.wal_log_pages);
+    try std.testing.expectEqual(@as(u64, 0), info.migration_shadow_rows);
+    // The setMembersRaw read recorded a collection revision dependency.
+    try std.testing.expectEqual(@as(u64, 1), info.collection_reads);
+}

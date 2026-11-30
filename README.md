@@ -320,7 +320,7 @@ const result = try tx.read(serial);                   // + readBatch with editio
 try tx.commit(.{ .client_id = id, .request_id = rid, .request_seq = seq });
 ```
 
-- Token-authenticated TCP, protocol version 8 (wire handshake gates
+- Token-authenticated TCP, protocol version 9 (wire handshake gates
   compatibility, not the zom version string).
 - The client caches reads and validates them by edition certificate
   inside the server's transaction snapshot — stale caches never serve
@@ -352,6 +352,16 @@ try tx.commit(.{ .client_id = id, .request_id = rid, .request_seq = seq });
   are pinned by test: callbacks run OUTSIDE the writer coordinator and
   never inside the committing transaction (a callback may safely open
   and commit its own separate transaction from within delivery).
+- **Server diagnostics over the wire** (protocol v9 `get_status`,
+  spec "Diagnostics — Inspection API"): `client.getStatus()` returns
+  the authority's runtime counters — transaction
+  begun/completed/discarded, durable commits, per-`ConflictKind`
+  conflict histogram, commit-latency estimate, object/collection
+  access counts, notification backlog and subscriber count, WAL
+  checkpoint and freelist status, and migration-shadow rows. The
+  embedded `Database.inspect()` exposes the same snapshot plus the
+  object/collection/edge/outcome totals. Counters are per-open
+  (in-memory); durable history stays in the event log.
 - **Ordered change stream:** `subscribeChanges()` → cursor,
   `pollChanges(timeout_ms)` → durable change batches.
 - **Event outbox:** events staged with `tx.emitEvent` are persisted
