@@ -1524,7 +1524,7 @@ Next cycle:
 - Orb emulator still absent — option B beyond runner-only scm work
   remains gated.
 
-### 2026-11-30 — cycle: Inspection API completed + wire get_status, protocol v9 (commit pending)
+### 2026-11-30 — cycle: Inspection API completed + wire get_status, protocol v9 (commit ae41f20, pushed)
 
 Done (option A — the top candidate the spec v0.2 cycle flagged: the
 Inspection API is a P1 MUST and was only half-exposed):
