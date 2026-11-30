@@ -342,6 +342,16 @@ try tx.commit(.{ .client_id = id, .request_id = rid, .request_seq = seq });
   under a stable method id. `registerMethod` rejects duplicate ids
   outright (a re-register used to shadow the first silently), so wire
   clients discover the callable surface and can DETECT it moving.
+- **No client callback channel** (spec "Transaction placement", P2
+  SHOULD on rejecting client callbacks from server-executed methods):
+  the protocol has no operation that lets a method invoke code on the
+  calling client — a method body runs server-side in the caller's
+  transaction and returns one output blob, so uncontrolled re-entrancy
+  is impossible by construction. The only application code the runtime
+  invokes is the embedded notification callback, and its delivery rules
+  are pinned by test: callbacks run OUTSIDE the writer coordinator and
+  never inside the committing transaction (a callback may safely open
+  and commit its own separate transaction from within delivery).
 - **Ordered change stream:** `subscribeChanges()` → cursor,
   `pollChanges(timeout_ms)` → durable change batches.
 - **Event outbox:** events staged with `tx.emitEvent` are persisted
