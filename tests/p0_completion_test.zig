@@ -387,3 +387,51 @@ test "fault after_backend_commit: outcome unknown, lookup resolves (T-20 style)"
     try std.testing.expect(rec != null);
     try std.testing.expectEqual(committed_seq, rec.?.commit_sequence);
 }
+
+test "limits: every materializing cursor face charges the one budget" {
+    var tdb = try TestDb.init();
+    defer tdb.deinit();
+
+    const db = try tdb.openLimited(.{ .max_iterators = 2 });
+    defer db.close();
+    var session = db.session();
+    defer session.deinit();
+
+    var seq_oid: zom.Oid = undefined;
+    {
+        var tx = try session.begin(.read_write);
+        defer tx.deinit();
+        const c = try tx.create(Customer, .{ .name = "own", .credit_limit = 0 });
+        const seq = try tx.createSeq(Customer);
+        try tx.seqAppend(seq, c);
+        seq_oid = seq.oid;
+        _ = try expectCommitted(try tx.commit());
+    }
+    {
+        var tx = try session.begin(.read_only);
+        defer tx.deinit();
+        const seq = zom.SeqRef(Customer).fromOid(seq_oid);
+        _ = try tx.seqIter(seq); // typed face: cursor 1
+        const raw = try tx.seqMembersRaw(seq_oid.serial, std.testing.allocator); // Raw face: cursor 2
+        defer std.testing.allocator.free(raw);
+        // The budget is SHARED across faces: any third materializing
+        // scan is over it, typed or raw.
+        try std.testing.expectError(error.ResourceLimitExceeded, tx.seqIter(seq));
+        try std.testing.expectError(error.ResourceLimitExceeded, tx.allInstances(Customer));
+        try std.testing.expectError(
+            error.ResourceLimitExceeded,
+            tx.setMembersRaw(seq_oid.serial, std.testing.allocator), // wrong kind; the charge comes first
+        );
+    }
+
+    // A fresh transaction starts with a fresh budget.
+    {
+        var tx = try session.begin(.read_only);
+        defer tx.deinit();
+        const seq = zom.SeqRef(Customer).fromOid(seq_oid);
+        _ = try tx.seqIter(seq);
+        const raw = try tx.seqMembersRaw(seq_oid.serial, std.testing.allocator);
+        defer std.testing.allocator.free(raw);
+        _ = try expectCommitted(try tx.commit());
+    }
+}

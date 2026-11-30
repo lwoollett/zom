@@ -80,7 +80,14 @@ pub const Limits = struct {
     max_staged_objects: u64 = 10_000,
     /// Maximum total encoded bytes staged in the overlay.
     max_staged_bytes: u64 = 16 << 20,
-    /// Maximum collection/object iterators opened by one transaction.
+    /// Maximum server-side cursors opened by one transaction (spec
+    /// "Resource controls": collection iterator count; "Remote
+    /// transactions": cursor count). Every materializing membership /
+    /// relationship / class-extent scan charges one — the typed
+    /// iterators AND the Raw faces the wire uses — so a remote
+    /// transaction's cursor count is bounded like every other resource.
+    /// Point lookups (mk_get, dict_get, set_contains, read) do not open
+    /// cursors and are covered by max_reads instead.
     max_iterators: u64 = 1_000,
 };
 

@@ -1665,3 +1665,79 @@ test "wire client cache stats: hits, misses, evictions" {
     try std.testing.expectEqual(@as(u64, 1), c.stats.cache_evictions);
     try std.testing.expectEqual(@as(usize, 0), c.cache.count());
 }
+
+test "resource controls: the wire cursor count is bounded (protocol ops share max_iterators)" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    var env = try Env.init();
+    defer env.deinit();
+    // Server-side cursor budget of TWO on the authority (limits are read
+    // at transaction begin).
+    env.db.limits.max_iterators = 2;
+    const c = try env.client();
+    defer c.close();
+    try registerV5Fixtures(env.db);
+
+    // Seed: one roster + two players (mk dict rel 930), one set.
+    var roster_serial: u64 = 0;
+    var set_serial: u64 = 0;
+    {
+        const tx = try c.begin(.read_write);
+        var buf: std.ArrayList(u8) = .empty;
+        var value = Roster{ .name = "budget" };
+        try zom.codec.encode(Roster, a, &value, &buf);
+        roster_serial = (try tx.create(9201, 1, buf.items)).serial;
+        for ([_]i64{ 1, 2 }) |slot| {
+            var pbuf: std.ArrayList(u8) = .empty;
+            var pv = Player{
+                .name = "p",
+                .slot = slot,
+                .roster = zom.Ref(Roster).fromOid(.{ .database_id = c.database_id, .serial = roster_serial }),
+            };
+            try zom.codec.encode(Player, a, &pv, &pbuf);
+            _ = try tx.create(9202, 1, pbuf.items);
+        }
+        set_serial = try tx.createSet(9201);
+        _ = try tx.commit(null);
+    }
+
+    // Remote cursor 1 (set_members) + cursor 2 (mkEntries) are allowed;
+    // the THIRD server-side cursor in the same remote transaction is
+    // rejected with the structured resource-limit error.
+    {
+        const tx = try c.begin(.read_only);
+        _ = try tx.setMembers(set_serial); // cursor 1
+        _ = try tx.mkEntries(930, roster_serial); // cursor 2
+        try std.testing.expectError(error.ResourceLimitExceeded, tx.allInstances(9201)); // cursor 3
+        // Point operations are NOT cursor opens: reads/point-seeks still
+        // work and the transaction commits.
+        var kbuf: [8]u8 = undefined;
+        _ = try tx.mkGet(930, roster_serial, zom.encodeKey(i64, @as(i64, 1), &kbuf));
+        _ = try tx.commit(null);
+    }
+
+    // A FRESH transaction gets a fresh budget (per-transaction counter).
+    {
+        const tx = try c.begin(.read_only);
+        _ = try tx.setMembers(set_serial);
+        _ = try tx.mkEntries(930, roster_serial);
+        _ = try tx.commit(null);
+    }
+
+    // Embedded parity: the same budget shapes the embedded face — this
+    // embedded transaction's OWN two cursors exhaust it, a third is
+    // rejected (counters are per-transaction, embedded or remote alike).
+    var session = env.db.session();
+    defer session.deinit();
+    {
+        var etx = try session.begin(.read_only);
+        defer etx.deinit();
+        _ = try etx.mkIterRaw(roster_serial, 930, a); // embedded cursor 1
+        _ = try etx.mkIterRaw(roster_serial, 930, a); // embedded cursor 2
+        var kbuf: [8]u8 = undefined;
+        _ = try etx.mkGetRaw(roster_serial, 930, zom.encodeKey(i64, @as(i64, 1), &kbuf)); // point op: no charge
+        try std.testing.expectError(error.ResourceLimitExceeded, etx.mkIterRaw(roster_serial, 930, a)); // cursor 3 > budget 2
+    }
+}
