@@ -751,6 +751,97 @@ test "remote commits deliver runtime notifications on the server" {
     try std.testing.expectEqual(@as(u64, 1), collector.changed.load(.monotonic));
 }
 
+// ---------------------------------------------------------------------------
+// Re-entrancy / delivery-rule pins (spec "Delivery rules" + "Transaction
+// placement"): the notification callback is the only application code the
+// server ever invokes. There is no client callback channel (see README),
+// so the P2 SHOULD "reject client callbacks from within server-executed
+// transactional methods" is satisfied structurally; what CAN be pinned is
+// the delivery rule that remains testable: a callback runs OUTSIDE the
+// writer coordinator and never inside the committing transaction — a
+// callback that opens and commits its own transaction must complete, and
+// its commit must be a SEPARATE commit sequence.
+// ---------------------------------------------------------------------------
+
+const CommittingCallback = struct {
+    db: *zom.Database,
+    busy: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    completed: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+    created_serial: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+    commit_seq: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+
+    fn callback(ctx: *anyopaque, n: zom.Notification) void {
+        const self: *CommittingCallback = @ptrCast(@alignCast(ctx));
+        if (n.kind != .object_changed) return;
+        // Our own commit below fires another object_changed whose dispatch
+        // re-enters THIS callback from the nested commit — one guard level,
+        // then drop (duplicate delivery is permitted; reentrant commit
+        // storms are the subscriber's problem to bound).
+        if (self.busy.swap(true, .monotonic)) return;
+        defer self.busy.store(false, .monotonic);
+        // The re-entrant part: begin + commit a whole NEW transaction from
+        // inside the callback. Legal iff callbacks run outside the writer
+        // coordinator (a violation deadlocks here on the coordinator) and
+        // outside the committing transaction (a violation nests into it).
+        var session = self.db.session();
+        defer session.deinit();
+        var tx = session.begin(.read_write) catch return;
+        defer tx.deinit();
+        const created = tx.create(Customer, .{ .name = "from-callback", .credit_limit = 5 }) catch return;
+        const r = tx.commit() catch return;
+        switch (r) {
+            .committed => |c| {
+                self.created_serial.store(created.oid.serial, .monotonic);
+                self.commit_seq.store(c.commit_sequence, .monotonic);
+                _ = self.completed.fetchAdd(1, .monotonic);
+            },
+            .conflict => {},
+        }
+    }
+};
+
+test "delivery rules: a notification callback commits its own transaction (outside the coordinator)" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+
+    var env = try Env.init();
+    defer env.deinit();
+
+    var cb = CommittingCallback{ .db = env.db };
+    try env.db.notifications.subscribe(.{ .ctx = &cb, .callback = CommittingCallback.callback });
+
+    const c = try env.client();
+    defer c.close();
+    var client_serial: u64 = 0;
+    {
+        const tx = try c.begin(.read_write);
+        client_serial = (try tx.create(class_id, layout, try encodeCustomer(arena_state.allocator(), "n", 1))).serial;
+        _ = try expectCommittedSeq(try tx.commit(null));
+    }
+
+    // Dispatch is synchronous at commit (before the response), so the
+    // callback's nested transaction has fully committed by the time the
+    // client's commit() returns — a deadlock would have hung above.
+    try std.testing.expectEqual(@as(u64, 1), cb.completed.load(.monotonic));
+    const cb_serial = cb.created_serial.load(.monotonic);
+    try std.testing.expect(cb_serial != 0);
+    try std.testing.expect(cb_serial != client_serial);
+
+    // The callback's commit is a SEPARATE durable commit — not staged into
+    // the committing transaction (which was seq 1, the client's only write).
+    try std.testing.expectEqual(@as(u64, 2), cb.commit_seq.load(.monotonic));
+
+    // Both objects are durable and readable over the wire.
+    {
+        const tx = try c.begin(.read_only);
+        const r = try tx.read(cb_serial);
+        const value = try zom.codec.decode(Customer, r.payload, arena_state.allocator());
+        try std.testing.expectEqualStrings("from-callback", value.name);
+        try std.testing.expectEqual(@as(i64, 5), value.credit_limit);
+        _ = try tx.commit(null);
+    }
+}
+
 test "notifications: class_id on changed and deleted objects" {
     var tmp = std.testing.tmpDir(.{});
     const path = try std.fmt.allocPrintSentinel(std.testing.allocator, ".zig-cache/tmp/{s}/t.db", .{tmp.sub_path}, 0);

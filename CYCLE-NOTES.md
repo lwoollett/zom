@@ -1388,3 +1388,68 @@ Next cycle:
   the exact seeds again).
 - Orb emulator still absent — option B beyond runner-only scm work
   remains gated.
+
+### 2026-11-30 — cycle: re-entrancy design pass — the P2 SHOULD is vacuously satisfied, pinned by test (commit pending)
+
+Done (option A — the design pass flagged two cycles running: the
+"Transaction placement" P2 SHOULD "reject client callbacks from within
+server-executed transactional methods"):
+
+- The design question is now ANSWERED, not deferred: **there is no
+  client callback channel**. The wire protocol has no operation that
+  lets a method body invoke code on the calling client — execute_method
+  runs server-side inside the caller's transaction and returns one
+  output blob. Uncontrolled re-entrancy is impossible BY CONSTRUCTION;
+  the SHOULD is vacuously satisfied and needs no rejection machinery.
+  Documented in README's remote-access section ("No client callback
+  channel") so the conclusion survives without anyone re-deriving it.
+- What IS testable in the same spec section — the "Delivery rules"
+  invariants ("Callbacks execute outside the writer coordinator",
+  "MUST NOT run inside the committing transaction") — had no test. New
+  pin test in p2_notifications_test.zig: a notification callback opens
+  and commits a whole NEW transaction from inside delivery. This would
+  deadlock if callbacks held the writer coordinator, and would nest into
+  the committing transaction if dispatch ran inside it — instead it
+  commits as a SEPARATE commit sequence (seq 2, distinct serial, both
+  objects durable and wire-readable afterwards). The callback carries a
+  one-level busy guard because its own nested commit re-enters dispatch
+  (duplicate delivery is permitted; bounding reentrant storms is the
+  subscriber's contract).
+- Design conclusion for future cycles: the runtime's only invoked
+  application code is the embedded notification callback — keep it that
+  way. Any future feature that gives methods a way to call back into the
+  client (streaming results, interactive transactions) MUST introduce
+  the rejection the SHOULD names at the same time.
+
+Verified: `zig build test` Debug exit 0; ReleaseSafe exit 0 — each with
+the known lone scm_interp_test ghost `failed command`, dismissed
+standalone on the exact seeds (241/241 both modes, fourteenth
+consecutive cycle of the rerun convention). `zig build run` embedded
+demo OK; `zig build examples` OK.
+
+Learned:
+- A "SHOULD reject X" row can be SATISFIED by absence: the right output
+  of the design pass was a documented structural argument (no callback
+  channel exists), not new enforcement code. Writing the README para
+  forced the audit of every path a method could invoke code through
+  (execute_method run pointer, notification callbacks, migration
+  hooks — only the first two exist).
+- The pinned delivery rules compose: "outside the coordinator" + "not
+  inside the committing transaction" is exactly the property that makes
+  a callback-committed transaction land as seq N+1 rather than
+  nesting. One test asserts both (it completes at all = no deadlock; it
+  is seq 2 = not staged into seq 1).
+- process_manage(wait)'s timeout clamps to 180s regardless of the
+  requested value — for the ~7min ReleaseSafe suite, poll repeatedly or
+  just wait(600) twice; the wait call returning early is not a failure.
+
+Next cycle:
+- The flagged-items well is now EMPTY: T-01..T-34 covered, mutation
+  matrix closed, spec P2 SHOULDs either implemented or documented as
+  structurally satisfied. Next meaningful work is a deliberate
+  spec-version bump/reconciliation sitting (spec.md v0.1 predates
+  protocol v6/v7/v8, dynamic-class membership, scm runner, subscription
+  targets, events-as-mutations) — too big for cron piecemeal.
+- The two named flakes remain unchased (dismissed standalone again).
+- Orb emulator still absent — option B beyond runner-only scm work
+  remains gated.
