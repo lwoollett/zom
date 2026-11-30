@@ -1605,3 +1605,75 @@ Next cycle:
   unchased (did not recur this cycle).
 - Orb emulator still absent — option B beyond runner-only scm work
   remains gated.
+
+### 2026-11-30 — cycle: cursor-count limit closed — every materializing scan face charges max_iterators (commit 288f4f2, pushed)
+
+Done (option A — the last named gap in the spec v0.2 Implementation-status
+table: "cursor-count limit not implemented"):
+
+- Audit found the gap's true shape: `max_iterators` EXISTED but only three
+  faces charged it (`setIter`, `dictIter`, `allInstancesRaw`). Every other
+  server-side cursor opened with NO charge — the wire Raw scans
+  (`setMembersRaw`, `seqMembersRaw`, `dictIterRaw`, `mkIterRaw`,
+  `inverseOfRaw`) and the typed `seqIter`/`mkIter`/`inverseOf`. A remote
+  transaction could scan unboundedly: exactly what spec "Remote
+  transactions MUST have ... cursor count" forbids, and the wire was the
+  WORST exposed face (a hostile client loops `set_members` forever).
+- Fix is six `try self.chargeIterator()` lines: every materializing
+  membership/relationship/class-extent scan face charges the ONE shared
+  per-transaction counter (wire/embedded parity for free — the wire ops
+  ARE the Raw faces). Point lookups (`mk_get`, `dict_get`, `set_contains`,
+  reads) stay uncharged — they are covered by `max_reads`, and the
+  Limits doc comment now records that division.
+- Verified NO internal caller breaks: commit/apply/certifier/rebuild paths
+  call none of the charged functions (grep), so a limit can never fire
+  mid-apply; the generative tester, bench, and scm interp loops are all
+  bounded per transaction (checked before running the suite).
+- Tests: embedded (p0_completion) — seqIter + seqMembersRaw share the
+  budget, a third scan of ANY face (typed or raw, including the
+  wrong-kind set probe on a sequence serial) is rejected; fresh budget
+  per transaction. Wire (remote_test) — budget 2 on the authority:
+  setMembers + mkEntries allowed, allInstances rejected
+  ResourceLimitExceeded, a point mkGet still works, the txn COMMITS, a
+  fresh remote txn passes; embedded mkIterRaw parity on the same db.
+  RED verified honestly: `git stash push src/` → both new tests fail;
+  pop → green.
+- Docs: spec.md Implementation-status row + the "Remote transactions"
+  inline note rewritten (the gap is closed — the row now states exactly
+  which faces charge); README limits paragraph updated.
+
+Verified: `zig build test` Debug 22/22 steps, 249/249 exit 0; ReleaseSafe
+22/22 steps, 249/249 exit 0 — each with the known lone scm_interp ghost
+`failed command`, dismissed standalone on the exact seeds (249/249 both
+modes, fifteenth consecutive cycle of the rerun convention). `zig build
+run` embedded demo OK; `zig build examples` OK. Pushed to origin (288f4f2).
+
+Learned:
+- The "cursor-count limit" was never a NEW mechanism — it was SIX missing
+  charge sites on a mechanism that already existed. The Implementation-
+  status table said "not implemented" when the truth was "implemented for
+  one face family only"; audit flagged gaps against the CODE, not just
+  the spec wording, before writing any.
+- Charge placement is semantics: putting `chargeIterator` BEFORE
+  `checkCollection` makes the wrong-kind probe deterministic (the limit
+  fires even though the collection check would also error). After the
+  check, a test could not distinguish "limit" from "wrong kind".
+- Counters are PER-TRANSACTION — the embedded-parity test draft assumed a
+  fresh embedded transaction inherits the remote txn's spent budget and
+  the runtime correctly refused (its counter was at 0). Same lesson as
+  prior cycles: when a resource assertion fails, suspect the test's
+  counter model first.
+- RemoteTxn.createSet returns the bare serial (not a result struct) and
+  `Transaction` methods need a `var` binding for the *self receiver —
+  two small compile iterations, both caught by filtered builds.
+
+Next cycle:
+- The Implementation-status table now has NO named gaps. Remaining open
+  items from prior cycles: the two named flakes (auction 0xb0b5ccf3,
+  scm_interp ghost — both dismissed-standalone again), and the "cheap
+  Encoder.reserveU32 for other count-prefixed responses" idea (only one
+  more response still uses the scratch-Encoder dance).
+- Option C candidates: a new example exercising dynamic properties or
+  the outbox (no example uses emitEvent yet; till uses typed receipts).
+- Orb emulator still absent — option B beyond runner-only scm work
+  remains gated.
