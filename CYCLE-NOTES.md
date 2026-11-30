@@ -1453,3 +1453,73 @@ Next cycle:
 - The two named flakes remain unchased (dismissed standalone again).
 - Orb emulator still absent — option B beyond runner-only scm work
   remains gated.
+
+### 2026-11-30 — cycle: spec.md v0.2 — the reconciliation sitting (commit pending)
+
+Done (option A — the deliberate spec/implementation reconciliation the last
+three cycles flagged as "too big for cron piecemeal"; it fit in one sitting
+once scoped to VERIFIED facts only):
+
+- **spec.md bumped to v0.2** with a new "Implementation status" section
+  right after "Normative language": a nine-row table recording, per area,
+  what the v0.1 design said vs what the shipped runtime does — protocol
+  evolution (all 13 abstract ops delivered; wire at protocol v8 with 42
+  concrete ops, v2..v8 each mapped), subscription targets (all four,
+  embedded-only), delivery rules + the no-callback-channel structural
+  argument, the six method-descriptor fields (two enforced, three labels,
+  v8 hash pin), freeze/thaw as explicit wire ops, conditional
+  relationships, dynamic properties (beyond the P3 MAY), the Inspection
+  API (partially implemented — the table names exactly what is NOT
+  exposed), and resource controls (cursor-count limit is the open item).
+- **Eight inline reconciliation notes** at the exact spec sections they
+  concern, each prefixed `[Implemented (spec v0.2 reconciliation)]` or
+  `[Satisfied by construction ...]`: protocol envelope requirements
+  (token auth, exact-version handshake), remote transaction limits
+  (cursor-count flagged), server execution, transaction placement
+  (re-entrancy), subscription targets, cache policy hints (thaw is an
+  explicit protocol; volatile/stable still open), conditional
+  relationships, dynamic properties. Every claim in every note was
+  checked against the code first (protocol.zig Op enum, Subscription
+  union, Method/descriptorHash, Limits struct, Database.inspect,
+  rel.condition paths, getDynamic/setDynamic) — no note describes a
+  check that is not in the tree.
+- **The honest gap list** is part of the record, not buried: inspection
+  counters (latency/conflict histograms, cache stats, backlog size,
+  checkpoint status) are a P1 MUST only partially delivered; the
+  remote-txn cursor-count limit and P3 volatile/stable cache hints are
+  unimplemented; subscribe-time wire filtering would be protocol v9.
+  These are now the natural option-A queue for future cycles.
+- Normative text otherwise untouched: every MUST/SHOULD/MAY statement
+  stands as designed; the notes state implementation facts without
+  reinterpreting requirements.
+
+Verified: docs-only diff (spec.md +86/-4); `zig build test` run per
+convention before commit (see below). Reconciliation method worth keeping:
+grep the implementation for each claim BEFORE writing the note — two early
+draft claims (thaw as local-flag-only, subscription targets missing) were
+corrected by exactly that check.
+
+Learned:
+- A reconciliation sitting is tractable if scoped to sections with
+  verified code facts; the earlier "too big for cron" estimate assumed
+  rewriting normative text, which is NOT what reconciliation needs.
+- The spec's `ReadCollectionRange` and `StageMutations` abstract ops map
+  to FAMILIES of concrete wire ops — the mapping table in the new section
+  records this so the next protocol bump has a reference.
+- The Inspection API gap is bigger than expected (only ~half the eleven
+  P1 MUST points are exposed by `Database.inspect()`) — a genuine
+  option-A candidate that three cycles of "the well is empty" talk
+  obscured.
+- Two long-standing named flakes (auction 0xb0b5ccf3, scm_interp ghost)
+  did not recur again this cycle; both remain dismissed-standalone only.
+
+Next cycle:
+- **Inspection API completion** is now the top option-A candidate: the
+  new Implementation-status row names the missing counters precisely
+  (per-session txns, snapshot age, read/write-set sizes, cache
+  hit/miss/evictions, commit latency + conflict reasons, access
+  counts, backlog size, checkpoint status).
+- Remote-txn cursor-count limit (small, same area).
+- The two named flakes remain unchased.
+- Orb emulator still absent — option B beyond runner-only scm work
+  remains gated.

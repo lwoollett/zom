@@ -1,7 +1,7 @@
 # Managed Object Runtime Specification
 
-**Document version:** 0.1  
-**Status:** Proposed engineering specification  
+**Document version:** 0.2
+**Status:** Proposed engineering specification (reconciled with the shipped implementation — see "Implementation status" below)  
 **Implementation language:** Zig  
 **Working name:** Managed Object Runtime — MOR  
 **Primary inspiration:** JADE’s integrated object-management model  
@@ -28,6 +28,31 @@ This specification defines a proposed implementation. Algorithms, storage layout
 - **P3:** Advanced platform capabilities.
 
 A milestone MUST NOT advertise guarantees belonging to a later milestone.
+
+## Implementation status
+
+This section is the reconciliation record between this document (v0.1 design) and the
+shipped runtime (semantic version in `src/root.zig`; wire compatibility gated separately
+by `protocol.protocol_version`). Normative text above is unchanged except where an
+inline note marks it; the notes below state what the implementation actually does.
+
+| Area | Spec said | Implementation status |
+|---|---|---|
+| Protocol envelope & operations | 13 abstract operations (`OpenSession` … `AllInstances`) | All 13 delivered; the wire carries 42 concrete ops at protocol v8 (v2 auto-ids/auto-increment, v3 class-extent scans, v4 blessed scalars + S4.4 in-place sequence ops, v5 durable outbox `emit_event` + keyed member-dictionary seeks + schema metadata, v6 `read_objects` carries the stored `class_id`, v7 full method descriptors + wire discovery, v8 per-descriptor hash pin + duplicate-id rejection). "StageMutations" is realised as individual stage ops; "ReadCollectionRange" as the set/dict/mk entry + seek ops. |
+| Subscription targets (P2 SHOULD) | object, class, collection, named topic | All four implemented (`Subscription` union: `.all` / `.object` / `.class` / `.collection` / `.topic`); resync bypasses every filter by design. Embedded surface only — no wire subscribe-filter payload. |
+| Delivery rules | callbacks outside the coordinator, not inside the committing transaction | Pinned by test; the runtime's only invoked application code is the embedded notification callback. There is no client callback channel: the wire protocol has no operation that lets a method body invoke code on the calling client, so the re-entrancy SHOULD below is satisfied by construction. |
+| Server execution descriptor | six descriptor fields | All six exist. `transaction_mode` (`.read_only`/`.read_write`) and `resource_limits.max_input_bytes` are enforced in dispatch; `input_schema`/`output_schema`/`authorisation_policy` are descriptive labels only — no P2 schema or authorisation language exists. get_metadata advertises every descriptor with a hash pin so a changed-under-stable-id descriptor is detectable. |
+| Cache policy hints | thaw "requires an explicit protocol" | Freeze/thaw are explicit wire operations (freeze_object/thaw_object); `flag_immutable` rejects mutation. Volatile/stable hints not implemented. |
+| Conditional relationships (P3 MAY) | conditional inverse membership | Implemented: `relationship.condition` (property-equality, satisfying every "Initial conditions MUST" bullet), evaluated at commit apply, member-key indexing, restart rebuild, inverse reads, and certified both directions. |
+| Dynamic properties (P3 MAY) | runtime-added fields | Implemented beyond the MAY: `tx.getDynamic`/`tx.setDynamic` + wire ops, plus dynamic membership ops (`dynamicMemberAdd`/`Remove`) used by the Jade schema interpreter; dynamic ops are first-class mutation classes (counted in `has_writes`, digested, applied, version-bumped). |
+| Inspection API (P1 MUST) | eleven inspection points | `Database.inspect()` exposes authority state, epochs, object/collection/edge/outcome counts. Per-session transaction and cache-hit/latency counters, commit-latency and conflict-reason histograms, notification backlog size are NOT yet exposed — remaining gap. |
+| Resource controls | lifetime, read-set, staged-byte, cursor limits | `Limits` enforces max_duration_ms, max_reads, max_staged_objects, max_staged_bytes, max_iterators per transaction; the wire adds per-method `max_input_bytes` and a 1 MiB frame cap. Cursor-count limit not implemented. |
+
+Known divergences NOT yet reconciled: the acceptance-test band (T-01..T-34) is fully
+covered by `tests/`, but the milestone tables' exit-criterion wording predates the
+protocol versioning scheme; the SCM subsystem (Jade schema interpreter, `src/scm/`)
+and the S4 arc (compound/reference member keys, blessed scalar kinds) are documented
+in README rather than here.
 
 ## Design boundaries
 
@@ -1448,6 +1473,11 @@ Initially:
 - Immutable objects reject mutation.
 - A “thaw” operation requires an explicit protocol and MUST NOT be simulated by changing a local flag.
 
+> [Implemented (spec v0.2 reconciliation)] Freeze/thaw ARE an explicit
+> protocol (freeze_object/thaw_object wire operations over `flag_immutable`);
+> mutation of a frozen object is rejected. Volatile/stable hints are not
+> implemented (P3 MAY, still open).
+
 Correctness MUST NOT depend on an unsupported assumption that stable objects never change.
 
 ## Notifications and events
@@ -1471,6 +1501,13 @@ P2 SHOULD support:
 - Class.
 - Collection.
 - Named application topic.
+
+> [Implemented (spec v0.2 reconciliation)] All four targets exist on the
+> embedded `Subscription` union (plus `.all`, the default). Filtering happens
+> at dispatch in `Subscriber.wants`; the overflow `resync` indication
+> bypasses every filter, by design. Emission only after commit (below) is
+> pinned by test. No wire surface for subscribe-time filtering yet — a
+> remote consumer wanting server-side filtering would need a protocol v9.
 
 Notifications are emitted only after commit.
 
@@ -1508,9 +1545,9 @@ payload
 Requirements:
 
 - Explicit length limits.
-- Authentication before object access.
+- Authentication before object access (token-authenticated TCP; the authority is the enforceable trust boundary).
 - Deadlines and cancellation.
-- Version negotiation.
+- Version negotiation (the handshake gates on `protocol_version` exactly; a mismatch is a `protocol_mismatch` structured error).
 - Structured errors.
 - No native Zig memory layout on the wire.
 
@@ -1534,6 +1571,10 @@ AllInstances
 
 Remote transactions MUST have maximum lifetime, read-set size, staged-byte size, and cursor count.
 
+> [Implemented (spec v0.2 reconciliation)] Lifetime, read-set, staged-object and
+> staged-byte limits are enforced (`Limits` + per-method `max_input_bytes`). The
+> cursor-count limit is the one not-yet-implemented item; see "Implementation status".
+
 ### Server execution
 
 Server execution MUST invoke pre-registered operations.
@@ -1551,6 +1592,15 @@ resource_limits
 
 P2 MUST NOT accept arbitrary Zig code from clients.
 
+> [Implemented (spec v0.2 reconciliation)] All six descriptor fields exist.
+> `transaction_mode` and `resource_limits.max_input_bytes` are enforced;
+> the three schema/authz fields are descriptive labels (no P2 schema or
+> authorisation language exists). get_metadata advertises each descriptor
+> with a hash pin, so a descriptor that changes under a stable method id
+> is detectable by clients; duplicate method ids are rejected at
+> registration. No client callback channel exists — see "Transaction
+> placement" below.
+
 ### Transaction placement
 
 An object transaction has exactly one authority.
@@ -1560,6 +1610,14 @@ A server method MAY execute inside that transaction when it uses the same author
 Calling unrelated remote services does not extend the database transaction to those services.
 
 P2 SHOULD reject client callbacks from within server-executed transactional methods to avoid uncontrolled reentrancy.
+
+> [Satisfied by construction (spec v0.2 reconciliation)] There is no client
+> callback channel: execute_method runs server-side inside the caller's
+> transaction and returns one output blob; no wire operation lets a method
+> body invoke code on the calling client. Uncontrolled re-entrancy is
+> impossible; no rejection machinery is needed. Any future feature that
+> gives methods a way to call back into the client MUST introduce the
+> rejection at the same time.
 
 ## Schema evolution
 
@@ -1640,6 +1698,13 @@ Changing any declared dependency MUST recalculate membership.
 
 Conditions involving arbitrary traversals or unrelated objects require a more general dependency system and are out of scope initially.
 
+> [Implemented (spec v0.2 reconciliation)] Conditional inverse membership
+> exists (`relationship.condition`, property-equality form — satisfying
+> every "Initial conditions MUST" bullet). The condition is evaluated at
+> commit apply, at member-key indexing, at the restart rebuild, at inverse
+> reads, and is checked by the logical certifier in BOTH directions; a
+> condition-blind write path is a certifiable defect (regression-tested).
+
 ## Dynamic properties
 
 P3 MAY support runtime-added fields using descriptor-backed property storage.
@@ -1655,6 +1720,14 @@ Requirements:
 - Migration/export behaviour.
 
 A dynamic property is not a runtime addition to the native Zig struct layout.
+
+> [Implemented (spec v0.2 reconciliation)] `tx.getDynamic`/`tx.setDynamic`
+> exist on both the embedded and wire surfaces (get_dynamic/set_dynamic ops),
+> with stable property ids and value-kind validation. Dynamic MEMBERSHIP ops
+> (dictionary-style member add/remove on descriptor-backed properties) power
+> the Jade schema interpreter; they are first-class mutation classes — counted
+> by the commit write-classifier, hashed into the idempotency digest, applied
+> in the commit pipeline, and version-bumped for dependency tracking.
 
 Generated static APIs and generic dynamic APIs MAY coexist:
 
@@ -1684,6 +1757,15 @@ P1 MUST expose:
 - Storage checkpoint status.
 
 Inspectors MUST enforce authorisation and avoid exposing sensitive payloads by default.
+
+> [Implemented (spec v0.2 reconciliation)] `Database.inspect()` exposes
+> authority state (incarnation, commit/schema epochs), object/collection/
+> entry/edge/outcome counts, and registration totals. NOT yet exposed:
+> per-session transaction listing, snapshot age, read/write-set sizes,
+> cache hit/miss/eviction counters, commit-latency and conflict-reason
+> statistics, collection/object access counters, notification backlog
+> size, and checkpoint status. That remainder is the open part of this
+> P1 MUST — see "Implementation status".
 
 ### Trace correlation
 
