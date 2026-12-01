@@ -31,7 +31,15 @@ const std = @import("std");
 /// counters, commit-latency estimate, access counts, notification
 /// backlog, storage/checkpoint status, migration state). Read-only,
 /// no transaction context.
-pub const protocol_version: u32 = 9;
+/// v10: dynamic MEMBERSHIP ops cross the wire (spec "Dynamic
+/// properties" — dict-typed attrs on descriptor-backed classes):
+/// `dynamic_member_add`/`dynamic_member_remove` stage the ordered op
+/// log, `dynamic_member_members` reads the FINAL member set. The
+/// embedded faces (Transaction.dynamicMember*) already counted as a
+/// mutation class, hashed in the digest, and bumped edge versions —
+/// the wire ops are the same Transaction methods, so remote clients
+/// inherit the guarantees instead of being locked out of dict attrs.
+pub const protocol_version: u32 = 10;
 pub const max_frame_len: u32 = 1 << 20;
 
 pub const Op = enum(u16) {
@@ -83,6 +91,14 @@ pub const Op = enum(u16) {
     /// Server diagnostic snapshot (protocol v9; spec "Diagnostics —
     /// Inspection API"). No transaction context; handled without one.
     get_status = 43,
+    /// Dynamic membership ops (protocol v10; spec "Dynamic
+    /// properties" — multi-member dict-typed attrs on
+    /// descriptor-backed classes). Add/remove stage the ordered op
+    /// log through Transaction.dynamicMember*; members reads the FINAL
+    /// set (committed edges replayed with the staged op log).
+    dynamic_member_add = 44,
+    dynamic_member_remove = 45,
+    dynamic_member_members = 46,
 };
 
 /// Stable error categories (spec.md "Error model"). Values never change.
