@@ -141,6 +141,7 @@ pub const protocol = @import("transport/protocol.zig");
 pub const Server = @import("transport/server.zig").Server;
 pub const sleepMs = @import("transport/server.zig").sleepMs;
 pub const Client = @import("transport/client.zig").Client;
+pub const CacheHint = @import("transport/client.zig").CacheHint;
 
 const events_mod = @import("diagnostics/events.zig");
 pub const EventLog = events_mod.EventLog;

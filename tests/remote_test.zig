@@ -1741,3 +1741,115 @@ test "resource controls: the wire cursor count is bounded (protocol ops share ma
         try std.testing.expectError(error.ResourceLimitExceeded, etx.mkIterRaw(roster_serial, 930, a)); // cursor 3 > budget 2
     }
 }
+
+// ---------------------------------------------------------------------------
+// Cache policy hints (spec "Advanced cache policies", P3 MAY): volatile/
+// stable eviction priority + a bounded client cache. Client-side only —
+// an evicted entry is just a future cache MISS whose read revalidates
+// against the server, so INV-07/08 are untouched by eviction.
+// ---------------------------------------------------------------------------
+
+fn readCustomerEdition(cl: *zom.Client, serial: u64) !u64 {
+    const tx = try cl.begin(.read_only);
+    const r = try tx.read(serial);
+    _ = try tx.commit(null);
+    return r.edition;
+}
+
+test "cache hints: capacity eviction obeys hint priority (hot first, pinned last)" {
+    var hint_arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer hint_arena_state.deinit();
+    const hint_alloc = hint_arena_state.allocator();
+
+    var env = try Env.init();
+    defer env.deinit();
+    const c = try env.client();
+    defer c.close();
+
+    var serials: [4]u64 = undefined;
+    for (&serials, 0..) |*s, i| {
+        const tx = try c.begin(.read_write);
+        s.* = (try tx.create(class_id, layout, try encodeCustomer(hint_alloc,  "x", @intCast(i)))).serial;
+        _ = try expectCommittedSeq(try tx.commit(null));
+    }
+
+    // Cache all four with hint bands: 0 pinned, 1 normal, 2 hot, 3 normal.
+    c.setCacheLimit(3);
+    const hints = [_]zom.CacheHint{ .pinned, .normal, .hot, .normal };
+    for (serials, hints) |s, h| {
+        c.setCacheHint(h);
+        _ = try readCustomerEdition(c, s);
+    }
+    c.setCacheHint(.normal);
+    // Limit 3 holds: the FOURTH insert (serial 3) had to evict exactly
+    // one entry, and the only HOT entry (serial 2) is the lowest band —
+    // it goes before any normal/pinned entry regardless of recency.
+    try std.testing.expectEqual(@as(usize, 3), c.cacheCount());
+    try std.testing.expect(c.peekCached(serials[2]) == null);
+
+    // Pinned (0), normal (1), normal (3) survive.
+    try std.testing.expect(c.peekCached(serials[0]) != null);
+    try std.testing.expect(c.peekCached(serials[1]) != null);
+    try std.testing.expect(c.peekCached(serials[3]) != null);
+
+    // Re-read the evicted serial: a MISS that revalidates against the
+    // server (authoritative data despite eviction) and re-caches under
+    // the current hint (.normal). This insert forces ANOTHER eviction:
+    // within the normal band, LRU picks serial 1 (cached before 3);
+    // the PINNED entry survives a second pressure round.
+    _ = try readCustomerEdition(c, serials[2]);
+    try std.testing.expectEqual(@as(usize, 3), c.cacheCount());
+    try std.testing.expect(c.peekCached(serials[1]) == null); // LRU normal band
+    try std.testing.expect(c.peekCached(serials[0]) != null); // pinned survives
+    try std.testing.expect(c.peekCached(serials[3]) != null);
+
+    // Unsetting the limit restores unbounded behaviour (0 = no policy).
+    c.setCacheLimit(0);
+    _ = try readCustomerEdition(c, serials[1]);
+    try std.testing.expectEqual(@as(usize, 4), c.cacheCount());
+}
+
+test "cache hints: invalidation ignores hints — a changed pinned object is pruned" {
+    var hint_arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer hint_arena_state.deinit();
+    const hint_alloc = hint_arena_state.allocator();
+
+    var env = try Env.init();
+    defer env.deinit();
+    const a = try env.client();
+    defer a.close();
+    const b = try env.client();
+    defer b.close();
+
+    const ctx = try a.begin(.read_write);
+    const serial = (try ctx.create(class_id, layout, try encodeCustomer(hint_alloc,  "v1", 1))).serial;
+    _ = try expectCommittedSeq(try ctx.commit(null));
+
+    // A caches it as PINNED (evict last).
+    a.setCacheHint(.pinned);
+    _ = try readCustomerEdition(a, serial);
+    a.setCacheHint(.normal);
+    try std.testing.expect(a.peekCached(serial) != null);
+    const pinned_edition = a.peekCached(serial).?.edition;
+
+    // B updates it; A replays the change stream.
+    {
+        const btx = try b.begin(.read_write);
+        _ = try btx.read(serial);
+        try btx.update(serial, class_id, layout, try encodeCustomer(hint_alloc,  "v2", 2));
+        _ = try expectCommittedSeq(try btx.commit(null));
+    }
+    try a.refreshChanges();
+
+    // The PINNED entry was still invalidated (hints never exempt from
+    // invalidation) — the peek is null and the next read is a MISS that
+    // returns the new value with a HIGHER edition.
+    try std.testing.expect(a.peekCached(serial) == null);
+    {
+        const rtx = try a.begin(.read_only);
+        const r = try rtx.read(serial);
+        try std.testing.expectEqualStrings("v2", (try decodeCustomer(hint_alloc, r.payload)).name);
+        try std.testing.expect(r.edition > pinned_edition);
+        _ = try rtx.commit(null);
+    }
+}

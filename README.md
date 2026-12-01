@@ -333,6 +333,11 @@ try tx.commit(.{ .client_id = id, .request_id = rid, .request_seq = seq });
   serves the LOCAL cache with no round trip (spec "Explicitly stale
   reads"): it may return a stale or absent entry and must never feed
   writes or integrity decisions — only server-validated reads stage.
+  The cache can be bounded (`client.setCacheLimit(n)`) with
+  eviction-priority hints (`client.setCacheHint(.hot/.normal/.pinned)`,
+  spec "Cache policy hints"): hints are advisory — invalidation always
+  prunes regardless of hint, and an evicted entry simply revalidates
+  on its next read.
 - **Registered server methods** carry the full spec descriptor:
   `transaction_mode` (a `.read_only` method cannot stage writes into
   the caller's transaction — the transaction is aborted if it tries),

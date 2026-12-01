@@ -1677,3 +1677,82 @@ Next cycle:
   the outbox (no example uses emitEvent yet; till uses typed receipts).
 - Orb emulator still absent — option B beyond runner-only scm work
   remains gated.
+
+### 2026-12-01 — cycle: cache policy hints — bounded client cache + eviction-priority hints (spec "Cache policy hints" closed)
+
+Done (option A — the last named open row in the spec v0.2
+Implementation-status table: "Volatile/stable hints not implemented"):
+
+- The client cache is no longer structurally unbounded:
+  `Client.setCacheLimit(n)` bounds it; `Client.setCacheHint(.hot/
+  .normal/.pinned)` sets the eviction-priority band entries cached by
+  subsequent reads get (the volatile/stable MAY, named hot/pinned
+  because `volatile` is a Zig keyword). Eviction is LRU-within-priority:
+  hot first, then normal, pinned last. `cacheCount()` exposes the live
+  entry count. Limit 0 (the default) is the historical unbounded,
+  change-stream-pruned behaviour — no policy unless asked for, so no
+  existing client changes behaviour.
+- Payload ownership moved from the client ARENA to per-entry
+  `alloc.dupe` (client.alloc): an eviction must actually reclaim bytes,
+  which an arena cannot do. Every removal path now funnels through two
+  helpers — `cacheInvalidate` (one entry: change batches, own-commit
+  prune, poll) and `cacheClear` (whole-cache drops: replay gap,
+  incarnation change, subscribe-window gap, close) — so freed-memory
+  and eviction-count invariants hold in ONE place. `cache.deinit` moved
+  into `close()` (the map allocation itself was leaking once payloads
+  stopped being arena-owned — caught by the leak-checked suite
+  immediately).
+- The spec's safety sentence is enforced structurally: hints are
+  eviction-priority ONLY. Invalidation paths never consult the hint
+  (a changed pinned object prunes exactly like any other), and an
+  evicted entry is just a future cache MISS whose read revalidates
+  against the server — INV-07/08 untouched by eviction. No protocol,
+  server, or storage change; `CacheHint` exported from root.zig.
+- Tests (tests/remote_test.zig, +2): capacity eviction obeys band
+  priority (hot evicted before normal/pinned regardless of recency;
+  pinned survives a second pressure round; limit-0 restore re-grows
+  unbounded) and invalidation-ignores-hints (a changed pinned object
+  is pruned by the change stream; the next read is a MISS returning
+  the new, higher edition).
+
+Verified: `zig build test` Debug 22/22 steps exit 0; ReleaseSafe exit 0
+— each with the known lone scm_interp ghost `failed command`, dismissed
+standalone on the exact seeds (251/251 both modes, sixteenth
+consecutive cycle of the rerun convention). `zig build run` embedded
+demo OK; `zig build examples` OK.
+
+Learned:
+- `volatile` is a Zig keyword: an enum member cannot be named
+  `.volatile` ("expected type expression, found 'volatile'"). Renamed
+  to hot/normal/pinned — clearer about the advisory semantics anyway.
+- The enum-tag AS rank bit me: first draft ranked normal(0) < hot(1),
+  so "no policy" entries evicted FIRST and the hot entry survived. The
+  test caught it immediately; tags now ARE priorities (hot=0,
+  normal=1, pinned=2) and `rank()` is `@intFromEnum` — no mapping to
+  drift.
+- Ownership changes on a shared struct are invasive: switching cache
+  payloads from arena to alloc-owned required touching every one of
+  the SEVEN removal sites (3 in client_changes poll/refresh paths, 2
+  gap drops, own-commit prune, close) — the funnel-helpers pattern
+  exists precisely so the next ownership change touches two functions.
+- `@max(limit, 1)` turned limit-0-means-unbounded into limit-1: the v6
+  batch test failed with ProtocolMismatch because every certificate
+  entry evicted the previous one. Zero-sentinel semantics must be
+  checked, not clamped.
+- `readOutbox`-style arithmetic trap again: editions are COMMIT
+  SEQUENCES (create assigns `new_seq`), not per-object counters —
+  asserting edition == 1 after four setup commits was wrong; the test
+  now asserts membership + edition ordering, never absolute editions.
+- pollChanges without subscribeChanges is PermissionDenied (per-
+  connection cursor) — refreshChanges is the replay face a test wants
+  unless it explicitly tests the subscribe-side gap.
+
+Next cycle:
+- The Implementation-status table again has NO named gaps. Candidate
+  option C: a new example exercising the outbox + notification targets
+  together (till covers outbox; p2 tests cover targets — no EXAMPLE
+  shows a topic subscriber waking on a durable event).
+- The two named flakes (auction 0xb0b5ccf3, scm_interp ghost) remain
+  unchased (dismissed standalone again).
+- Orb emulator still absent — option B beyond runner-only scm work
+  remains gated.
