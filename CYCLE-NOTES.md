@@ -1828,3 +1828,77 @@ Next cycle:
   pollChanges/refreshChanges from a console yet).
 - Orb emulator still absent — option B beyond runner-only scm work
   remains gated.
+
+### 2026-12-01 — cycle: pager watch — a remote change-stream consumer on a console (commit 96274b7, pushed)
+
+Done (option C — the exact follow-up flagged by the pager cycle: "no
+example drives pollChanges/refreshChanges from a console yet"):
+
+- examples/pager gained a fourth mode, `watch`: a second process
+  keeping a BOUNDED client cache (setCacheLimit 128) coherent over the
+  wire — the consumer side of the same change stream the topic
+  subscriber rides. Two modes, both demonstrating runtime rules no
+  example had shown live:
+  - **live tail** (default): `subscribeChanges()` FIRST, then
+    `pollChanges` in a loop. Commits before the subscription point are
+    skipped by the stream — the poll-side gap rule (commit eb95079)
+    demonstrated rather than described.
+  - **`--replay`**: `refreshChanges()` drains the whole backlog page
+    by page (the T-24 paging rule), THEN subscribes at the replay
+    position — commits missed while disconnected are seen, and no gap
+    is declared on subscribe.
+- Every delivered change is followed by an authoritative read printing
+  miss-vs-hit: `pollChanges` already pruned the entry, so the read is
+  a fresh MISS revalidated against the server — INV-07/08 shown, not
+  just tested.
+- watch_test.zig (2 tests, registered in build.zig): the live-tail
+  window (pre-subscribe commits skipped, post-subscribe delivered at
+  exactly start+1, pruned cache reads as a miss, idle poll returns
+  nothing) and the replay-then-subscribe ordering (backlog drained,
+  subscribe adopts the replay position, isCoherent true, live delivery
+  resumes seamlessly). Both assert positions RELATIVELY (start+1), not
+  absolutely.
+- Live smoke on the pi: serve + 2 raises; watcher (live tail)
+  subscribed at seq 3, delivered seq 4 (create) and 5 (ack) as they
+  committed, idle polls in between; watcher (--replay) replayed to
+  position 5 and subscribed at exactly 5.
+
+Verified: `zig build test` Debug exit 0 AND ReleaseSafe exit 0 — both
+clean runs, no `failed command` ghost lines this cycle. `zig build
+examples` builds all binaries; `zig build run` embedded demo OK.
+Pushed to origin (96274b7).
+
+Learned:
+- The commit-sequence arithmetic trap (noted six cycles ago) bites
+  every NEW test author: ensureTeam at Env init is a commit, so
+  absolute sequence assertions (1, 2, 3) were all off by one or more.
+  The fix is structural: assert start+1 relationships, never literals.
+- A test-only module (watch_test_mod) needs `.target = target` on
+  createModule or the build configurer panics with "the root Module of
+  a Compile step must be created with a known 'target' field" — the
+  example test modules all pass it, and the panic message never names
+  the missing field.
+- The patch tool double-escapes `\\` runs in Zig multiline strings
+  (the CYCLE-NOTES escape-drift warning, now MET in anger): editing a
+  `\\\\`-prefixed help/usage block needs a Python heredoc replace, not
+  patch — the tool correctly REFUSED twice rather than corrupting the
+  file.
+- `_ = tx.commit(null)` on RemoteTxn: the CommitResult must be
+  discarded explicitly even in a fire-and-forget read-only tail (the
+  ignored-return trap, third sighting this cycle alone across abort/
+  subscribeChanges/commit).
+- Stale .zig-cache binaries from mid-cycle iterations fail forever:
+  when verifying per-suite counts by running cached binaries, loop
+  `ls -t` and take the NEWEST match (three watch binaries existed;
+  two were superseded iterations that still printed old failures).
+
+Next cycle:
+- The well of flagged runtime items remains empty; the watch console
+  closes the last flagged example gap. Candidate follow-ups if wanted:
+  an `unsubscribe`/close-mid-stream watch command (client close while
+  subscribed — abandoned-connection cleanup is tested in remote_test
+  but not demonstrated live), or the two named flakes (auction
+  0xb0b5ccf3, scm_interp ghost) if either ever recurs (both absent
+  this cycle).
+- Orb emulator still absent — option B beyond runner-only scm work
+  remains gated.
