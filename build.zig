@@ -159,6 +159,17 @@ pub fn build(b: *std.Build) void {
     const pager_tests = b.addTest(.{ .root_module = pager_test_mod });
     const run_pager_tests = b.addRunArtifact(pager_tests);
 
+    // Pager watch tests (examples/pager/watch_test.zig) — the remote
+    // change-stream consumer (subscribe/poll live tail + replay-first).
+    const watch_test_mod = b.createModule(.{
+        .root_source_file = b.path("examples/pager/watch_test.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{.{ .name = "zom", .module = mod }},
+    });
+    const watch_tests = b.addTest(.{ .root_module = watch_test_mod });
+    const run_watch_tests = b.addRunArtifact(watch_tests);
+
     // JADE → zom converter (tools/convert — plan docs/plans/jade-zom-converter.md).
     // The tool is zom-independent (pure text emission); its tests verify
     // the EMITTED shape against the real zom API, so they import zom.
@@ -253,5 +264,6 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_clinic_tests.step);
     test_step.dependOn(&run_garage_tests.step);
     test_step.dependOn(&run_pager_tests.step);
+    test_step.dependOn(&run_watch_tests.step);
     test_step.dependOn(&run_convert_tests.step);
 }

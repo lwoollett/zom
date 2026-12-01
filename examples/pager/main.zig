@@ -10,6 +10,9 @@
 //!            foreign-topic beep (the filter, demonstrated)
 //!   digest   the outbox consumer: replays the durable incident stream
 //!            exactly-once with its own ack position
+//!   watch    a REMOTE change-stream consumer: subscribeChanges +
+//!            pollChanges (live tail) or refreshChanges first
+//!            (--replay: drain the backlog, then subscribe)
 //!
 //! Quickstart:
 //!   zom-pager serve                                     # terminal 1
@@ -20,6 +23,7 @@ const std = @import("std");
 const serve = @import("serve.zig");
 const console = @import("console.zig");
 const digest = @import("digest.zig");
+const watch = @import("watch.zig");
 
 const usage =
     \\zom-pager — incident alerting on the zom runtime
@@ -28,6 +32,8 @@ const usage =
     \\  zom-pager serve   [--db PATH] [--wire 8400] [--token HEX32]
     \\  zom-pager console [--host H] [--port 8400] [--token HEX32] [--exec "cmds"]
     \\  zom-pager digest  [--host H] [--port 8400] [--token HEX32] [--once]
+    \\  zom-pager watch   [--host H] [--port 8400] [--token HEX32]
+    \\                    [--timeout MS] [--replay]
     \\
 ;
 
@@ -67,6 +73,8 @@ pub fn main(init: std.process.Init) !void {
         return console.run(io, arena, rest);
     } else if (std.mem.eql(u8, cmd, "digest")) {
         return digest.run(io, arena, rest);
+    } else if (std.mem.eql(u8, cmd, "watch")) {
+        return watch.run(io, arena, rest);
     } else if (std.mem.eql(u8, cmd, "help") or std.mem.eql(u8, cmd, "--help")) {
         try out.print("{s}", .{usage});
         try out.flush();
