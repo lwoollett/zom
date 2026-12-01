@@ -9,6 +9,7 @@ One quartet of applications demonstrating the zom Managed Object Runtime end to 
 | [museum](museum/) | Terminal (REPL + modes) | Embedded | Schema over time: single inheritance (cast/instanceOf, inherited ledgers + auto-increment), dynamic properties, the raw payload face, online shadow migration between layouts, Date/Decimal scalars, backupTo |
 | [till](till/) | Terminal ×3 | Authority + clients | Durability: request-key idempotency with fault-injection crash windows (lookupOutcome recovery, single-use keys, watermarks), durable outbox with per-consumer acks, session + shared transients, notifications, allocateIds |
 | [garage](garage/) | Terminal ×2 | Authority + client | Inheritance + the remote wire face together: subclass creates over the wire, one shared per-fleet auto-increment ledger across subclasses, the polymorphic base-class extent scan, payload-level subclass discrimination, the inherited member-key dictionary (cross-kind duplicate regs), splice-safe base-typed writes, base-class update claims rejected, wire schema discovery |
+| [pager](pager/) | Terminal ×3 | Authority + clients | Outbox + notification topic targets together: raise (create + durable event atomic in one wire transaction), the authority wakes via a `Subscription.topic` subscriber, exactly-once digest replay with per-consumer acks, payload-rewrite status updates + freeze, duplicate-raise atomicity |
 
 Run it:
 
@@ -20,6 +21,6 @@ open http://127.0.0.1:7910                    # browser (live board)
 ```
 
 Or the jukebox: `zig build run-jukebox -- --seed`; the museum:
-`zig build run-museum -- --seed`; the till: `zig build run-till -- serve --stock`; the garage: `zig build run-garage -- serve --seed`.
+`zig build run-museum -- --seed`; the till: `zig build run-till -- serve --stock`; the garage: `zig build run-garage -- serve --seed`; the pager: `zig build run-pager -- serve`.
 
-Or build all five binaries: `zig build examples`
+Or build all six binaries: `zig build examples`

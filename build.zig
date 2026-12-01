@@ -69,7 +69,7 @@ pub fn build(b: *std.Build) void {
 
     // Examples (zig build examples / zig build run-auction-house)
     const examples_step = b.step("examples", "Build all example applications");
-    inline for (.{ "auction-house", "jukebox", "museum", "till", "clinic", "garage" }) |name| {
+    inline for (.{ "auction-house", "jukebox", "museum", "till", "clinic", "garage", "pager" }) |name| {
         const ex_mod = b.createModule(.{
             .root_source_file = b.path("examples/" ++ name ++ "/main.zig"),
             .target = target,
@@ -147,6 +147,17 @@ pub fn build(b: *std.Build) void {
     });
     const garage_tests = b.addTest(.{ .root_module = garage_test_mod });
     const run_garage_tests = b.addRunArtifact(garage_tests);
+
+    // Pager example tests (examples/pager/pager_test.zig) — the
+    // outbox + notification topic target showcase.
+    const pager_test_mod = b.createModule(.{
+        .root_source_file = b.path("examples/pager/pager_test.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{.{ .name = "zom", .module = mod }},
+    });
+    const pager_tests = b.addTest(.{ .root_module = pager_test_mod });
+    const run_pager_tests = b.addRunArtifact(pager_tests);
 
     // JADE → zom converter (tools/convert — plan docs/plans/jade-zom-converter.md).
     // The tool is zom-independent (pure text emission); its tests verify
@@ -241,5 +252,6 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_till_tests.step);
     test_step.dependOn(&run_clinic_tests.step);
     test_step.dependOn(&run_garage_tests.step);
+    test_step.dependOn(&run_pager_tests.step);
     test_step.dependOn(&run_convert_tests.step);
 }
