@@ -29,7 +29,37 @@ pub const ChangeBatch = struct {
 
 const CacheEntry = struct {
     edition: u64,
-    payload: []const u8, // arena-owned
+    /// alloc-owned (client.alloc) — freed on removal, NOT arena-owned:
+    /// capacity eviction must actually reclaim the bytes.
+    payload: []const u8,
+    /// Eviction-priority hint (spec "Cache policy hints", P3 MAY):
+    /// volatile entries are evicted first, stable last. Invalidation
+    /// (change-batch prune, own-commit prune, gap drops) ignores the
+    /// hint entirely — it fires because the DATA changed, not because
+    /// capacity ran out.
+    hint: CacheHint = .normal,
+    /// Monotonic touch counter for LRU-within-priority eviction.
+    last_touch: u64 = 0,
+};
+
+/// Cache policy hint (spec "Advanced cache policies", P3 MAY): stable is
+/// an eviction/prefetch hint only — correctness MUST NOT depend on the
+/// assumption that stable objects never change (they evict last, never
+/// exempt from invalidation).
+pub const CacheHint = enum(u8) {
+    /// Evict FIRST under capacity pressure.
+    hot = 0,
+    /// No policy (normal eviction order).
+    normal = 1,
+    /// Evict last (an eviction-priority hint ONLY — never exempt from
+    /// invalidation; correctness must not assume stable objects never
+    /// change).
+    pinned = 2,
+
+    /// Eviction priority band (lower evicts first).
+    fn rank(self: CacheHint) u8 {
+        return @intFromEnum(self);
+    }
 };
 
 pub const Client = struct {
@@ -55,9 +85,20 @@ pub const Client = struct {
     /// points: a certificate reply is a HIT (the cached copy was valid,
     /// no payload crossed), a value reply a MISS (the payload was
     /// fetched), and every removal by pruning/invalidation an EVICTION.
-    /// `entries` lives in `cache.count()`; `evictions` counts removals,
-    /// NOT a bounded-capacity policy — the client cache is unbounded and
-    /// pruned by the change stream.
+    /// `entries` lives in `cache.count()`; `evictions` counts removals.
+    /// A nonzero `cache_limit` bounds the cache (spec "Cache policy
+    /// hints", P3 MAY): inserting past the limit evicts LRU-within-
+    /// priority (volatile first, then default, stable last) until the
+    /// entry fits. Zero (the default) keeps the historical unbounded,
+    /// change-stream-pruned behaviour — no eviction policy unless one
+    /// is asked for.
+    cache_limit: usize = 0,
+    /// Monotonic clock for LRU touch ordering (`last_touch`).
+    cache_clock: u64 = 0,
+    /// Hint applied to entries cached by subsequent reads (spec "Cache
+    /// policy hints", P3 MAY). Set per class of object with
+    /// `setCacheHint`; `.normal` (no policy) is the initial value.
+    read_hint: CacheHint = .normal,
     stats: struct {
         round_trips: u64 = 0,
         bytes_sent: u64 = 0,
@@ -113,11 +154,100 @@ pub const Client = struct {
     /// register `defer cl.close()` AFTER the `defer server.stop()` line
     /// so LIFO closes the client first.
     pub fn close(self: *Client) void {
-        self.cache.deinit(self.arena_state.allocator());
+        self.cacheClear();
+        self.cache.deinit(self.alloc);
         self.pending_writes.deinit(self.arena_state.allocator());
         self.arena_state.deinit();
         self.conn.close();
         self.alloc.destroy(self);
+    }
+
+    // -- Cache management (capacity + ownership) --------------------------
+    //
+    // Cache payloads are alloc-owned (client.alloc), not arena-owned: an
+    // eviction must reclaim the bytes. Every removal goes through one of
+    // the three helpers so the freed-memory and eviction-count invariants
+    // hold in one place (INV-08 untouched: entries are immutable; refresh
+    // replaces through insert, never rewrites in place).
+
+    /// Insert/replace one cache entry (takes ownership of `payload`).
+    /// Honors `cache_limit`: evicts LRU-within-priority (volatile first,
+    /// then default, stable last) until the entry fits. `hint` applies to
+    /// a NEW entry; replacing an existing one keeps its hint (the policy
+    /// is a property of how the caller treats the object, decided at
+    /// first caching).
+    fn cacheInsert(self: *Client, serial: u64, edition: u64, payload: []const u8, hint: CacheHint) !void {
+        if (self.cache.getPtr(serial)) |slot| {
+            // Replace in place (immutable-value swap): free the old bytes.
+            self.alloc.free(slot.payload);
+            slot.payload = try self.alloc.dupe(u8, payload);
+            slot.edition = edition;
+            if (hint != .normal) slot.hint = hint;
+            self.cache_clock += 1;
+            slot.last_touch = self.cache_clock;
+            return;
+        }
+        // New entry: make room first so the insert below cannot fail on
+        // capacity grounds. `cache_limit == 0` = unbounded (the
+        // historical behaviour — no eviction policy unless asked for).
+        if (self.cache_limit != 0) {
+            while (self.cache.count() >= self.cache_limit) {
+                self.evictOne(serial) catch break; // no evictable entry: allow overrun
+            }
+        }
+        const owned = try self.alloc.dupe(u8, payload);
+        errdefer self.alloc.free(owned);
+        self.cache_clock += 1;
+        try self.cache.put(self.alloc, serial, .{
+            .edition = edition,
+            .payload = owned,
+            .hint = hint,
+            .last_touch = self.cache_clock,
+        });
+    }
+
+    /// Evict the lowest-priority / least-recently-touched entry, skipping
+    /// `except` (the serial about to be inserted). Volatile first, then
+    /// default, stable last; LRU within each band.
+    fn evictOne(self: *Client, except: u64) !void {
+        var victim: ?u64 = null;
+        var victim_payload: []const u8 = &.{};
+        var victim_rank: u8 = 3;
+        var victim_touch: u64 = std.math.maxInt(u64);
+        var it = self.cache.iterator();
+        while (it.next()) |e| {
+            const s = e.key_ptr.*;
+            if (s == except) continue;
+            const r = e.value_ptr.hint.rank();
+            if (r < victim_rank or (r == victim_rank and e.value_ptr.last_touch < victim_touch)) {
+                victim = s;
+                victim_payload = e.value_ptr.payload;
+                victim_rank = r;
+                victim_touch = e.value_ptr.last_touch;
+            }
+        }
+        const v = victim orelse return error.NoEvictableEntry;
+        _ = self.cache.remove(v);
+        self.alloc.free(victim_payload);
+        self.stats.cache_evictions += 1;
+    }
+
+    /// Remove one entry (invalidation path: change batches, own-commit
+    /// prune). Frees the payload; counts one eviction.
+    pub fn cacheInvalidate(self: *Client, serial: u64) void {
+        if (self.cache.fetchRemove(serial)) |kv| {
+            self.alloc.free(kv.value.payload);
+            self.stats.cache_evictions += 1;
+        }
+    }
+
+    /// Drop the whole cache (gap/incarnation/subscribe-window drops).
+    /// Frees every payload. Does NOT count evictions (callers that want
+    /// the count capture `cache.count()` before calling).
+    pub fn cacheClear(self: *Client) void {
+        var it = self.cache.iterator();
+        while (it.next()) |e| self.alloc.free(e.value_ptr.payload);
+        self.cache.clearRetainingCapacity();
     }
 
     /// One request/response exchange. The reply buffer is arena-owned;
@@ -275,10 +405,9 @@ pub const Client = struct {
                 return .{ .edition = entry.edition, .class_id = entry.class_id, .payload = cached.payload };
             }
             // Value: replace the cache entry (immutable swap, INV-08).
-            const owned = try self.client.arena_state.allocator().dupe(u8, entry.payload);
-            try self.client.cache.put(a, serial, .{ .edition = entry.edition, .payload = owned });
+            try self.client.cacheInsert(serial, entry.edition, entry.payload, self.client.read_hint);
             self.client.stats.cache_misses += 1;
-            return .{ .edition = entry.edition, .class_id = entry.class_id, .payload = owned };
+            return .{ .edition = entry.edition, .class_id = entry.class_id, .payload = entry.payload };
         }
 
         pub const BatchEntry = struct {
@@ -329,10 +458,9 @@ pub const Client = struct {
                     self.client.stats.cache_hits += 1;
                     out[i].payload = cached.payload;
                 } else {
-                    const owned = try self.client.arena_state.allocator().dupe(u8, entry.payload);
-                    try self.client.cache.put(a, entry.serial, .{ .edition = entry.edition, .payload = owned });
+                    try self.client.cacheInsert(entry.serial, entry.edition, entry.payload, self.client.read_hint);
                     self.client.stats.cache_misses += 1;
-                    out[i].payload = owned;
+                    out[i].payload = entry.payload;
                 }
             }
             return out;
@@ -1029,6 +1157,44 @@ pub const Client = struct {
     pub fn isCoherent(self: *Client) bool {
         return self.coherent;
     }
+
+    // ---- Cache policy hints (spec "Advanced cache policies", P3 MAY) ----
+    //
+    // Stable is an EVICTION-PRIORITY hint only: it never exempts an entry
+    // from invalidation (change batches, own-commit prune, gap drops all
+    // remove stable entries exactly like any other), and correctness
+    // MUST NOT depend on the assumption that stable objects never change.
+    // Volatile entries are the first victims of capacity eviction. The
+    // whole mechanism is advisory: an evicted entry simply becomes a
+    // future cache MISS whose read revalidates against the server —
+    // INV-07/08 are untouched by eviction.
+
+    /// Set the hint applied to entries cached by subsequent `read`/
+    /// `readBatch` calls. `.hot` = evict first under capacity
+    /// pressure; `.pinned` = evict last; `.normal` = default order. Re-caching
+    /// an existing entry keeps its original hint.
+    pub fn setCacheHint(self: *Client, hint: CacheHint) void {
+        self.read_hint = hint;
+    }
+
+    /// Bound the cache at `max_entries` and evict immediately down to it
+    /// (LRU-within-priority). `0` restores the historical unbounded cache.
+    pub fn setCacheLimit(self: *Client, max_entries: usize) void {
+        self.cache_limit = max_entries;
+        if (max_entries == 0) return;
+        while (self.cache.count() > max_entries) {
+            self.evictOne(no_such_serial) catch break;
+        }
+    }
+
+    /// Cache entry count (inspection convenience).
+    pub fn cacheCount(self: *Client) usize {
+        return self.cache.count();
+    }
+
+    /// Sentinel that matches no real serial (used to make eviction pick
+    /// from ALL entries when no insert is pending).
+    const no_such_serial: u64 = std.math.maxInt(u64);
 
     /// Establish this session's change subscription; returns the starting
     /// sequence (the current committed sequence).

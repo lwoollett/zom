@@ -15,7 +15,7 @@ pub fn pruneTxn(cl: *Client, txn_id: u64) void {
     var it = cl.pending_writes.iterator();
     while (it.next()) |e| {
         if (e.value_ptr.* == txn_id) {
-            if (cl.cache.remove(e.key_ptr.*)) cl.stats.cache_evictions += 1;
+            cl.cacheInvalidate(e.key_ptr.*);
         }
     }
 }
@@ -55,8 +55,9 @@ pub fn refreshChanges(cl: *Client) !void {
                 // Missed invalidations cannot be reconstructed: drop the
                 // whole cache (mark untrusted) and resynchronise from
                 // authoritative validation.
-                cl.stats.cache_evictions += cl.cache.count();
-                cl.cache.clearRetainingCapacity();
+                const evicted_before = cl.cache.count();
+                cl.cacheClear();
+                cl.stats.cache_evictions += evicted_before;
                 // Adopt a changed incarnation FORWARD-ONLY: batches
                 // replayed from BEFORE an authority restart carry the old
                 // incarnation (each open bumps it), and adopting that
@@ -68,10 +69,10 @@ pub fn refreshChanges(cl: *Client) !void {
             }
             cl.last_change_seq = b.sequence;
             for (b.changed_serials) |s| {
-                if (cl.cache.remove(s)) cl.stats.cache_evictions += 1;
+                cl.cacheInvalidate(s);
             }
             for (b.deleted_serials) |s| {
-                if (cl.cache.remove(s)) cl.stats.cache_evictions += 1;
+                cl.cacheInvalidate(s);
             }
         }
         if (batches.items.len < change_page) break;
@@ -101,8 +102,9 @@ pub fn subscribeChanges(cl: *Client) !u64 {
     var dec = protocol.Decoder.init(body);
     const current = try dec.u64v();
     if (current > cl.last_change_seq) {
-        cl.stats.cache_evictions += cl.cache.count();
-        cl.cache.clearRetainingCapacity();
+        const evicted_before = cl.cache.count();
+        cl.cacheClear();
+        cl.stats.cache_evictions += evicted_before;
         cl.last_change_seq = current;
     }
     return current;
@@ -137,10 +139,10 @@ pub fn pollChanges(cl: *Client, timeout_ms: u32) !ChangeBatchList {
         };
         if (seq > cl.last_change_seq) cl.last_change_seq = seq;
         for (changed) |sr| {
-            if (cl.cache.remove(sr)) cl.stats.cache_evictions += 1;
+            cl.cacheInvalidate(sr);
         }
         for (deleted) |sr| {
-            if (cl.cache.remove(sr)) cl.stats.cache_evictions += 1;
+            cl.cacheInvalidate(sr);
         }
     }
     return .{ .items = items };

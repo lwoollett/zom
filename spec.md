@@ -42,7 +42,7 @@ inline note marks it; the notes below state what the implementation actually doe
 | Subscription targets (P2 SHOULD) | object, class, collection, named topic | All four implemented (`Subscription` union: `.all` / `.object` / `.class` / `.collection` / `.topic`); resync bypasses every filter by design. Embedded surface only — no wire subscribe-filter payload. |
 | Delivery rules | callbacks outside the coordinator, not inside the committing transaction | Pinned by test; the runtime's only invoked application code is the embedded notification callback. There is no client callback channel: the wire protocol has no operation that lets a method body invoke code on the calling client, so the re-entrancy SHOULD below is satisfied by construction. |
 | Server execution descriptor | six descriptor fields | All six exist. `transaction_mode` (`.read_only`/`.read_write`) and `resource_limits.max_input_bytes` are enforced in dispatch; `input_schema`/`output_schema`/`authorisation_policy` are descriptive labels only — no P2 schema or authorisation language exists. get_metadata advertises every descriptor with a hash pin so a changed-under-stable-id descriptor is detectable. |
-| Cache policy hints | thaw "requires an explicit protocol" | Freeze/thaw are explicit wire operations (freeze_object/thaw_object); `flag_immutable` rejects mutation. Volatile/stable hints not implemented. |
+| Cache policy hints | thaw "requires an explicit protocol" | Freeze/thaw are explicit wire operations (freeze_object/thaw_object); `flag_immutable` rejects mutation. Volatile/stable hints are implemented as CLIENT eviction-priority hints (`CacheHint`: hot/normal/pinned + a bounded `cache_limit` with LRU-within-priority eviction) — advisory only: an evicted entry is a future revalidating miss, invalidation never honours the hint, and correctness never assumes pinned objects never change. |
 | Conditional relationships (P3 MAY) | conditional inverse membership | Implemented: `relationship.condition` (property-equality, satisfying every "Initial conditions MUST" bullet), evaluated at commit apply, member-key indexing, restart rebuild, inverse reads, and certified both directions. |
 | Dynamic properties (P3 MAY) | runtime-added fields | Implemented beyond the MAY: `tx.getDynamic`/`tx.setDynamic` + wire ops, plus dynamic membership ops (`dynamicMemberAdd`/`Remove`) used by the Jade schema interpreter; dynamic ops are first-class mutation classes (counted in `has_writes`, digested, applied, version-bumped). |
 | Inspection API (P1 MUST) | eleven inspection points | `Database.inspect()` exposes ALL eleven points: authority state, epochs, object/collection/edge/outcome counts, per-open transaction begun/completed/discarded counters, snapshot position, object/collection access counts, commit-latency estimate + per-`ConflictKind` conflict histogram, notification backlog/subscribers, WAL checkpoint + freelist status, migration-shadow state; the wire `get_status` op (protocol v9) serves the same snapshot remotely. |
@@ -1475,8 +1475,14 @@ Initially:
 
 > [Implemented (spec v0.2 reconciliation)] Freeze/thaw ARE an explicit
 > protocol (freeze_object/thaw_object wire operations over `flag_immutable`);
-> mutation of a frozen object is rejected. Volatile/stable hints are not
-> implemented (P3 MAY, still open).
+> mutation of a frozen object is rejected. Volatile/stable hints are
+> implemented as CLIENT eviction-priority hints (`Client.setCacheHint`:
+> hot evicts first, pinned last, under an optional `Client.setCacheLimit`
+> bound with LRU-within-priority eviction). They are advisory only: a
+> pinned entry is still pruned by every invalidation path, an evicted
+> entry is just a future cache MISS whose read revalidates against the
+> server, and correctness does not depend on pinned objects never
+> changing.
 
 Correctness MUST NOT depend on an unsupported assumption that stable objects never change.
 
