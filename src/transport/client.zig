@@ -829,6 +829,52 @@ pub const Client = struct {
             _ = try self.client.request(.set_dynamic, enc.buf.items);
         }
 
+        /// Stage one membership addition on a MULTI-member dynamic
+        /// reference (dict-typed attr; protocol v10). Joins the ordered
+        /// op log — add-then-remove in one transaction follows the log
+        /// sequentially (no coalescing), and the commit bumps edge
+        /// versions exactly like the embedded face.
+        pub fn dynamicMemberAdd(self: RemoteTxn, serial: u64, property_id: u32, member: u64) !void {
+            const a = self.client.arena_state.allocator();
+            var enc = protocol.Encoder.init();
+            try enc.u64v(a, self.txn_id);
+            try enc.u64v(a, serial);
+            try enc.u32v(a, property_id);
+            try enc.u64v(a, member);
+            _ = try self.client.request(.dynamic_member_add, enc.buf.items);
+        }
+
+        /// Stage one membership removal (protocol v10). Removing a
+        /// member's LAST membership is a pure op-log commit: no staged
+        /// payload anywhere, but inverse reads held across it still
+        /// conflict (edge-version bump on both sides of every change).
+        pub fn dynamicMemberRemove(self: RemoteTxn, serial: u64, property_id: u32, member: u64) !void {
+            const a = self.client.arena_state.allocator();
+            var enc = protocol.Encoder.init();
+            try enc.u64v(a, self.txn_id);
+            try enc.u64v(a, serial);
+            try enc.u32v(a, property_id);
+            try enc.u64v(a, member);
+            _ = try self.client.request(.dynamic_member_remove, enc.buf.items);
+        }
+
+        /// The FINAL member set of one multi-member dynamic reference:
+        /// committed edges replayed with this transaction's staged op
+        /// log (read-your-writes; protocol v10). Arena-owned.
+        pub fn dynamicMemberMembers(self: RemoteTxn, serial: u64, property_id: u32) ![]u64 {
+            const a = self.client.arena_state.allocator();
+            var enc = protocol.Encoder.init();
+            try enc.u64v(a, self.txn_id);
+            try enc.u64v(a, serial);
+            try enc.u32v(a, property_id);
+            const body = try self.client.request(.dynamic_member_members, enc.buf.items);
+            var dec = protocol.Decoder.init(body);
+            const count = try dec.u32v();
+            const out = try a.alloc(u64, count);
+            for (out) |*m| m.* = try dec.u64v();
+            return out;
+        }
+
         pub const RootRecord = struct { serial: u64, class_id: u64 };
 
         pub fn getRoot(self: RemoteTxn, name: []const u8) !?RootRecord {

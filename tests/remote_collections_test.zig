@@ -467,3 +467,166 @@ test "keyed conflict over the wire: duplicate_key round-trips intact" {
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// Protocol v10: dynamic membership ops cross the wire (multi-member
+// dict-typed attrs on descriptor-backed classes). Same classes/prop id
+// as tests/dynamic_class_test.zig's multi fixture (49705/49706, prop 10)
+// — serials are db-scoped so the ids can be shared across suites.
+// ---------------------------------------------------------------------------
+
+const dyn_group_class: u64 = 49705;
+const dyn_person_class: u64 = 49706;
+const dyn_members_prop: u32 = 10;
+
+fn registerMultiFixture(db: *zom.Database) !void {
+    try db.registerDynamicClass(.{
+        .class_id = dyn_person_class,
+        .name = "WMPerson",
+        .properties = &.{
+            .{ .class_id = dyn_person_class, .property_id = 1, .name = "name", .kind = .text },
+        },
+    });
+    try db.registerDynamicClass(.{
+        .class_id = dyn_group_class,
+        .name = "WMGroup",
+        .properties = &.{
+            .{ .class_id = dyn_group_class, .property_id = dyn_members_prop, .name = "members", .kind = .reference, .optional = true, .multi = true },
+        },
+    });
+}
+
+test "v10: dynamic membership add/remove/members over the wire" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    var env = try Env.init();
+    defer env.deinit();
+    try registerMultiFixture(env.db);
+    const c = try env.client();
+    defer c.close();
+
+    var g: u64 = 0;
+    var p: u64 = 0;
+    var q: u64 = 0;
+    {
+        const tx = try c.begin(.read_write);
+        p = (try tx.create(dyn_person_class, 1, try dynPersonPayload(a, "pat"))).serial;
+        q = (try tx.create(dyn_person_class, 1, try dynPersonPayload(a, "quinn"))).serial;
+        g = (try tx.create(dyn_group_class, 1, "")).serial;
+        // Read-your-writes: members() sees the staged adds before commit.
+        try tx.dynamicMemberAdd(g, dyn_members_prop, p);
+        try tx.dynamicMemberAdd(g, dyn_members_prop, q);
+        const staged = try tx.dynamicMemberMembers(g, dyn_members_prop);
+        try std.testing.expectEqual(@as(usize, 2), staged.len);
+        try std.testing.expectEqual(p, staged[0]);
+        try std.testing.expectEqual(q, staged[1]);
+        _ = try expectCommittedSeq(try tx.commit(null));
+    }
+    {
+        // Ordered op log in ONE wire transaction: remove pat, re-add
+        // pat, remove quinn — final set {pat} (rule 1: sequential walk).
+        const tx = try c.begin(.read_write);
+        try tx.dynamicMemberRemove(g, dyn_members_prop, p);
+        try tx.dynamicMemberAdd(g, dyn_members_prop, p);
+        try tx.dynamicMemberRemove(g, dyn_members_prop, q);
+        const final = try tx.dynamicMemberMembers(g, dyn_members_prop);
+        try std.testing.expectEqual(@as(usize, 1), final.len);
+        try std.testing.expectEqual(p, final[0]);
+        _ = try expectCommittedSeq(try tx.commit(null));
+    }
+    {
+        // Post-commit state: committed edges reflect the applied log.
+        const tx = try c.begin(.read_only);
+        const members = try tx.dynamicMemberMembers(g, dyn_members_prop);
+        try std.testing.expectEqual(@as(usize, 1), members.len);
+        try std.testing.expectEqual(p, members[0]);
+        // The inverse (person side) rides the existing inverse_of op:
+        // pat is held by g, quinn by nobody.
+        const holders = try tx.inverseOf(0, p);
+        try std.testing.expectEqual(@as(usize, 1), holders.len);
+        try std.testing.expectEqual(g, holders[0]);
+        const gone = try tx.inverseOf(0, q);
+        try std.testing.expectEqual(@as(usize, 0), gone.len);
+        _ = try tx.commit(null);
+    }
+
+    // Embedded parity: the same db answers the same final set.
+    var session = env.db.session();
+    defer session.deinit();
+    var etx = try session.begin(.read_only);
+    defer etx.deinit();
+    // dynamicMemberMembersRaw returns an ArrayList buffer — arena-owned
+    // (every runtime caller passes one); a plain free() of items with
+    // capacity > len is invalid.
+    var emb_arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer emb_arena.deinit();
+    const emb = try etx.dynamicMemberMembersRaw(g, dyn_members_prop, emb_arena.allocator());
+    try std.testing.expectEqual(@as(usize, 1), emb.len);
+    try std.testing.expectEqual(p, emb[0]);
+    var report = try env.db.certify(std.testing.allocator);
+    defer report.deinit();
+    try std.testing.expect(report.ok());
+}
+
+test "v10: last-membership drop over the wire conflicts a held inverse read" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    var env = try Env.init();
+    defer env.deinit();
+    try registerMultiFixture(env.db);
+    const c = try env.client();
+    defer c.close();
+
+    var g: u64 = 0;
+    var p: u64 = 0;
+    {
+        const tx = try c.begin(.read_write);
+        p = (try tx.create(dyn_person_class, 1, try dynPersonPayload(a, "pat"))).serial;
+        g = (try tx.create(dyn_group_class, 1, "")).serial;
+        try tx.dynamicMemberAdd(g, dyn_members_prop, p);
+        _ = try expectCommittedSeq(try tx.commit(null));
+    }
+    {
+        // Watcher reads the inverse over the wire (edge-version dep on
+        // pat), then a second client drops pat's LAST membership — a
+        // pure op-log commit, no staged payload anywhere. The watcher's
+        // unrelated write must still conflict at commit.
+        const watcher = try c.begin(.read_write);
+        const holders = try watcher.inverseOf(0, p);
+        try std.testing.expectEqual(@as(usize, 1), holders.len);
+
+        const mutator = try c.begin(.read_write);
+        try mutator.dynamicMemberRemove(g, dyn_members_prop, p);
+        _ = try expectCommittedSeq(try mutator.commit(null));
+
+        _ = try watcher.create(dyn_person_class, 1, try dynPersonPayload(a, "late"));
+        const result = try watcher.commit(null);
+        switch (result) {
+            .conflict => |cf| try std.testing.expectEqual(zom.ConflictKind.reference_conflict, cf.kind),
+            .committed => return error.TestExpectedConflict,
+        }
+    }
+}
+
+/// Canonical payload bytes for a dynamic-class object with one text
+/// property (property_id 1, name): u32 LE pid, tag byte 5 (string),
+/// u32 LE length, bytes — exactly what Transaction.buildRawPayload
+/// emits (ascending pid order; a single property is trivially sorted).
+/// The wire has no buildRawPayload face (payload-level create is the
+/// remote idiom); this keeps the v10 tests about MEMBERSHIP, not
+/// payload construction.
+fn dynPersonPayload(a: std.mem.Allocator, name: []const u8) ![]u8 {
+    var buf: std.ArrayList(u8) = .empty;
+    var header: [4]u8 = undefined;
+    std.mem.writeInt(u32, &header, 1, .little);
+    try buf.appendSlice(a, &header);
+    try buf.append(a, 5); // Tag.string
+    std.mem.writeInt(u32, &header, @intCast(name.len), .little);
+    try buf.appendSlice(a, &header);
+    try buf.appendSlice(a, name);
+    return buf.items;
+}

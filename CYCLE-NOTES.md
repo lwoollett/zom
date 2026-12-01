@@ -1902,3 +1902,78 @@ Next cycle:
   this cycle).
 - Orb emulator still absent — option B beyond runner-only scm work
   remains gated.
+
+### 2026-12-01 — cycle: protocol v10 — dynamic membership ops cross the wire (commit pending)
+
+Done (option A — the wire-surface gap in the spec "Dynamic properties"
+section: `getDynamic`/`setDynamic` had wire ops since v4/v5, but the
+dynamic MEMBERSHIP ops did not — `dynamicMemberAdd`/`Remove`/
+`MembersRaw` were embedded/scm-only, so a remote client could not
+touch dict-typed attrs at all; the Jade interpreter was the sole
+consumer):
+
+- Three new wire ops (protocol v10, ops 44-46):
+  `dynamic_member_add`/`dynamic_member_remove` stage the ordered op
+  log through the SAME `Transaction.dynamicMember*` methods the
+  embedded face uses (so has-writes classification, digest coverage,
+  edge-version bumps, and the certifier's bidirectional inventory
+  checks are inherited, not reimplemented), and
+  `dynamic_member_members` reads the FINAL member set
+  (`dynamicMemberMembersRaw`) — read-your-writes over staged ops.
+  Client mirrors: `RemoteTxn.dynamicMemberAdd/Remove/Members`.
+- No storage/apply/validation change: the wire ops are thin dispatch
+  cases over existing transaction methods, exactly the *Raw-face
+  pattern the other wire ops follow.
+- Tests (tests/remote_collections_test.zig, +2, fixture mirrors
+  dynamic_class_test's MPerson/MGroup prop-10 shape): the full
+  add/remove/readd-ordered-log window over the wire (read-your-writes
+  mid-transaction, final {pat} after remove-readd-remove in ONE
+  transaction, committed edges + inverse_of parity, embedded parity +
+  green certifier) and the last-membership-drop conflict (watcher
+  holds a wire inverse read; a pure op-log commit by another client
+  with NO staged payload conflicts it — the INV-16 fix from the
+  dynamic-class cycle demonstrated from a remote client).
+
+Verified: `zig build test` Debug 26/26 steps exit 0 (253/253 in the
+all.zig binary, run standalone); ReleaseSafe exit 0 with the known
+lone scm_interp ghost `failed command`, dismissed standalone on the
+exact seed 0xd11c5c9f (253/253 — seventeenth consecutive cycle of the
+rerun convention). `zig build run` embedded demo OK; `zig build
+examples` OK. README protocol version + spec Implementation-status
+rows updated (v10, 45 concrete ops).
+
+Learned:
+- The remote_collections fixtures showed the wire has NO
+  buildRawPayload face — payload-level create is raw bytes. Rather
+  than grow the protocol further, the test hand-encodes the canonical
+  text-property payload (u32 LE pid, tag 5, u32 LE len, bytes) via a
+  helper; a wire buildRawPayload remains a possible v11 item if an
+  example wants descriptor-class creates without byte plumbing.
+- `dynamicMemberMembersRaw` returns the ArrayList's BUFFER (capacity-
+  sized), not a dupe: `allocator.free(items)` panics under the leak-
+  checked testing allocator when capacity > len. Every runtime caller
+  passes an arena; tests must too. (The other Raw faces dupe into the
+  caller's allocator — this one doesn't; an inconsistency, harmless
+  with arenas, worth normalising if it's ever touched.)
+- `inverseOf(rel_id, target)` takes rel_id FIRST — the embedded
+  `inverseOfRaw(target, rel_id)` order is reversed on the wire; two
+  compile iterations.
+- A heredoc append that also needs a mid-file insertion: do the
+  append and the insertion in ONE python pass. The two-step
+  heredoc-then-sed dance left a duplicate test header AND a literal
+  EOF line that cost three debug cycles (the compile error pointed
+  one line past EOF — a file-ends-mid-statement tell).
+- Stale .zig-cache binaries again: three remote_collections binaries
+  existed; the superseded one still segfaults forever. Loop `ls -t`,
+  check mtime, run the newest.
+
+Next cycle:
+- Wire `buildRawPayload` (payload construction from (name, value)
+  pairs over the wire) — the natural v11 if descriptor-class creation
+  from remote clients becomes a real use case; the pager/garage desks
+  hand-encode today.
+- `dynamicMemberMembersRaw`'s return-ownership inconsistency (buffer
+  vs dupe) — normalise if touched.
+- The two named flakes remain dismissed-standalone only.
+- Orb emulator still absent — option B beyond runner-only scm work
+  remains gated.

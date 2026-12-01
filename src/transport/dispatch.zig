@@ -537,6 +537,27 @@ pub fn dispatch(state: *Server.ConnState, hdr: protocol.RequestHeader, dec: *pro
             };
             try tx.setDynamic(serial, property_id, value);
         },
+        .dynamic_member_add => {
+            const tx = try txnFor(state, try dec.u64v());
+            const serial = try dec.u64v();
+            const property_id = try dec.u32v();
+            const member = try dec.u64v();
+            try tx.dynamicMemberAdd(serial, property_id, member);
+        },
+        .dynamic_member_remove => {
+            const tx = try txnFor(state, try dec.u64v());
+            const serial = try dec.u64v();
+            const property_id = try dec.u32v();
+            const member = try dec.u64v();
+            try tx.dynamicMemberRemove(serial, property_id, member);
+        },
+        .dynamic_member_members => {
+            const tx = try txnFor(state, try dec.u64v());
+            const serial = try dec.u64v();
+            const property_id = try dec.u32v();
+            const members = try tx.dynamicMemberMembersRaw(serial, property_id, a);
+            try encodeSerialList(enc, a, members);
+        },
         .read_outbox => {
             const consumer = try dec.bytes();
             const since_raw = try dec.u64v();

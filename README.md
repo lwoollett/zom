@@ -322,8 +322,15 @@ const result = try tx.read(serial);                   // + readBatch with editio
 try tx.commit(.{ .client_id = id, .request_id = rid, .request_seq = seq });
 ```
 
-- Token-authenticated TCP, protocol version 9 (wire handshake gates
-  compatibility, not the zom version string).
+- Token-authenticated TCP, protocol version 10 (wire handshake gates
+  compatibility, not the zom version string). v10 puts the dynamic
+  MEMBERSHIP ops on the wire (spec "Dynamic properties"):
+  `tx.dynamicMemberAdd/Remove(serial, property_id, member)` stage the
+  ordered op log and `tx.dynamicMemberMembers(serial, property_id)`
+  reads the FINAL member set — remote clients can now drive dict-typed
+  attributes on descriptor-backed classes with the same guarantees
+  (has-writes classification, digest coverage, edge-version bumps)
+  the embedded face has always had.
 - The client caches reads and validates them by edition certificate
   inside the server's transaction snapshot — stale caches never serve
   authoritative values. Every read (`read`, `readBatch`) carries the
