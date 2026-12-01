@@ -1751,8 +1751,80 @@ Next cycle:
 - The Implementation-status table again has NO named gaps. Candidate
   option C: a new example exercising the outbox + notification targets
   together (till covers outbox; p2 tests cover targets — no EXAMPLE
-  shows a topic subscriber waking on a durable event).
+  shows a topic subscriber waking on a durable event). **Claimed this
+  cycle — see the 2026-12-01 pager entry.**
 - The two named flakes (auction 0xb0b5ccf3, scm_interp ghost) remain
   unchased (dismissed standalone again).
+- Orb emulator still absent — option B beyond runner-only scm work
+  remains gated.
+
+### 2026-12-01 — cycle: examples/pager — outbox + topic targets together (commit 65723f4, pushed)
+
+Done (option C — the exact candidate flagged last cycle: no EXAMPLE
+showed a topic subscriber waking on a durable event):
+
+- New example `examples/pager`: incident alerting with the two
+  guarantees split across zom's two event surfaces — INSTANT wake-up
+  via the authority's `Subscription.topic = "incident"` subscriber
+  (the fourth notification target, filtered from foreign topics by
+  the dispatch path itself), and EXACTLY-ONCE digest via the durable
+  outbox with per-consumer ack positions. `raise()` stages the
+  Incident create AND `tx.emitEvent("incident", payload)` in ONE wire
+  transaction — a duplicate code is a duplicate_key rejection and
+  leaves NEITHER (no object, no event, no page).
+- Console commands: raise/list/find/ack/resolve/beep/outbox. `beep`
+  emits a durable "noise" event — the digest's stream carries it, the
+  targeted pager never wakes for it (the filter, demonstrated live).
+  `resolve` freezes the incident (any later wire mutation is
+  ImmutableViolation).
+- 4 tests: raise atomicity (duplicate → neither object nor event),
+  the topic-target filter matrix (a noise event and a plain
+  object_changed land nowhere; two raises wake exactly twice), digest
+  exactly-once across a consumer restart (ack durable, noise row
+  behind the ack skipped forever), freeze semantics on the wire.
+- Live smoke on the pi: serve + scripted console + digest --once;
+  the authority printed PAGE #1 and PAGE #2 exactly for the two
+  raises, nothing for the beep or the duplicate; digest replayed
+  positions 1-2 and acked; the console-view outbox listing showed all
+  three durable rows.
+
+Verified: `zig build test` Debug 24/24 steps exit 0 (cached rerun);
+ReleaseSafe 24/24 steps exit 0, pager binary fresh 4/4. `zig build
+examples` builds all six binaries; `zig build run` embedded demo OK.
+Pushed to origin (65723f4).
+
+Learned:
+- **Notification carries topic only — never a payload.** The wake is
+  a hint; the payload lives on the durable outbox row. First test
+  draft copied `note.payload` — compile error, and the right fix was
+  to verify the RECORD (readOutbox) instead of the hint. The design
+  split (hint vs record) is the example's whole point; README states
+  it as a table.
+- A readOutbox with an un-acked consumer name returns the WHOLE
+  stream: after the beep there were 2 rows, not 1 (runtime right,
+  test's model wrong — same arithmetic-trap class as every prior
+  cycle). Consumers filter by topic; the digest acks only incident
+  positions.
+- `std.Thread.Mutex` is behind Io in Zig 0.17 — examples must use
+  `zom.Mutex` (the shipped spin mutex). Bit in serve.zig AND the test
+  collector; it is now the third-most-repeated trap after
+  fn-inside-test and switch-capture syntax.
+- A class field typed `zom.TimeStamp` is an AMBIGUOUS REFERENCE when
+  the class declares `pub const zom = .{...}` (the decl shadows the
+  import inside field types) — alias `const TimeStamp = zom.TimeStamp`
+  at file scope, same as the `Ref` alias rule in AGENTS gotchas.
+- Console command arg parsing: `std.mem.tokenizeAny` yields a
+  `TokenIterator(u8, .any)`, and helper fns take `*TokenIterator(...)` —
+  passing the iterator by value loses position.
+
+Next cycle:
+- The well of flagged items is again empty. If a runtime item is
+  wanted: the two named flakes (auction 0xb0b5ccf3, scm_interp ghost)
+  remain dismissed-standalone only — chase WHICH resource collides if
+  either recurs.
+- Option C follow-up candidates: the pager console could grow a
+  `subscribe` command showing a REMOTE change-stream consumer
+  alongside the embedded topic subscriber (no example drives
+  pollChanges/refreshChanges from a console yet).
 - Orb emulator still absent — option B beyond runner-only scm work
   remains gated.
