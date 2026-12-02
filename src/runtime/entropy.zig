@@ -16,6 +16,10 @@ pub fn fillRandomBytes(buf: []u8) void {
             arc4random_buf(buf.ptr, buf.len);
         },
         .windows => {
+            // BCryptGenRandom rejects zero-length requests outright — skip
+            // instead of panicking on an empty buffer (the BSD arc4random
+            // path tolerates len 0; keep fillRandomBytes total).
+            if (buf.len == 0) return;
             var done: usize = 0;
             while (done < buf.len) {
                 const n: u32 = @intCast(@min(buf.len - done, std.math.maxInt(u32)));
