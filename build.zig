@@ -69,7 +69,7 @@ pub fn build(b: *std.Build) void {
 
     // Examples (zig build examples / zig build run-auction-house)
     const examples_step = b.step("examples", "Build all example applications");
-    inline for (.{ "auction-house", "jukebox", "museum", "till", "clinic", "garage", "pager" }) |name| {
+    inline for (.{ "auction-house", "jukebox", "museum", "till", "clinic", "garage", "pager", "dungeon" }) |name| {
         const ex_mod = b.createModule(.{
             .root_source_file = b.path("examples/" ++ name ++ "/main.zig"),
             .target = target,
@@ -136,6 +136,17 @@ pub fn build(b: *std.Build) void {
     });
     const clinic_tests = b.addTest(.{ .root_module = clinic_test_mod });
     const run_clinic_tests = b.addRunArtifact(clinic_tests);
+
+    // Dungeon example tests (examples/dungeon/dungeon_test.zig) — the
+    // graph + freeze showcase.
+    const dungeon_test_mod = b.createModule(.{
+        .root_source_file = b.path("examples/dungeon/dungeon_test.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{.{ .name = "zom", .module = mod }},
+    });
+    const dungeon_tests = b.addTest(.{ .root_module = dungeon_test_mod });
+    const run_dungeon_tests = b.addRunArtifact(dungeon_tests);
 
     // Garage example tests (examples/garage/garage_test.zig) — the
     // inheritance + remote-wire showcase.
@@ -262,6 +273,7 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_museum_tests.step);
     test_step.dependOn(&run_till_tests.step);
     test_step.dependOn(&run_clinic_tests.step);
+    test_step.dependOn(&run_dungeon_tests.step);
     test_step.dependOn(&run_garage_tests.step);
     test_step.dependOn(&run_pager_tests.step);
     test_step.dependOn(&run_watch_tests.step);
