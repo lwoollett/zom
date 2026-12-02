@@ -452,89 +452,14 @@ pub fn dispatch(state: *Server.ConnState, hdr: protocol.RequestHeader, dec: *pro
             const value = try tx.getDynamic(serial, property_id);
             try enc.u8v(a, if (value != null) 1 else 0);
             if (value) |v| {
-                switch (v) {
-                    .boolean => |b| {
-                        try enc.u8v(a, 1);
-                        try enc.u8v(a, @intFromBool(b));
-                    },
-                    .int => |i| {
-                        try enc.u8v(a, 2);
-                        var b8: [8]u8 = undefined;
-                        std.mem.writeInt(u64, &b8, @bitCast(i), .little);
-                        try enc.buf.appendSlice(a, &b8);
-                    },
-                    .uint => |u| {
-                        try enc.u8v(a, 3);
-                        var b8: [8]u8 = undefined;
-                        std.mem.writeInt(u64, &b8, u, .little);
-                        try enc.buf.appendSlice(a, &b8);
-                    },
-                    .text => |t| {
-                        try enc.u8v(a, 4);
-                        try enc.bytes(a, t);
-                    },
-                    .reference => |oid| {
-                        try enc.u8v(a, 5);
-                        try enc.id16(a, oid.database_id);
-                        var b8: [8]u8 = undefined;
-                        std.mem.writeInt(u64, &b8, oid.serial, .little);
-                        try enc.buf.appendSlice(a, &b8);
-                    },
-                    .decimal, .date, .time, .timestamp => |units| {
-                        const code: u8 = switch (v) {
-                            .decimal => 6,
-                            .date => 7,
-                            .time => 8,
-                            .timestamp => 9,
-                            else => unreachable,
-                        };
-                        try enc.u8v(a, code);
-                        var b8: [8]u8 = undefined;
-                        std.mem.writeInt(u64, &b8, @bitCast(units), .little);
-                        try enc.buf.appendSlice(a, &b8);
-                    },
-                }
+                try encodeDynamicValueWire(a, enc, transaction_mod.Transaction.DynamicValue, v);
             }
         },
         .set_dynamic => {
             const tx = try txnFor(state, try dec.u64v());
             const serial = try dec.u64v();
             const property_id = try dec.u32v();
-            const kind = try dec.u8v();
-            const value: transaction_mod.Transaction.DynamicValue = switch (kind) {
-                1 => .{ .boolean = (try dec.u8v()) != 0 },
-                2 => blk: {
-                    const b = try dec.bytes();
-                    if (b.len != 8) return error.ProtocolMismatch;
-                    break :blk .{ .int = @bitCast(std.mem.readInt(u64, b[0..8], .little)) };
-                },
-                3 => blk: {
-                    const b = try dec.bytes();
-                    if (b.len != 8) return error.ProtocolMismatch;
-                    break :blk .{ .uint = std.mem.readInt(u64, b[0..8], .little) };
-                },
-                4 => .{ .text = try dec.bytes() },
-                5 => blk: {
-                    const db_id = try dec.id16();
-                    const b = try dec.bytes();
-                    if (b.len != 8) return error.ProtocolMismatch;
-                    break :blk .{ .reference = .{ .database_id = db_id, .serial = std.mem.readInt(u64, b[0..8], .little) } };
-                },
-                // S4.3 blessed scalars (protocol v4): 8-byte LE units/ms.
-                6, 7, 8, 9 => blk: {
-                    const b = try dec.bytes();
-                    if (b.len != 8) return error.ProtocolMismatch;
-                    const v: i64 = @bitCast(std.mem.readInt(u64, b[0..8], .little));
-                    break :blk switch (kind) {
-                        6 => Transaction.DynamicValue{ .decimal = v },
-                        7 => Transaction.DynamicValue{ .date = v },
-                        8 => Transaction.DynamicValue{ .time = v },
-                        9 => Transaction.DynamicValue{ .timestamp = v },
-                        else => unreachable,
-                    };
-                },
-                else => return error.ProtocolMismatch,
-            };
+            const value = try tryDecodeDynamicValueWire(dec);
             try tx.setDynamic(serial, property_id, value);
         },
         .dynamic_member_add => {
@@ -557,6 +482,28 @@ pub fn dispatch(state: *Server.ConnState, hdr: protocol.RequestHeader, dec: *pro
             const property_id = try dec.u32v();
             const members = try tx.dynamicMemberMembersRaw(serial, property_id, a);
             try encodeSerialList(enc, a, members);
+        },
+        .build_payload => {
+            // Protocol v11: canonical payload construction from
+            // (name, value) pairs (wire face of buildRawPayload). Pure
+            // computation — stages nothing, mutates nothing — but it
+            // needs an ACTIVE transaction context like every other op
+            // (txnFor enforces that; the session's registry view is
+            // what the names resolve against).
+            const tx = try txnFor(state, try dec.u64v());
+            const class_id = try dec.u64v();
+            const count = try dec.u32v();
+            // Same per-pair bound as read_objects' batch cap: a count
+            // beyond what the frame could hold is corruption, not
+            // allocation pressure.
+            if (count > 4096) return error.ProtocolMismatch;
+            const props = try a.alloc(Transaction.RawProp, count);
+            for (props) |*p| {
+                p.name = try dec.bytes();
+                p.value = try tryDecodeDynamicValueWire(dec);
+            }
+            const payload = try tx.buildRawPayload(class_id, props);
+            try enc.bytes(a, payload);
         },
         .read_outbox => {
             const consumer = try dec.bytes();
@@ -658,6 +605,102 @@ pub fn encodeSerialList(enc: *protocol.Encoder, a: std.mem.Allocator, serials: [
         try enc.buf.appendSlice(a, &b8);
     }
 }
+
+/// One shared wire layout for a dynamic VALUE (get_dynamic reply,
+/// set_dynamic request, build_payload pairs): a u8 kind code (1..9)
+/// followed by the kind's bytes. get_dynamic's server encoder and
+/// set_dynamic/build_payload's server decoder live HERE so the field
+/// order cannot diverge again (the v6 entry-layout lesson); the client
+/// mirrors are RemoteTxn.setDynamic/getDynamic in client.zig, pair-covered
+/// by the protocol v11 tests.
+pub fn encodeDynamicValueWire(
+    a: std.mem.Allocator,
+    enc: *protocol.Encoder,
+    comptime DynamicValue: type,
+    v: DynamicValue,
+) !void {
+    var b8: [8]u8 = undefined;
+    switch (v) {
+        .boolean => |b| {
+            try enc.u8v(a, 1);
+            try enc.u8v(a, @intFromBool(b));
+        },
+        .int => |i| {
+            try enc.u8v(a, 2);
+            std.mem.writeInt(u64, &b8, @bitCast(i), .little);
+            try enc.buf.appendSlice(a, &b8);
+        },
+        .uint => |u| {
+            try enc.u8v(a, 3);
+            std.mem.writeInt(u64, &b8, u, .little);
+            try enc.buf.appendSlice(a, &b8);
+        },
+        .text => |t| {
+            try enc.u8v(a, 4);
+            try enc.bytes(a, t);
+        },
+        .reference => |oid| {
+            try enc.u8v(a, 5);
+            try enc.id16(a, oid.database_id);
+            std.mem.writeInt(u64, &b8, oid.serial, .little);
+            try enc.buf.appendSlice(a, &b8);
+        },
+        // S4.3 blessed scalars (protocol v4): 8-byte LE units/ms.
+        .decimal, .date, .time, .timestamp => |units| {
+            const code: u8 = switch (v) {
+                .decimal => 6,
+                .date => 7,
+                .time => 8,
+                .timestamp => 9,
+                else => unreachable,
+            };
+            try enc.u8v(a, code);
+            std.mem.writeInt(u64, &b8, @bitCast(units), .little);
+            try enc.buf.appendSlice(a, &b8);
+        },
+    }
+}
+
+/// The decode half of the shared dynamic-value layout. Unknown kind codes
+/// are ProtocolMismatch — wire decoders never fabricate.
+pub fn tryDecodeDynamicValueWire(dec: *protocol.Decoder) !transaction_mod.Transaction.DynamicValue {
+    const kind = try dec.u8v();
+    return switch (kind) {
+        1 => .{ .boolean = (try dec.u8v()) != 0 },
+        2 => blk: {
+            const b = try dec.bytes();
+            if (b.len != 8) return error.ProtocolMismatch;
+            break :blk .{ .int = @bitCast(std.mem.readInt(u64, b[0..8], .little)) };
+        },
+        3 => blk: {
+            const b = try dec.bytes();
+            if (b.len != 8) return error.ProtocolMismatch;
+            break :blk .{ .uint = std.mem.readInt(u64, b[0..8], .little) };
+        },
+        4 => .{ .text = try dec.bytes() },
+        5 => blk: {
+            const db_id = try dec.id16();
+            const b = try dec.bytes();
+            if (b.len != 8) return error.ProtocolMismatch;
+            break :blk .{ .reference = .{ .database_id = db_id, .serial = std.mem.readInt(u64, b[0..8], .little) } };
+        },
+        // S4.3 blessed scalars (protocol v4): 8-byte LE units/ms.
+        6, 7, 8, 9 => blk: {
+            const b = try dec.bytes();
+            if (b.len != 8) return error.ProtocolMismatch;
+            const v: i64 = @bitCast(std.mem.readInt(u64, b[0..8], .little));
+            break :blk switch (kind) {
+                6 => transaction_mod.Transaction.DynamicValue{ .decimal = v },
+                7 => transaction_mod.Transaction.DynamicValue{ .date = v },
+                8 => transaction_mod.Transaction.DynamicValue{ .time = v },
+                9 => transaction_mod.Transaction.DynamicValue{ .timestamp = v },
+                else => unreachable,
+            };
+        },
+        else => error.ProtocolMismatch,
+    };
+}
+
 
 pub fn encodeCommitResult(enc: *protocol.Encoder, a: std.mem.Allocator, result: transaction_mod.CommitResult) !void {
     switch (result) {
