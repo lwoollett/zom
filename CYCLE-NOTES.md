@@ -2256,3 +2256,70 @@ Next cycle:
 - Both named flakes remain dismissed-standalone only.
 - Orb emulator still absent — option B beyond runner-only scm work
   remains gated.
+
+### 2026-12-02 — cycle: dungeon locked doors — conditional relationships demonstrated live (commit 47ad817, pushed)
+
+Done (option C — the dungeon note's own candidate, plus the flagged
+mkGetRaw audit):
+
+- **mkGetRaw key-length audit (flagged last cycle): CLEAN, no code
+  change.** mkGetRaw compares caller-supplied bytes against stored
+  canonical keys — it never WRITES key bytes to storage, so there is
+  no poison-pill path. The committed-seek is a plain SQLite equality
+  compare, and the staged path reads committed keys through
+  mkEntriesMerged, which already rejects oversized rows as
+  CorruptionDetected (transaction.zig:1416); index rows are only
+  ever built by encodeMemberKey (max_key_len enforced at commit).
+  Audit question retired.
+- **examples/dungeon gained Door** — the conditional-relationship
+  showcase the DESIGN.md promised but the example never shipped:
+  `Door.from` is a cascade-owner relationship with
+  `member_key = .name` and `condition = .{ .field = .open,
+  .equals = true }`. The hanging room owns a name-keyed index of its
+  OPEN doors; a locked door holds NO slot, so findDoor/goThroughDoor
+  cannot see it — the absence of the index row IS the closed state
+  (clinic's cancelled-slot semantics, opposite sign: unlocking
+  CREATES the slot). setDoor flips the condition field; the commit
+  re-indexes (unlock inserts, lock removes) and the owner's
+  edge-version bump means a concurrent door-index read conflicts.
+- Console: `door` (all doors with [open]/[LOCKED] state),
+  `unlock`/`lock <name>`, `go-door <name>` (the index seek IS the
+  lock check). Seed hangs a locked vault-door armoury→vault.
+- Tests (8 total, +2): the locked door is invisible to the index
+  while the extent scan still sees it (count 1, mkCount 0 — the
+  CONDITION is index-scoped, not existential), unlock re-indexes in
+  (read-your-writes mid-txn, then durable), pass-through, relock
+  removes the slot (no resurrect); restart path: rebuild keeps an
+  unlocked door's slot intact and pass-through works after reopen.
+
+Verified: full `zig build test` Debug exit 0 AND ReleaseSafe exit 0
+(28/28 steps each — ZERO failed-command ghost lines this cycle);
+dungeon binary 8/8 standalone from .zig-cache/o; `zig build
+examples` OK; live smoke: seed → walk → `door` shows [LOCKED] →
+go-door refused → unlock → [open] → go-door → vault → lock → gone.
+
+Learned:
+- allInstancesCount is an EXISTENT scan (condition-blind by design —
+  conditions scope the INDEX, not existence); mkCount is the
+  conditional face. First drafts asserted extent 0 for a locked
+  door — the runtime was right, twice in one cycle (also: the hero
+  must be IN the hanging room; goThroughDoor from the wrong room is
+  correctly error.NoDoor).
+- `zom.relIdOf` is not exported from root.zig — the typed mkIter/
+  mkGet faces are the public route; Raw faces need a rel id only the
+  registry knows.
+- Local-variable-never-mutated and `--dep` misuse cost two compile
+  iterations; zig build examples must be re-run before a console
+  smoke or zig-out/bin serves the previous cycle's binary (stale
+  .zig-cache binaries have a sibling trap: stale zig-out binaries).
+- The cached-binary hunt convention now needs a BUILD check too: run
+  `zig build test -Dtest-filter=X` first so a fresh binary exists,
+  THEN hunt by strings|grep newest-first.
+
+Next cycle:
+- Remaining dungeon candidates from the note: shared-room
+  notifications (a wire face like garage/pager is the bigger one).
+- The two named flakes (auction 0xb0b5ccf3, scm_interp ghost) did
+  not appear this cycle.
+- Orb emulator still absent — option B beyond runner-only scm work
+  remains gated.
