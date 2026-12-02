@@ -691,3 +691,59 @@ test "createDictRaw: out-of-range key kind is InvalidArgument, not ClassMismatch
     // committed; deinit aborts it.
     _ = try tx.createDictRaw(3002, 1, true);
 }
+
+test "raw dict faces enforce max_key_len at the stage site, not scan time" {
+    // The Raw (wire) faces must carry the same bound the typed face
+    // enforces in encodeKeyBytes: an oversized key is ARGUMENT
+    // validation at put/remove/get time — never a committed row that
+    // turns every later scan into CorruptionDetected.
+    var tdb = try TestDb.init();
+    defer tdb.deinit();
+
+    const db = try tdb.open();
+    defer db.close();
+    try db.registerClass(Order); // the certifier walks every stored payload
+    var session = db.session();
+    defer session.deinit();
+
+    var dict_oid: zom.Oid = undefined;
+    var o_serial: u64 = 0;
+    {
+        var tx = try session.begin(.read_write);
+        defer tx.deinit();
+        const d = try tx.createDictRaw(3002, 1, true);
+        dict_oid = .{ .database_id = db.db_id, .serial = d };
+        const o = try tx.create(Order, .{ .order_number = 1, .amount = 1 });
+        o_serial = o.oid.serial;
+        var kb: [8]u8 = undefined;
+        try tx.dictPutRaw(dict_oid.serial, zom.encodeKey(i64, 10, &kb), o.oid.serial);
+        _ = try expectCommitted(try tx.commit());
+    }
+    {
+        var tx = try session.begin(.read_write);
+        defer tx.deinit();
+
+        const big: [257]u8 = @splat('x');
+        try std.testing.expectError(error.KeyTooLong, tx.dictPutRaw(dict_oid.serial, &big, o_serial));
+        try std.testing.expectError(error.KeyTooLong, tx.dictRemoveRaw(dict_oid.serial, &big));
+        try std.testing.expectError(error.KeyTooLong, tx.dictGetRaw(dict_oid.serial, &big));
+
+        // Exactly-at-the-limit key is legal and stages fine.
+        const edge: [256]u8 = @splat('y');
+        try tx.dictPutRaw(dict_oid.serial, &edge, o_serial);
+    }
+    {
+        // Aborted above: committed state holds only key 10; certifier
+        // green (no oversized rows ever reached storage).
+        var tx = try session.begin(.read_only);
+        defer tx.deinit();
+        const entries = try tx.dictIterRaw(dict_oid.serial, tx.arena());
+        try std.testing.expectEqual(@as(usize, 1), entries.len);
+        _ = try tx.commit();
+    }
+    {
+        var report = try db.certify(std.testing.allocator);
+        defer report.deinit();
+        try std.testing.expect(report.ok());
+    }
+}
