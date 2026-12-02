@@ -300,6 +300,74 @@ test "remote createDict: bad key kind surfaces as InvalidArgument" {
     try std.testing.expectError(error.InvalidArgument, tx.createDict(9202, 4, true));
 }
 
+test "wire dict_put: oversized key is argument validation, not a poison pill" {
+    // dictPutRaw previously had NO max_key_len guard: a remote client
+    // could stage a 257-byte key that COMMITTED into collection_entries
+    // and then failed every later dict scan with CorruptionDetected —
+    // a one-call poison pill for the collection. Now the guard fires at
+    // the stage site, maps to invalid_argument on the wire, and the
+    // collection stays healthy (the transaction commits, later scans
+    // iterate normally).
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    var env = try Env.init();
+    defer env.deinit();
+    const c = try env.client();
+    defer c.close();
+
+    var dict: u64 = 0;
+    var o1: u64 = 0;
+    {
+        const tx = try c.begin(.read_write);
+        dict = try tx.createDict(9202, 1, true);
+        o1 = (try tx.create(9202, 1, try encodeOrder(a, 10, 1, null))).serial;
+        try tx.dictPut(dict, &keyBytes(10), o1);
+        _ = try expectCommittedSeq(try tx.commit(null));
+    }
+    {
+        const tx = try c.begin(.read_write);
+        defer tx.abort() catch {};
+
+        // put / remove / get with an oversized key: rejected as
+        // InvalidArgument (argument validation, not storage_error).
+        const big = try a.alloc(u8, 257); // coll.max_key_len = 256
+        @memset(big, 'x');
+        try std.testing.expectError(error.InvalidArgument, tx.dictPut(dict, big, o1));
+        try std.testing.expectError(error.InvalidArgument, tx.dictRemove(dict, big));
+        try std.testing.expectError(error.InvalidArgument, tx.dictGet(dict, big));
+
+        // Exactly-at-the-limit keys remain legal.
+        const edge = try a.alloc(u8, 256);
+        @memset(edge, 'y');
+        try tx.dictPut(dict, edge, o1);
+    }
+    {
+        // The rejected keys never reached storage: the committed state
+        // still holds ONLY key 10, and scans stay clean.
+        const tx = try c.begin(.read_only);
+        const entries = try tx.dictEntries(dict);
+        try std.testing.expectEqual(@as(usize, 1), entries.len);
+        try std.testing.expectEqual(o1, entries[0].member);
+        _ = try tx.commit(null);
+    }
+    {
+        // The in-limit key staged in the aborted txn never committed.
+        const tx = try c.begin(.read_write);
+        const edge = try a.alloc(u8, 256);
+        @memset(edge, 'z');
+        try tx.dictPut(dict, edge, o1);
+        _ = try expectCommittedSeq(try tx.commit(null));
+    }
+    {
+        const tx = try c.begin(.read_only);
+        const entries = try tx.dictEntries(dict);
+        try std.testing.expectEqual(@as(usize, 2), entries.len);
+        _ = try tx.commit(null);
+    }
+}
+
 // ---- helpers --------------------------------------------------------------
 
 fn encodeCustomer(alloc: std.mem.Allocator, name: []const u8, credit: i64) ![]const u8 {

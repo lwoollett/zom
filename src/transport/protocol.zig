@@ -171,6 +171,10 @@ pub fn codeFor(err: anyerror) ErrorCode {
         error.ImmutableViolation => .immutable_violation,
         error.DuplicateKey => .duplicate_key,
         error.CorruptionDetected => .corruption_detected,
+        // Argument validation (oversized dict key at the Raw/wire faces —
+        // the typed face enforces the same bound in encodeKeyBytes /
+        // encodeMemberKey): NOT a storage error.
+        error.KeyTooLong => .invalid_argument,
         error.StorageError => .storage_error,
         error.OutOfMemory => .out_of_memory,
         error.PermissionDenied => .permission_denied,

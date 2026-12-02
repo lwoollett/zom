@@ -2823,6 +2823,12 @@ pub const Transaction = struct {
     pub fn dictPutRaw(self: *Transaction, coll_serial: u64, key: []const u8, member: u64) Error!void {
         try self.requireActive();
         try self.requireWrite();
+        // Same bound the typed face enforces in encodeKeyBytes. Without
+        // this a remote dict_put could stage an oversized key that
+        // commits into collection_entries and then fails EVERY later
+        // dict scan with CorruptionDetected (iterators guard
+        // max_key_len) — a one-call poison pill for the collection.
+        if (key.len > coll.max_key_len) return error.KeyTooLong;
         _ = try staging.resolveSerial(self, member);
         const meta = try self.collectionMetaNoDep(coll_serial) orelse return error.NotFound;
         if (meta.key_kind == .set) return error.ClassMismatch;
@@ -2837,6 +2843,7 @@ pub const Transaction = struct {
     pub fn dictRemoveRaw(self: *Transaction, coll_serial: u64, key: []const u8) Error!void {
         try self.requireActive();
         try self.requireWrite();
+        if (key.len > coll.max_key_len) return error.KeyTooLong;
         const meta = try self.collectionMetaNoDep(coll_serial) orelse return error.NotFound;
         if (meta.key_kind == .set) return error.ClassMismatch;
         const d = try self.collectionDelta(coll_serial, meta);
@@ -2846,6 +2853,10 @@ pub const Transaction = struct {
 
     pub fn dictGetRaw(self: *Transaction, coll_serial: u64, key: []const u8) Error!?u64 {
         try self.requireActive();
+        // Argument validation, not corruption: reject the oversized key
+        // before the snapshot seek rather than letting the scan faces
+        // classify it later (mirror of the dictPutRaw guard).
+        if (key.len > coll.max_key_len) return error.KeyTooLong;
         const meta = try self.collectionMetaNoDep(coll_serial) orelse return error.NotFound;
         if (meta.key_kind == .set) return error.ClassMismatch;
         const snap_member: ?u64 = try self.firstMemberSnapshot(coll_serial, key);
@@ -2890,8 +2901,12 @@ pub const Transaction = struct {
             defer stmt.finalize();
             try stmt.bindInt(1, @intCast(coll_serial));
             while (try stmt.step() == .row) {
+                const key_bytes = stmt.columnBlob(0);
+                // Same malformed-row guard as the typed dictIter: an
+                // oversized committed key is corruption, not data.
+                if (key_bytes.len > coll.max_key_len) return error.CorruptionDetected;
                 try raw.append(a, .{
-                    .key = try a.dupe(u8, stmt.columnBlob(0)),
+                    .key = try a.dupe(u8, key_bytes),
                     .member = @intCast(@max(stmt.columnInt(1), 0)),
                 });
             }
