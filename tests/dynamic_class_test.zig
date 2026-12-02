@@ -576,3 +576,55 @@ test "multi-member dynamic: certifier green and inventory exact after remove-the
     defer report.deinit();
     try std.testing.expect(report.ok());
 }
+
+test "dynamicMemberMembersRaw returns an exact-length slice — plain free() is valid" {
+    var t = try openMultiTestDb();
+    defer {
+        std.testing.allocator.free(t.path);
+        t.tmp.cleanup();
+        t.db.close();
+    }
+    const db = t.db;
+    var session = db.session();
+    defer session.deinit();
+
+    var g_serial: u64 = 0;
+    {
+        var tx = try session.begin(.read_write);
+        defer tx.deinit();
+        const p_serial = (try tx.createRaw(person_class, 1, try tx.buildRawPayload(person_class, &.{
+            .{ .name = "name", .value = .{ .text = "vera" } },
+        }))).serial;
+        g_serial = (try tx.createRaw(group_class, 1, try tx.buildRawPayload(group_class, &.{}))).serial;
+        try tx.dynamicMemberAdd(g_serial, group_members_prop, p_serial);
+        try expectCommittedOrDie(try tx.commit());
+    }
+    {
+        // Read-your-writes with the LEAK-CHECKED allocator directly:
+        // the old contract returned the ArrayList's capacity-sized
+        // BUFFER, so a caller that (validly, per the other Raw faces)
+        // calls alloc.free() on capacity > len is invalid free() — the
+        // leak checker catches it. The new contract dupes to exactly
+        // len; free must be clean, including the EMPTY set (zero ops,
+        // zero rows: capacity 0, len 0).
+        var tx = try session.begin(.read_write);
+        defer tx.deinit();
+        const r_serial = (try tx.createRaw(person_class, 1, try tx.buildRawPayload(person_class, &.{
+            .{ .name = "name", .value = .{ .text = "reid" } },
+        }))).serial;
+        // Staged op on top of the committed edge: read-your-writes grows
+        // the set to 2 — capacity > 1 is where the old buffer-return
+        // contract broke plain free().
+        try tx.dynamicMemberAdd(g_serial, group_members_prop, r_serial);
+        const members = try tx.dynamicMemberMembersRaw(g_serial, group_members_prop, std.testing.allocator);
+        defer std.testing.allocator.free(members);
+        try std.testing.expectEqual(@as(usize, 2), members.len);
+
+        const empty = try tx.dynamicMemberMembersRaw(g_serial, 99, std.testing.allocator);
+        defer std.testing.allocator.free(empty);
+        try std.testing.expectEqual(@as(usize, 0), empty.len);
+    }
+    var report = try db.certify(std.testing.allocator);
+    defer report.deinit();
+    try std.testing.expect(report.ok());
+}
