@@ -2117,3 +2117,25 @@ Next cycle:
   failures.
 - Orb emulator still absent — option B beyond runner-only scm work
   remains gated.
+
+## 2026-11-26 — dungeon example (Hermes, ad-hoc)
+Built `examples/dungeon` — a tiny dungeon-crawler REPL showcasing the
+graph-shaped surfaces: member-key dictionaries as room-graph edges
+(dictGet seek = one move; dictPut is UPSERT semantics — re-keying
+replaces and the count stays flat, worth a dedicated core test one
+day), set-membership moves for take/drop, extent scans for contents,
+deterministic combat (stored stats only → replayable), freeze for the
+immutable quest log, restart persistence.
+
+Learned:
+- `tx.set(ref, .rel_field, null)` needs an explicit `@as(?Ref(T), null)`
+  — bare `null` breaks the comptime ownership-cycle branch.
+- Set/Dict/Seq iterator `.next()` returns `?Entry` — NOT an error union;
+  `try it.next()` won't compile.
+- `Entry` wraps `.member`; a common bug is passing Entry where Ref is
+  expected (both zom examples and this one hit it).
+
+Next cycle candidates: conditional-exit demo (clinic's `.condition` on
+the exits dict = locked doors), notifications when players share a room,
+a wire face (serve + remote players) like garage, and the upsert-vs-
+conflict semantics of dictPut pinned in the core suite.
