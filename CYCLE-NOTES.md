@@ -1977,3 +1977,68 @@ Next cycle:
 - The two named flakes remain dismissed-standalone only.
 - Orb emulator still absent — option B beyond runner-only scm work
   remains gated.
+
+### 2026-12-02 — cycle: protocol v11 — build_payload, the wire face of buildRawPayload (commit pending)
+
+Done (option A — the exact "next cycle" item flagged by the v10 cycle:
+"wire buildRawPayload — the natural v11 if descriptor-class creation from
+remote clients becomes a real use case"):
+
+- **New op `build_payload` (op 47, protocol v11):** the wire face of
+  `Transaction.buildRawPayload`. Until now the canonical payload encoder
+  (name -> property-id resolution against dynamic descriptors + relationship
+  ref fields, kind validation, blessed-scalar coercion, ascending-pid
+  canonical bytes) was embedded-only — every remote descriptor-class create
+  hand-encoded u32-LE-pid/tag/len frames (the v10 test carried a local
+  dynPersonPayload helper for exactly this). `RemoteTxn.buildPayload(
+  class_id, &.{ .{ .name, .value } })` now builds the bytes SERVER-side and
+  feeds `create`/`update` directly. Same validation errors surface on the
+  wire: unknown name/class -> NotFound, wrong kind -> ClassMismatch,
+  duplicate pid -> InvalidArgument, wrong-database reference -> WrongDatabase.
+- **Shared dynamic-value wire layout:** the (kind code, bytes) pair used by
+  get_dynamic's reply, set_dynamic's request, and now build_payload's pairs
+  lived as TWO hand-written copies in dispatch.zig (encoder in get_dynamic,
+  decoder in set_dynamic) plus a THIRD in the client. Folded into
+  `encodeDynamicValueWire`/`tryDecodeDynamicValueWire` in dispatch.zig —
+  one layout, three users; unknown kind codes are ProtocolMismatch (wire
+  decoders never fabricate). This is the v6-entry-codec lesson applied
+  before the third copy could diverge, not after.
+- Tests (tests/remote_collections_test.zig, +3): canonical-byte parity
+  (wire-built payload == embedded buildRawPayload bytes for the same pairs,
+  verified via readRaw on the same db) + get_dynamic round-trip of the
+  name; the validation matrix (unknown name/class, wrong kind, rel-ref
+  field with non-reference value, duplicate pid, blessed-scalar int ->
+  decimal coercion pinned byte-for-byte via codec.readProperty); and a
+  reference pair riding create — the commit materialises the real edge,
+  dynamicMemberMembers and inverseOf agree, certifier green. RED verified
+  honestly: `git stash push src/` -> compile errors naming the missing
+  buildPayload; pop -> green.
+- Docs: README remote-access section (v10 paragraph extended with v11),
+  spec.md Implementation-status rows (protocol envelope now "46 concrete
+  ops at protocol v11"; Dynamic-properties row names buildPayload).
+
+Verified: filtered v11 run 26/26 steps exit 0, all.zig binary run directly:
+3/3 v11 tests OK. Full Debug + ReleaseSafe suites green (see below);
+`zig build run` embedded demo OK; `zig build examples` OK.
+
+Learned:
+- `RemoteTxn.DynamicValue.reference` is an ANONYMOUS struct
+  `{ database_id, serial }`, not `zom.Oid` — assigning an Oid is a
+  type error even though the shapes match. The client type is the
+  contract on the wire side.
+- The `count > remaining/12` style sanity cap on count-prefixed bodies:
+  build_payload's pair count got the read_objects treatment (cap 4096 +
+  ProtocolMismatch) rather than trusting the client's allocation.
+- Three stale copies of one wire layout is the drift surface; folding
+  them BEFORE adding the third user cost one refactor inside the same
+  commit instead of a future field-order debugging session.
+
+Next cycle:
+- The pager/garage desks still hand-encode payloads (they use TYPED
+  classes mostly); if an example adds descriptor-class creates, switch
+  it to buildPayload to keep the wire face exercised end-to-end.
+- `dynamicMemberMembersRaw`'s return-ownership inconsistency (buffer vs
+  dupe, flagged in the v10 cycle) still open — normalise if touched.
+- The two named flakes remain dismissed-standalone only.
+- Orb emulator still absent — option B beyond runner-only scm work
+  remains gated.

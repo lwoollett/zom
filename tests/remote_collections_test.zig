@@ -630,3 +630,144 @@ fn dynPersonPayload(a: std.mem.Allocator, name: []const u8) ![]u8 {
     try buf.appendSlice(a, name);
     return buf.items;
 }
+// ---------------------------------------------------------------------------
+// Protocol v11: build_payload — the wire face of Transaction.buildRawPayload.
+// A remote transaction builds canonical payload bytes from (name, value)
+// pairs, resolved server-side against the registry; the hand-encoder idiom
+// dynPersonPayload above becomes unnecessary for descriptor-class creates.
+// ---------------------------------------------------------------------------
+
+test "v11: buildPayload creates a descriptor-class object over the wire" {
+    var env = try Env.init();
+    defer env.deinit();
+    try registerMultiFixture(env.db);
+    const c = try env.client();
+    defer c.close();
+
+    var p: u64 = 0;
+    var g: u64 = 0;
+    {
+        const tx = try c.begin(.read_write);
+        // Canonical bytes for the person, built from a NAME not a
+        // hand-encoded pid/tag/len frame.
+        const p_payload = try tx.buildPayload(dyn_person_class, &.{
+            .{ .name = "name", .value = .{ .text = "rema" } },
+        });
+        p = (try tx.create(dyn_person_class, 1, p_payload)).serial;
+        // Empty prop list for the group (all properties are dynamic).
+        const g_payload = try tx.buildPayload(dyn_group_class, &.{});
+        g = (try tx.create(dyn_group_class, 1, g_payload)).serial;
+        _ = try expectCommittedSeq(try tx.commit(null));
+    }
+    {
+        // The built payload round-trips: name reads back via get_dynamic.
+        const tx = try c.begin(.read_only);
+        const name = (try tx.getDynamic(p, 1)) orelse return error.TestPropertyAbsent;
+        try std.testing.expectEqualStrings("rema", name.text);
+        _ = try tx.commit(null);
+    }
+    // Embedded parity: the stored payload equals what the embedded
+    // buildRawPayload produces for the same pairs (byte-identical).
+    var session = env.db.session();
+    defer session.deinit();
+    var etx = try session.begin(.read_only);
+    defer etx.deinit();
+    const r = try etx.readRaw(p);
+    const ref_payload = try etx.buildRawPayload(dyn_person_class, &.{
+        .{ .name = "name", .value = .{ .text = "rema" } },
+    });
+    try std.testing.expectEqualSlices(u8, ref_payload, r.payload);
+    var report = try env.db.certify(std.testing.allocator);
+    defer report.deinit();
+    try std.testing.expect(report.ok());
+}
+
+test "v11: buildPayload validation — unknown name, wrong kind, duplicate, blessed-scalar coercion" {
+    var env = try Env.init();
+    defer env.deinit();
+    try registerMultiFixture(env.db);
+    const c = try env.client();
+    defer c.close();
+
+    const tx = try c.begin(.read_write);
+    // Unknown name -> NotFound (name resolution is server-side).
+    try std.testing.expectError(error.NotFound, tx.buildPayload(dyn_person_class, &.{
+        .{ .name = "nope", .value = .{ .text = "x" } },
+    }));
+    // Wrong kind -> ClassMismatch (descriptor says text, int offered).
+    try std.testing.expectError(error.ClassMismatch, tx.buildPayload(dyn_person_class, &.{
+        .{ .name = "name", .value = .{ .int = 5 } },
+    }));
+    // Relationship ref-field name with a non-reference value -> ClassMismatch.
+    try std.testing.expectError(error.ClassMismatch, tx.buildPayload(dyn_group_class, &.{
+        .{ .name = "members", .value = .{ .int = 7 } },
+    }));
+    // Duplicate pid (two names resolving to one property) -> InvalidArgument.
+    // The group class has only one dynamic property, so register a second
+    // class with two to exercise the duplicate path.
+    const two_prop: u64 = 49707;
+    try env.db.registerDynamicClass(.{
+        .class_id = two_prop,
+        .name = "WMPair",
+        .properties = &.{
+            .{ .class_id = two_prop, .property_id = 1, .name = "a", .kind = .text },
+            .{ .class_id = two_prop, .property_id = 2, .name = "b", .kind = .text },
+        },
+    });
+    try std.testing.expectError(error.InvalidArgument, tx.buildPayload(two_prop, &.{
+        .{ .name = "a", .value = .{ .text = "x" } },
+        .{ .name = "a", .value = .{ .text = "y" } },
+    }));
+    // Blessed-scalar coercion: an int onto a decimal-kind descriptor.
+    const scaled: u64 = 49708;
+    try env.db.registerDynamicClass(.{
+        .class_id = scaled,
+        .name = "WMScaled",
+        .properties = &.{
+            .{ .class_id = scaled, .property_id = 1, .name = "qty", .kind = .decimal },
+        },
+    });
+    const payload = try tx.buildPayload(scaled, &.{
+        .{ .name = "qty", .value = .{ .int = 3 } },
+    });
+    // Canonical decimal encoding: pid 1, tag .decimal, 8-byte LE units.
+    try std.testing.expectEqual(@as(usize, 4 + 1 + 8), payload.len);
+    try std.testing.expectEqual(@as(u32, 1), std.mem.readInt(u32, payload[0..4], .little));
+    const view = (try zom.codec.readProperty(payload, 1)) orelse return error.TestPropertyAbsent;
+    try std.testing.expectEqual(zom.codec.Tag.decimal, view.tag);
+    try std.testing.expectEqual(@as(i64, 3), @as(i64, @bitCast(std.mem.readInt(u64, view.value[0..8], .little))));
+    // Unknown CLASS -> NotFound.
+    try std.testing.expectError(error.NotFound, tx.buildPayload(999999, &.{}));
+    _ = try expectCommittedSeq(try tx.commit(null));
+}
+
+test "v11: buildPayload reference pair rides create — group members payload via rel ref field" {
+    // buildPayload also resolves RELATIONSHIP ref fields (rel.name ==
+    // ref field name): a group can be created naming one member, the
+    // commit materialises the reference edge, and the dynamic
+    // membership read agrees. Descriptor-created objects have the same
+    // edge machinery as typed ones.
+    var env = try Env.init();
+    defer env.deinit();
+    try registerMultiFixture(env.db);
+    const c = try env.client();
+    defer c.close();
+
+    const tx = try c.begin(.read_write);
+    const p = (try tx.create(dyn_person_class, 1, try tx.buildPayload(dyn_person_class, &.{
+        .{ .name = "name", .value = .{ .text = "sage" } },
+    }))).serial;
+    const g = (try tx.create(dyn_group_class, 1, try tx.buildPayload(dyn_group_class, &.{
+        .{ .name = "members", .value = .{ .reference = .{ .database_id = c.database_id, .serial = p } } },
+    }))).serial;
+    _ = try expectCommittedSeq(try tx.commit(null));
+
+    const check = try c.begin(.read_only);
+    const members = try check.dynamicMemberMembers(g, dyn_members_prop);
+    try std.testing.expectEqual(@as(usize, 1), members.len);
+    try std.testing.expectEqual(p, members[0]);
+    const holders = try check.inverseOf(0, p);
+    try std.testing.expectEqual(@as(usize, 1), holders.len);
+    try std.testing.expectEqual(g, holders[0]);
+    _ = try check.commit(null);
+}

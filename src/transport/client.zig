@@ -357,6 +357,87 @@ pub const Client = struct {
             try self.client.pending_writes.put(a, serial, self.txn_id);
         }
 
+        /// One (name, value) pair for `buildPayload` (protocol v11).
+        /// Same value shape as RemoteTxn.DynamicValue.
+        pub const RawProp = struct {
+            name: []const u8,
+            value: DynamicValue,
+        };
+
+        /// Build the canonical payload bytes for a descriptor-defined
+        /// class from (name, value) pairs — the wire face of the
+        /// embedded `Transaction.buildRawPayload` (protocol v11). Names
+        /// resolve SERVER-side against the registry (dynamic property
+        /// descriptors + relationship ref fields) with the same kind
+        /// validation and blessed-scalar coercion setDynamic applies;
+        /// the returned payload is arena-owned and feeds
+        /// `create`/`update` directly. A remote client no longer
+        /// hand-encodes canonical bytes.
+        pub fn buildPayload(self: RemoteTxn, class_id: u64, props: []const RawProp) ![]u8 {
+            const a = self.client.arena_state.allocator();
+            var enc = protocol.Encoder.init();
+            try enc.u64v(a, self.txn_id);
+            try enc.u64v(a, class_id);
+            try enc.u32v(a, @intCast(props.len));
+            for (props) |p| {
+                try enc.bytes(a, p.name);
+                try encodeDynamicValue(a, &enc, p.value);
+            }
+            const body = try self.client.request(.build_payload, enc.buf.items);
+            var dec = protocol.Decoder.init(body);
+            return try a.dupe(u8, try dec.bytes());
+        }
+
+        fn encodeDynamicValue(a: std.mem.Allocator, enc: *protocol.Encoder, value: DynamicValue) !void {
+            var b8: [8]u8 = undefined;
+            switch (value) {
+                .boolean => |b| {
+                    try enc.u8v(a, 1);
+                    try enc.u8v(a, @intFromBool(b));
+                },
+                .int => |i| {
+                    try enc.u8v(a, 2);
+                    std.mem.writeInt(u64, &b8, @bitCast(i), .little);
+                    try enc.bytes(a, &b8);
+                },
+                .uint => |u| {
+                    try enc.u8v(a, 3);
+                    std.mem.writeInt(u64, &b8, u, .little);
+                    try enc.bytes(a, &b8);
+                },
+                .text => |t| {
+                    try enc.u8v(a, 4);
+                    try enc.bytes(a, t);
+                },
+                .reference => |r| {
+                    try enc.u8v(a, 5);
+                    try enc.id16(a, r.database_id);
+                    std.mem.writeInt(u64, &b8, r.serial, .little);
+                    try enc.bytes(a, &b8);
+                },
+                .decimal => |d| {
+                    try enc.u8v(a, 6);
+                    std.mem.writeInt(u64, &b8, @bitCast(d), .little);
+                    try enc.bytes(a, &b8);
+                },
+                .date => |d| {
+                    try enc.u8v(a, 7);
+                    std.mem.writeInt(u64, &b8, @bitCast(d), .little);
+                    try enc.bytes(a, &b8);
+                },
+                .time => |t| {
+                    try enc.u8v(a, 8);
+                    std.mem.writeInt(u64, &b8, @bitCast(t), .little);
+                    try enc.bytes(a, &b8);
+                },
+                .timestamp => |t| {
+                    try enc.u8v(a, 9);
+                    std.mem.writeInt(u64, &b8, @bitCast(t), .little);
+                    try enc.bytes(a, &b8);
+                },
+            }
+        }
+
         pub fn delete(self: RemoteTxn, serial: u64) !void {
             const a = self.client.arena_state.allocator();
             var enc = protocol.Encoder.init();

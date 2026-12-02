@@ -322,15 +322,22 @@ const result = try tx.read(serial);                   // + readBatch with editio
 try tx.commit(.{ .client_id = id, .request_id = rid, .request_seq = seq });
 ```
 
-- Token-authenticated TCP, protocol version 10 (wire handshake gates
-  compatibility, not the zom version string). v10 puts the dynamic
+- Token-authenticated TCP, protocol version 11 (wire handshake gates
+  compatibility, not the zom version string). v10 put the dynamic
   MEMBERSHIP ops on the wire (spec "Dynamic properties"):
   `tx.dynamicMemberAdd/Remove(serial, property_id, member)` stage the
   ordered op log and `tx.dynamicMemberMembers(serial, property_id)`
-  reads the FINAL member set — remote clients can now drive dict-typed
+  reads the FINAL member set — remote clients can drive dict-typed
   attributes on descriptor-backed classes with the same guarantees
   (has-writes classification, digest coverage, edge-version bumps)
-  the embedded face has always had.
+  the embedded face has always had. v11 adds `build_payload`
+  (`tx.buildPayload(class_id, .{ .{ .name = ..., .value = ... } })`) —
+  the wire face of `Transaction.buildRawPayload`: canonical payload
+  bytes are constructed SERVER-side from (name, value) pairs, with the
+  same name resolution (dynamic descriptors + relationship ref fields),
+  kind validation, and blessed-scalar coercion as setDynamic. Remote
+  clients no longer hand-encode canonical bytes to create
+  descriptor-class objects.
 - The client caches reads and validates them by edition certificate
   inside the server's transaction snapshot — stale caches never serve
   authoritative values. Every read (`read`, `readBatch`) carries the

@@ -39,7 +39,15 @@ const std = @import("std");
 /// mutation class, hashed in the digest, and bumped edge versions —
 /// the wire ops are the same Transaction methods, so remote clients
 /// inherit the guarantees instead of being locked out of dict attrs.
-pub const protocol_version: u32 = 10;
+/// v11: `build_payload` — the wire face of `Transaction.buildRawPayload`.
+/// Until now a remote client staging a descriptor-class create had to
+/// hand-encode the canonical payload bytes (u32 LE pid, tag, length
+/// prefix, value); the canonical encoder lived embedded-only. The wire
+/// op takes (name, value) pairs, resolves names against the server's
+/// registry (dynamic descriptors + relationship ref fields, kind
+/// validation and blessed-scalar coercion identical to setDynamic), and
+/// returns the canonical payload for `create_object`/`update_object`.
+pub const protocol_version: u32 = 11;
 pub const max_frame_len: u32 = 1 << 20;
 
 pub const Op = enum(u16) {
@@ -99,6 +107,9 @@ pub const Op = enum(u16) {
     dynamic_member_add = 44,
     dynamic_member_remove = 45,
     dynamic_member_members = 46,
+    /// Canonical payload construction from (name, value) pairs
+    /// (protocol v11; wire face of Transaction.buildRawPayload).
+    build_payload = 47,
 };
 
 /// Stable error categories (spec.md "Error model"). Values never change.
