@@ -2572,8 +2572,12 @@ pub const Transaction = struct {
     /// The FINAL member set of one multi-member dynamic reference:
     /// committed edges replayed with this transaction's op log
     /// (deduped, order-preserving).
+    /// The returned slice is allocated with `alloc` and holds EXACTLY
+    /// `len` members — `alloc.free(slice)` is valid, the same contract
+    /// as the other Raw faces (inverseOfRaw etc.).
     pub fn dynamicMemberMembersRaw(self: *Transaction, serial: u64, prop_id: u32, alloc: std.mem.Allocator) Error![]u64 {
         var out: std.ArrayListUnmanaged(u64) = .empty;
+        defer out.deinit(alloc);
         var stmt = try self.db.prepareCached(
             "SELECT to_serial FROM reference_edges WHERE from_serial = ? AND property_id = ?;",
         );
@@ -2606,7 +2610,7 @@ pub const Transaction = struct {
                 if (!dup) try out.append(alloc, op.member);
             }
         }
-        return out.items;
+        return try alloc.dupe(u64, out.items);
     }
 
     pub fn createSetRaw(self: *Transaction, element_class_id: u64) Error!u64 {

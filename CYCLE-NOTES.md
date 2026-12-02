@@ -2045,3 +2045,75 @@ Next cycle:
 - The two named flakes remain dismissed-standalone only.
 - Orb emulator still absent — option B beyond runner-only scm work
   remains gated.
+
+### 2026-12-02 — cycle: dynamicMemberMembersRaw ownership normalised — exact-length slice, plain free() valid (commit pending)
+
+Done (option A — the exact "normalise if touched" item flagged by both
+the v10 and v11 cycles):
+
+- `dynamicMemberMembersRaw` (src/transaction/transaction.zig) now
+  returns an EXACT-length `alloc.dupe` of the final member set instead
+  of the ArrayList's capacity-sized BUFFER. The contract now matches
+  the other Raw faces (`inverseOfRaw` etc.): `alloc.free(slice)` is
+  valid on exactly what `alloc` allocated. The staged list is
+  `defer out.deinit(alloc)`'d — the function owns its scratch, callers
+  own the result. All runtime callers pass arenas (commit_apply x3,
+  dispatch, scm/interp x2), so the behavioural change for them is nil;
+  the wire face (`dynamic_member_members`, encodeSerialList) and the
+  scm interpreter inherit the fix without edits.
+- Regression test (tests/dynamic_class_test.zig, "dynamicMemberMembersRaw
+  returns an exact-length slice — plain free() is valid"): frees the
+  result with the LEAK-CHECKED testing allocator directly — the exact
+  caller the old contract punished. Read-your-writes grows the set to 2
+  (a staged dynamicMemberAdd on top of a committed edge — that's the
+  capacity > len case), plus the EMPTY set (zero rows, zero ops) and a
+  green certifier.
+- RED verified honestly, with a NEW tooling lesson (see Learned):
+  `git stash push src/` — the listen-mode runner reported "1 pass" for
+  a test that had actually PANICKED (invalid free of the 16-byte
+  tail of a capacity-2 buffer); running the cached binary directly
+  showed the crash and exit != 0. `git stash pop` — same binary rebuilt
+  — "OK / All 1 tests passed". The crash was real in both runs; only
+  the LISTENER misclassified it.
+
+Verified: `zig build test` Debug 26/26 steps, 343/343 exit 0;
+ReleaseSafe 26/26 steps, 343/343 exit 0 — each with one lone
+scm_interp ghost `failed command`, dismissed standalone on the exact
+seeds (0xebd67e99, 0x1378df61 — both passed, and the full binary
+passed too). `zig build run` embedded demo OK; `zig build examples`
+builds all binaries.
+
+Learned:
+- **A test that PANICS (abort) can be reported as "1 pass" by the
+  listen-mode runner.** The runner's summary counted the test as run
+  and passing while the binary had died on the free-check panic — the
+  only surface evidence was the familiar lone `failed command ...
+  --listen=-` ghost line. Established dismissal procedure (run the
+  cached binary directly on the exact seed) is what exposed it; that
+  procedure is now mandatory for RED verification, not just for ghost
+  dismissal. A panicked RED "passing" in listen mode is the mirror
+  image of the ghost line — same runner, same blind spot.
+- The Zig 0.17 testing allocator's free-check is exactly the honest
+  oracle for this bug class: `free` of a slice whose bytes are the
+  first `len` of a `cap`-element allocation panics ("free of invalid
+  memory ... len: 16 ... or corrupted metadata") even when the address
+  matches. Capacity-2 u64 = 16-byte tail of a 17-element alloc.
+- One patch that adds a test must match on a UNIQUE anchor: the
+  `certify` + `report.ok()` tail appears in every test of the fixture —
+  first patch attempt hit 2 matches. Anchor on the preceding unique
+  lines instead.
+- The stash-run-pop loop with a touch of only SOME sources left stale
+  cached binaries mislabeled as candidates when hunting by
+  `strings | grep` afterwards — loop `ls -t` newest-first and verify by
+  mtime (flagged in two prior cycles; bit again in a different guise).
+
+Next cycle:
+- The flagged-items well is empty again. If a runtime item is wanted:
+  the scm/interp call sites (interp.zig 4089, 4198) could now free
+  their results explicitly instead of relying on the arena — cosmetic.
+- The two named flakes remain dismissed-standalone only; this cycle's
+  two fresh ghost seeds (0xebd67e99, 0x1378df61) both passed standalone
+  first try, consistent with the runner/ghost class rather than real
+  failures.
+- Orb emulator still absent — option B beyond runner-only scm work
+  remains gated.
