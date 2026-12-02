@@ -1978,7 +1978,7 @@ Next cycle:
 - Orb emulator still absent — option B beyond runner-only scm work
   remains gated.
 
-### 2026-12-02 — cycle: protocol v11 — build_payload, the wire face of buildRawPayload (commit pending)
+### 2026-12-02 — cycle: protocol v11 — build_payload, the wire face of buildRawPayload (commit adb3edf, pushed)
 
 Done (option A — the exact "next cycle" item flagged by the v10 cycle:
 "wire buildRawPayload — the natural v11 if descriptor-class creation from
@@ -2018,8 +2018,11 @@ remote clients becomes a real use case"):
   ops at protocol v11"; Dynamic-properties row names buildPayload).
 
 Verified: filtered v11 run 26/26 steps exit 0, all.zig binary run directly:
-3/3 v11 tests OK. Full Debug + ReleaseSafe suites green (see below);
-`zig build run` embedded demo OK; `zig build examples` OK.
+3/3 v11 tests OK. Full Debug 342/342 exit 0 AND ReleaseSafe 342/342 exit 0 —
+each with the known lone scm_interp ghost `failed command`, dismissed
+standalone on the exact seeds (256/256 both modes, eighteenth consecutive
+cycle of the rerun convention). `zig build run` embedded demo OK;
+`zig build examples` OK. Pushed to origin (adb3edf).
 
 Learned:
 - `RemoteTxn.DynamicValue.reference` is an ANONYMOUS struct
