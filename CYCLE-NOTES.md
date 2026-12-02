@@ -2174,3 +2174,85 @@ Next cycle:
   room notifications, a wire face, dictPut upsert semantics pinned in
   the core suite — the last is the only core-runtime item).
 - Both named flakes did not recur this cycle.
+
+### 2026-12-02 — cycle: raw dict faces enforce max_key_len — wire poison-pill fixed (commit 7592fad)
+
+Done (option A — the dungeon note's "dictPut upsert semantics pinned in
+the core suite" item, which turned into a REAL wire bug on the same
+faces):
+
+- **dictPutRaw/dictRemoveRaw/dictGetRaw (the wire dict_put/dict_remove/
+  dict_get faces) had NO `coll.max_key_len` guard.** The typed face
+  enforces the 256-byte bound in `encodeKeyBytes`; the Raw faces let any
+  key length through. A remote client could `dict_put` a 257-byte key,
+  COMMIT it into collection_entries, and from then on EVERY scan of
+  that collection — typed `dictIter` AND the raw `dictIterRaw`, which
+  also lacked its sibling's malformed-row guard — failed
+  `CorruptionDetected`. A one-call poison pill; only the single-key
+  `dictGetRaw` seek (no length check) kept working.
+- Fix: guards at the stage/seek sites returning `error.KeyTooLong`
+  (argument validation, mirroring the typed face), plus `dictIterRaw`
+  now rejects oversized committed rows as `CorruptionDetected` like
+  typed `dictIter`. Wire mapping: `error.KeyTooLong` previously fell
+  into `codeFor`'s `else => .storage_error` bucket — now explicit
+  `.invalid_argument`. Semantics of the p3 per-entry deps, upsert
+  remove+add op pair, and T-15 swap are unchanged (the guard is
+  length-only).
+- The original "pin dictPut upsert semantics" idea was considered and
+  deliberately NOT done as a write-side entry dependency: OCC validates
+  READS; two concurrent same-key puts conflict via the coarse
+  collection-revision dep T-14 already pins, and recording deps on
+  blind writes would manufacture false conflicts. The upsert behaviour
+  is already pinned by collections_test's overwrite/re-key tests.
+- Tests: embedded Raw-face parity (big=257 rejected on all three faces,
+  exactly-256 legal, certifier green after the abort — needed
+  registerClass(Order), certifier walks EVERY stored payload) and the
+  wire matrix (InvalidArgument on the wire for put/remove/get, storage
+  clean after rejection, aborted staged key never commits). RED
+  verified honestly: `git stash push src/` → both new tests fail; pop →
+  green. Audit: no other caller passes through these faces (scm interp
+  models dicts via back-refs, not the raw dict ops) — wire-only risk.
+
+Verified: `zig build test` Debug 28/28 steps exit 0 AND ReleaseSafe
+28/28 steps exit 0 — each background log carried the known lone
+scm_interp ghost `failed command`, dismissed standalone on the exact
+seeds (0x40a3f1f and 0x4546833: 259/259 both modes, rerun convention
+held again). `zig build run` embedded demo OK; `zig build examples`
+OK. Pushed to origin (7592fad).
+
+Learned:
+- The `[_]u8{'x'} ** 257` array-repeat literal with a SPACE before the
+  count fails to compile ("binary operator '*' has whitespace on one
+  side") — `@splat` typed-array init (`const big: [257]u8 = @splat('x')`)
+  is the clean 0.17 form; the AGENTS gotcha list's `@splat(T{})` note
+  is about `undefined` arrays, this is the value-init sibling.
+- Bound checks belong at EVERY face of a family, not just the typed
+  one: the cursor-count cycle found missing charge sites, this cycle
+  found a missing LENGTH site — same genus (validation living on the
+  typed face only, Raw faces trusted). Audit pattern that found both:
+  list the typed faces, grep for each check, then grep the Raw twins.
+- `error.KeyTooLong` had no wire category at all — a guard that fires
+  only on the embedded face can hide an unmapped error code for
+  releases. When adding a stage-site guard, check `codeFor` in the
+  same commit.
+- The certifier needs every stored class REGISTERED: a suite that
+  never calls `db.certify` can create objects of a class it never
+  registers and only find out when a new test certifies
+  (unregistered_class, serial 2). The certifier-walks-everything
+  discipline is why the fixture registration matters.
+- Background double-suite (Debug then ReleaseSafe in one tracked
+  command) worked cleanly; each suite ~6-7 min on the pi. The ghost
+  seeds differ per run — 19th and 20th consecutive dismissals of the
+  class.
+
+Next cycle:
+- The audit pattern (typed-face check → grep the Raw twins) is worth
+  one more pass for OTHER length/kind bounds: `mkGetRaw` takes
+  canonical key bytes (member-key index rows are built from payload
+  fields, so they inherit encodeMemberKey's bound — verify with a
+  quick look, no code expected).
+- The dungeon note's remaining candidates stand (conditional exits,
+  shared-room notifications, wire face).
+- Both named flakes remain dismissed-standalone only.
+- Orb emulator still absent — option B beyond runner-only scm work
+  remains gated.
