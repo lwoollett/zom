@@ -425,7 +425,7 @@ against live traffic, then `db.migrationActivate(plan)` switches over.
 
 ## Examples
 
-Four applications exercise the surfaces end to end:
+Several applications exercise the surfaces end to end:
 
 **[auction-house](examples/auction-house/)** (`zig build run-auction-house`) —
 a live auction in one binary: an embedded authority serving both the wire
@@ -458,7 +458,20 @@ shipper process with per-consumer ack positions, session-local and
 node-shared transients, the notification feed, and client-side serial
 reservation (`allocateIds`).
 
-Build all four with `zig build examples`.
+**[pager](examples/pager/)** (`zig build run-pager`) — the outbox +
+notification showcase: raise (create + durable event atomic in one wire
+transaction), a `Subscription.topic` subscriber waking the authority,
+exactly-once digest replay with per-consumer acks, payload-rewrite
+status updates + freeze, duplicate-raise atomicity.
+
+**[dungeon](examples/dungeon/)** (`zig build run-dungeon`) — a tiny
+dungeon crawler where the member-key dictionaries index the room graph
+(`go north` is one dict seek), take/drop are set-membership moves,
+combat is deterministic (stored stats only — replayable under request
+keys, no RNG or wall clock), and the quest log is a sequence of frozen
+entries: immutable history the runtime itself enforces.
+
+Build them all with `zig build examples`.
 
 ## Benchmarks
 
@@ -495,7 +508,7 @@ src/
   events/       notification queues
   diagnostics/  event log, certifier
 tests/          twenty-three test suites (registered in tests/all.zig)
-examples/       auction-house (remote/durability), jukebox (collections), museum (schema over time), till (idempotency/outbox/transients)
+examples/       auction-house (remote/durability), jukebox (collections), museum (schema over time), till (idempotency/outbox/transients), pager (outbox/topics), dungeon (graph/freeze)
 ```
 
 The semantic version lives in `src/root.zig` (`zom.version`); wire
