@@ -1,16 +1,29 @@
 //! Platform entropy without dragging Zig 0.17's `Io` interface into the
-//! public API (spec deployment targets are Linux; development is macOS).
+//! public API (spec deployment targets are Linux; development is macOS;
+//! Windows hosts link the runtime through the C ABI).
 
 const std = @import("std");
 
 extern fn arc4random_buf(buf: *anyopaque, n: usize) void;
 extern fn getrandom(buf: *anyopaque, n: usize, flags: c_uint) isize;
+extern "bcrypt" fn BCryptGenRandom(algorithm: ?*anyopaque, buffer: [*]u8, len: u32, flags: u32) callconv(.winapi) i32;
+const BCRYPT_USE_SYSTEM_PREFERRED_RNG: u32 = 0x00000002;
 
 /// Fill `buf` with OS entropy.
 pub fn fillRandomBytes(buf: []u8) void {
     switch (@import("builtin").os.tag) {
         .macos, .freebsd, .netbsd, .openbsd, .dragonfly => {
             arc4random_buf(buf.ptr, buf.len);
+        },
+        .windows => {
+            var done: usize = 0;
+            while (done < buf.len) {
+                const n: u32 = @intCast(@min(buf.len - done, std.math.maxInt(u32)));
+                if (BCryptGenRandom(null, buf.ptr + done, n, BCRYPT_USE_SYSTEM_PREFERRED_RNG) != 0) {
+                    @panic("zom: BCryptGenRandom failed");
+                }
+                done += n;
+            }
         },
         else => {
             var done: usize = 0;
