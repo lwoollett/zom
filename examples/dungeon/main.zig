@@ -100,6 +100,11 @@ fn printHelp(out: anytype) !void {
         \\  drop <item>              pack → floor
         \\  inv                      what you carry
         \\  fight                    one exchange with the room's monster
+        \\doors:
+        \\  door                     open doors of the current room
+        \\  unlock <name>            unlock (the door re-enters the index)
+        \\  lock <name>              lock (the door leaves the index)
+        \\  go-door <name>           pass through an open door
         \\world state:
         \\  log                      the frozen quest log (immutable)
         \\  quit
@@ -169,6 +174,8 @@ pub fn seedWorld(db: *zom.Database) !usize {
     const shield = try tx.create(model.Item, .{ .name = "oak shield", .defense = 2, .room = refs[3] });
     const shrine_items = (try tx.get(refs[3], .items)).?;
     try tx.setAdd(shrine_items, shield);
+    // A locked door: armoury → vault, findable only once unlocked.
+    _ = try model.hangDoor(&tx, refs[2], refs[4], "vault-door");
     // The hero starts at the gatehouse.
     const hero = try tx.create(model.Player, .{ .name = "wanderer", .room = refs[0], .world = world });
     const players_coll = (try tx.get(world, .players)).?;
@@ -268,6 +275,42 @@ fn dispatch(out: anytype, arena: std.mem.Allocator, db: *zom.Database, line: []c
             const turn = try model.advanceTurn(&tx, world);
             try model.logEvent(&tx, world, "fight");
             try out.print("{s} (turn {d})\n", .{ msg, turn });
+        } else if (eq(cmd2, "door")) {
+            // every door hanging here, with its state (open doors are the
+            // index-visible ones; locked ones are invisible to go-door).
+            const here = (try tx.get(player, .room)) orelse return out.print("you are nowhere\n", .{});
+            var found = false;
+            var it3 = try tx.allInstances(model.Door);
+            while (it3.next()) |e| {
+                const df = try tx.get(e.member, .from);
+                if (df == null or df.?.oid.serial != here.oid.serial) continue;
+                const to = try tx.get(e.member, .to);
+                const open = try tx.get(e.member, .open);
+                const tag: []const u8 = if (open) "open" else ansi.red ++ "LOCKED" ++ ansi.reset;
+                try out.print("  {s} → {s} [{s}]\n", .{ try tx.get(e.member, .name), try model.roomNameOf(&tx, to), tag });
+                found = true;
+            }
+            if (!found) try out.print("  (no doors here)\n", .{});
+        } else if (eq(cmd2, "unlock") or eq(cmd2, "lock")) {
+            const here = (try tx.get(player, .room)) orelse return out.print("you are nowhere\n", .{});
+            const open = eq(cmd2, "unlock");
+            const door = (try model.setDoor(&tx, here, trimArg(arg2), open)) orelse
+                return out.print("no door '{s}' here\n", .{trimArg(arg2)});
+            const turn = try model.advanceTurn(&tx, world);
+            try model.logEvent(&tx, world, if (open) "unlocked a door" else "locked a door");
+            try out.print("{s} the {s} (turn {d})\n", .{ if (open) "unlocked" else "locked", try tx.get(door, .name), turn });
+        } else if (eq(cmd2, "go-door")) {
+            // Move through a named OPEN door: the index seek IS the lock
+            // check (a locked door holds no slot — error.NoDoor).
+            const there = model.goThroughDoor(&tx, player, trimArg(arg2)) catch |e| switch (e) {
+                error.NoDoor => return out.print("no open door '{s}' here\n", .{trimArg(arg2)}),
+                else => return e,
+            };
+            try tx.set(player, .room, there);
+            const turn = try model.advanceTurn(&tx, world);
+            try model.logEvent(&tx, world, "went through a door");
+            try out.print("→ {s} (turn {d})\n", .{ try tx.get(there, .name), turn });
+            try describeRoom(out, &tx, player);
         } else if (eq(cmd2, "log")) {
             const log = (try tx.get(world, .log)).?;
             var lit = try tx.seqIter(log);

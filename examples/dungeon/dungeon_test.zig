@@ -252,3 +252,140 @@ test "restart durability: rooms and hero survive a close/open" {
         try std.testing.expectEqualStrings("gatehouse", try tx.get(room, .name));
     }
 }
+
+// ---------------------------------------------------------------------------
+// Doors: conditional member-key slots as locks
+// ---------------------------------------------------------------------------
+
+fn seedDoors(db: *zom.Database) !struct { gh: zom.Ref(model.Room), hall: zom.Ref(model.Room), arm: zom.Ref(model.Room), vault: zom.Ref(model.Room), hero: zom.Ref(model.Player) } {
+    var session = db.session();
+    defer session.deinit();
+    var tx = try session.begin(.read_write);
+    defer tx.deinit();
+    const world = (try tx.getRoot(model.World, "dungeon")).?;
+    const rooms = (try tx.get(world, .rooms)).?;
+    const gh = try mkRoom(&tx, world, rooms, "gatehouse");
+    const hall = try mkRoom(&tx, world, rooms, "hall");
+    const arm = try mkRoom(&tx, world, rooms, "armoury");
+    const vault = try mkRoom(&tx, world, rooms, "vault");
+    _ = try tx.dictPut((try tx.get(gh, .exits)).?, "north", hall);
+    _ = try tx.dictPut((try tx.get(arm, .exits)).?, "north", vault);
+    _ = try model.hangDoor(&tx, arm, vault, "vault-door"); // closed
+    const hero = try tx.create(model.Player, .{ .name = "wanderer", .room = gh, .world = world });
+    try tx.setAdd((try tx.get(world, .players)).?, hero);
+    switch (try tx.commit()) {
+        .committed => {},
+        .conflict => return error.Conflict,
+    }
+    return .{ .gh = gh, .hall = hall, .arm = arm, .vault = vault, .hero = hero };
+}
+
+test "locked doors: closed = invisible to the index, unlock re-indexes in" {
+    var tdb = try TestDb.init();
+    defer tdb.deinit();
+    const db = try tdb.open();
+    defer db.close();
+    const fixture = try seedDoors(db);
+
+    var session = db.session();
+    defer session.deinit();
+
+    // 1. Locked: the index cannot see the door; passing through fails.
+    {
+        var tx = try session.begin(.read_only);
+        defer tx.deinit();
+        try std.testing.expectEqual(@as(usize, 1), (try tx.allInstancesCount(model.Door)));
+        try std.testing.expectEqual(@as(u64, 0), try tx.mkCount(fixture.arm, model.Door, .from));
+        try std.testing.expect((try model.findDoor(&tx, fixture.arm, "vault-door")) == null);
+        try std.testing.expectError(error.NoDoor, model.goThroughDoor(&tx, fixture.hero, "vault-door"));
+        _ = try tx.commit();
+    }
+
+    // 2. Unlock in one transaction: the condition flip INSERTS the slot.
+    {
+        var tx = try session.begin(.read_write);
+        defer tx.deinit();
+        const door = (try model.setDoor(&tx, fixture.arm, "vault-door", true)).?;
+        try std.testing.expectEqual(true, try tx.get(door, .open));
+        // Read-your-writes: the staged final state already shows the slot.
+        try std.testing.expect((try model.findDoor(&tx, fixture.arm, "vault-door")) != null);
+        try std.testing.expectEqual(@as(u64, 1), try tx.mkCount(fixture.arm, model.Door, .from));
+        switch (try tx.commit()) {
+            .committed => {},
+            .conflict => return error.Conflict,
+        }
+    }
+
+    // 3. After the commit the slot is durable; pass through works (the
+    //    hero must first be IN the hanging room).
+    {
+        var tx = try session.begin(.read_write);
+        defer tx.deinit();
+        try std.testing.expectEqual(@as(u64, 1), try tx.mkCount(fixture.arm, model.Door, .from));
+        try tx.set(fixture.hero, .room, fixture.arm);
+        const there = try model.goThroughDoor(&tx, fixture.hero, "vault-door");
+        try std.testing.expectEqual(fixture.vault.oid.serial, there.oid.serial);
+        switch (try tx.commit()) {
+            .committed => {},
+            .conflict => return error.Conflict,
+        }
+    }
+
+    // 4. Relock: the slot is REMOVED (no resurrect).
+    {
+        var tx = try session.begin(.read_write);
+        defer tx.deinit();
+        _ = try model.setDoor(&tx, fixture.arm, "vault-door", false);
+        switch (try tx.commit()) {
+            .committed => {},
+            .conflict => return error.Conflict,
+        }
+    }
+    {
+        var tx = try session.begin(.read_only);
+        defer tx.deinit();
+        try std.testing.expectEqual(@as(u64, 0), try tx.mkCount(fixture.arm, model.Door, .from));
+        try std.testing.expect((try model.findDoor(&tx, fixture.arm, "vault-door")) == null);
+        _ = try tx.commit();
+    }
+}
+
+test "restart durability: an unlocked door survives reopen with its slot intact" {
+    var tdb = try TestDb.init();
+    defer tdb.deinit();
+    {
+        const db = try tdb.open();
+        defer db.close();
+        const fixture = try seedDoors(db);
+        var session = db.session();
+        defer session.deinit();
+        var tx = try session.begin(.read_write);
+        defer tx.deinit();
+        _ = try model.setDoor(&tx, fixture.arm, "vault-door", true);
+        switch (try tx.commit()) {
+            .committed => {},
+            .conflict => return error.Conflict,
+        }
+    }
+    {
+        const db = try tdb.open();
+        defer db.close();
+        var session = db.session();
+        defer session.deinit();
+        var tx = try session.begin(.read_write);
+        defer tx.deinit();
+        const world = (try tx.getRoot(model.World, "dungeon")).?;
+        const rooms = (try tx.get(world, .rooms)).?;
+        const arm = (try tx.dictGet(rooms, "armoury")).?;
+        // The rebuild path re-derives the index from payloads + conditions:
+        // the open door keeps its slot after the restart.
+        try std.testing.expectEqual(@as(u64, 1), try tx.mkCount(arm, model.Door, .from));
+        try std.testing.expect((try model.findDoor(&tx, arm, "vault-door")) != null);
+        // Pass-through works once the hero has walked to the armoury.
+        const hero = (try model.findPlayer(&tx, world, "wanderer")).?;
+        try tx.set(hero, .room, arm); // staged move: read-your-writes seek
+        const there = try model.goThroughDoor(&tx, hero, "vault-door");
+        try std.testing.expectEqualStrings("vault", try tx.get(there, .name));
+        _ = try tx.commit();
+    }
+}

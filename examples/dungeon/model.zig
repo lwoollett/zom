@@ -11,15 +11,21 @@
 //!     ├── exits : DictRef(Room, []const u8)    unique member key = direction
 //!     └── items : SetRef(Item)                 owned set (things lying here)
 //!
+//!   Door    name (unique member key), open (CONDITION field),
+//!           from ?Ref(Room) [cascade owner], to ?Ref(Room) [nullify]
+//!
 //!   Player  room: ?Ref(Room) [many-to-one], pack: SetRef(Item)
 //!   Item    name, damage, defense (dynamic-ish stats as plain props)
 //!   LogEntry turn (world turn no), text — frozen at create: immutable history.
 //!
 //! Showcases: member-key dictionaries as a GRAPH index (exits by
 //! direction; unique-key conflicts mean "no such exit" vs "duplicate
-//! connection"), freeze for an append-only quest log, extent scans for
-//! "who is here", set membership moves for take/drop, and deterministic
-//! combat that is replayable under request keys (no wall clock).
+//! connection"), CONDITIONAL relationships as locked doors (a closed
+//! door holds no member-key slot — `mkGet` cannot see it, unlocking
+//! re-indexes it into the dictionary), freeze for an append-only quest
+//! log, extent scans for "who is here", set membership moves for
+//! take/drop, and deterministic combat that is replayable under request
+//! keys (no wall clock).
 
 const std = @import("std");
 const zom = @import("zom");
@@ -108,12 +114,48 @@ pub const LogEntry = struct {
     text: []const u8,
 };
 
+/// A door between two rooms, seen as a member-key dictionary entry of
+/// the room it hangs in (`from.doors` keyed by the door's name). The
+/// CONDITION on the `from` relationship is the lock: a CLOSED door
+/// (`open = false`) holds no slot in the owning room's door index, so
+/// `findDoor` cannot see it — exactly clinic's cancelled-appointment
+/// semantics, opposite sign (unlocking CREATES the slot).
+pub const Door = struct {
+    pub const zom = .{
+        .auto_ids = true,
+        .layout_version = 1,
+        .relationships = .{
+            .from = .{
+                .cardinality = .many_to_one,
+                .on_delete = .cascade,
+                // Owner-side index: the hanging room owns a name-keyed
+                // dictionary of its doors — but only OPEN ones. Closing
+                // (open = false) releases the slot; unlocking takes it.
+                .member_key = .{ .field = .name },
+                .condition = .{ .field = .open, .equals = true },
+            },
+            .to = .{
+                .cardinality = .many_to_one,
+                .on_delete = .cascade,
+            },
+        },
+    };
+    name: []const u8,
+    /// False = locked (invisible to the owner's door index, impassable).
+    open: bool = false,
+    /// The room whose door index this entry rides (cascade owner).
+    from: ?Ref(Room) = null,
+    /// Where the door leads (cascade: deleting a room deletes its doors).
+    to: ?Ref(Room) = null,
+};
+
 pub fn registerClasses(db: *zom.Database) !void {
     try db.registerClass(World);
     try db.registerClass(Room);
     try db.registerClass(Player);
     try db.registerClass(Item);
     try db.registerClass(LogEntry);
+    try db.registerClass(Door);
 }
 
 // ---------------------------------------------------------------------------
@@ -338,6 +380,60 @@ pub fn advanceTurn(tx: anytype, world: Ref(World)) !i64 {
     const t = (try tx.get(world, .turn)) + 1;
     try tx.set(world, .turn, t);
     return t;
+}
+
+// ---------------------------------------------------------------------------
+// Doors (conditional member-key slots = the lock)
+// ---------------------------------------------------------------------------
+
+/// Hang a door in `from_room`, CLOSED by default. Duplicate names in one
+/// room surface as a `duplicate_key` commit conflict (unique member key).
+/// Returns the door ref; nothing is committed here.
+pub fn hangDoor(tx: anytype, from_room: Ref(Room), to_room: Ref(Room), name: []const u8) !Ref(Door) {
+    return try tx.create(Door, .{
+        .name = name,
+        .open = false,
+        .from = from_room,
+        .to = to_room,
+    });
+}
+
+/// The door by name in a room's OPEN-door index. Null means "no such
+/// OPEN door" — a locked door and a missing door are indistinguishable
+/// through the index (that IS the lock).
+pub fn findDoor(tx: anytype, room: Ref(Room), name: []const u8) !?Ref(Door) {
+    return try tx.mkGet(room, Door, .from, name);
+}
+
+/// Unlock/lock by name. The condition flip is the whole mechanism: the
+/// commit re-indexes the member-key row (unlock inserts the slot, lock
+/// removes it) and bumps the owner's edge-version token, so a concurrent
+/// `go` through a read of the door index conflicts.
+pub fn setDoor(tx: anytype, room: Ref(Room), name: []const u8, open: bool) !?Ref(Door) {
+    const door = (try findDoor(tx, room, name)) orelse blk: {
+        // A locked door is invisible to the index; find it by extent scan.
+        var it = try tx.allInstances(Door);
+        while (it.next()) |e| {
+            const d = e.member;
+            const df = try tx.get(d, .from);
+            if (df == null or df.?.oid.serial != room.oid.serial) continue;
+            if (!std.mem.eql(u8, try tx.get(d, .name), name)) continue;
+            break :blk d;
+        }
+        return null;
+    };
+    try tx.set(door, .open, open);
+    return door;
+}
+
+/// `go` through a named door: seek the OPEN-door index, then rewrite
+/// player.room. A locked (or missing) door is `error.NoDoor` — no
+/// application-side open check exists; the ABSENCE of the index slot is
+/// the closed state.
+pub fn goThroughDoor(tx: anytype, player: Ref(Player), name: []const u8) !Ref(Room) {
+    const here = (try tx.get(player, .room)) orelse return error.NoDoor;
+    const door = (try findDoor(tx, here, name)) orelse return error.NoDoor;
+    return (try tx.get(door, .to)) orelse error.NoDoor;
 }
 
 /// Case-insensitive substring test.
