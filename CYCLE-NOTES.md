@@ -2139,3 +2139,38 @@ Next cycle candidates: conditional-exit demo (clinic's `.condition` on
 the exits dict = locked doors), notifications when players share a room,
 a wire face (serve + remote players) like garage, and the upsert-vs-
 conflict semantics of dictPut pinned in the core suite.
+
+### 2026-12-02 — cycle: dungeon example verified green (full suites + live smoke)
+
+The dungeon work landed mid-cycle (a4c42bc + b8c2c8f, authored and
+pushed by Luke's ad-hoc session while this cycle ran) — the tree went
+from dirty WIP to committed under me, so this cycle's contribution is
+the VERIFICATION record those commits don't carry:
+
+- Full `zig build test` Debug: 28/28 steps exit 0; ReleaseSafe: 28/28
+  steps exit 0 — ZERO `failed command` ghost lines in either log (first
+  fully-clean double run in several cycles; the scm_interp ghost did not
+  appear). Dungeon binary confirmed 6/6 standalone from .zig-cache/o.
+- `zig build examples` builds all nine binaries (dungeon included);
+  `zig build run` embedded demo OK.
+- Live smoke on the pi: seed → map → take (correctly refused at the
+  gatehouse — sword is in the armoury) → go north → three fights (4→3→2
+  goblin hp, 10→8→6→4 hero hp, deterministic) → frozen log → stats.
+  Console output clean end to end.
+
+Learned:
+- A cycle that starts on a dirty tree should check `git log` EARLY and
+  re-check before committing: the WIP was committed+pushed by another
+  session at 11:20 while the filtered tests were running. `git status`
+  going suddenly clean is the tell — don't double-commit, verify and
+  record instead.
+- Stale .zig-cache binaries from the ad-hoc session's mid-iteration
+  (11:17/11:18 builds fail the combat test at 195: hero hp 2≠0 — the
+  seed fixture's monster stats differ from main.zig's) sit next to the
+  current one; the newest-by-mtime binary is the only honest one.
+
+Next cycle:
+- The dungeon note's own candidates stand (conditional exits, shared-
+  room notifications, a wire face, dictPut upsert semantics pinned in
+  the core suite — the last is the only core-runtime item).
+- Both named flakes did not recur this cycle.
