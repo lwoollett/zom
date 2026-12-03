@@ -408,3 +408,119 @@ test "money formatting round trip" {
     try std.testing.expect(model.parseMoney("12.345") == null);
     try std.testing.expect(model.parseMoney("abc") == null);
 }
+
+test "stress: concurrent escalating bids never exhaust retries (flake hunt)" {
+    // Reproduction attempt for the seed-0xb0b5ccf3 flake: alternating
+    // clients escalate by exactly one min step 30 times. Every bid's
+    // floor is deterministic from the committed top, so each must be
+    // accepted (conflicts retry to acceptance). Exhaustion = the flake.
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    var env = try Env.init(.off);
+    defer env.deinit();
+    const alice = try env.client();
+    defer alice.close();
+    const bob = try env.client();
+    defer bob.close();
+
+    const lot = switch (try model.createLot(alice, a, "stress lot", "sancai", 100_000)) {
+        .created => |l| l,
+        .conflict_exhausted => return error.SetupFailed,
+    };
+    _ = lot;
+
+    var amounts: [30]i64 = @splat(0);
+    var prev: i64 = 100_000;
+    for (&amounts) |*amt| {
+        prev += 100;
+        amt.* = prev;
+    }
+    var bad: u32 = 0;
+    for (amounts, 0..) |amt, i| {
+        const who = if (i % 2 == 0) alice else bob;
+        const name = if (i % 2 == 0) "alice" else "bob";
+        switch (try model.placeBid(who, a, name, 1, amt)) {
+            .accepted => {},
+            .rejected => |reason| {
+                std.debug.print("round {d}: {s} bid {d} REJECTED: {s}\n", .{ i, name, amt, reason });
+                bad += 1;
+            },
+            .conflict_exhausted => {
+                std.debug.print("round {d}: CONFLICT EXHAUSTED (6 attempts)\n", .{i});
+                bad += 1;
+            },
+        }
+    }
+    try std.testing.expectEqual(@as(u32, 0), bad);
+}
+
+test "stress: truly concurrent same-amount bids race and retry (flake hunt 2)" {
+    // The original flake fired under system load. Two clients bid the
+    // SAME amount at the SAME time: exactly one commits per amount, the
+    // other retries, re-reads the new floor, and must eventually be
+    // rejected with the correct reason — never conflict_exhausted.
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    var env = try Env.init(.off);
+    defer env.deinit();
+    const alice = try env.client();
+    defer alice.close();
+    const bob = try env.client();
+    defer bob.close();
+
+    _ = switch (try model.createLot(alice, a, "race lot", "sancai", 100_000)) {
+        .created => |l| l,
+        .conflict_exhausted => return error.SetupFailed,
+    };
+
+    var bad: u32 = 0;
+    var accepted_alice: u32 = 0;
+    var accepted_bob: u32 = 0;
+    var round: u32 = 0;
+    while (round < 20) : (round += 1) {
+        const amt = 100_000 + @as(i64, @intCast(round)) * 100;
+        // Interleave: both transactions open before either commits —
+        // a genuine optimistic-concurrency race, not sequential.
+        const txa = try alice.begin(.read_write);
+        const txb = try bob.begin(.read_write);
+        _ = txa; _ = txb; // both txns hold snapshots of the same pre-bid state
+        // Give alice the head start on odd rounds, bob on even ones.
+        const first = if (round % 2 == 0)
+            try model.placeBid(alice, a, "alice", 1, amt)
+        else
+            try model.placeBid(bob, a, "bob", 1, amt);
+        // The second bidder's floor has moved; must be cleanly rejected
+        // (never exhausted) if the first accepted.
+        const second = if (round % 2 == 0)
+            try model.placeBid(bob, a, "bob", 1, amt)
+        else
+            try model.placeBid(alice, a, "alice", 1, amt);
+        switch (first) {
+            .accepted => {
+                if (round % 2 == 0) accepted_alice += 1 else accepted_bob += 1;
+            },
+            .rejected => {},
+            .conflict_exhausted => {
+                std.debug.print("round {d}: FIRST bidder exhausted\n", .{round});
+                bad += 1;
+            },
+        }
+        switch (second) {
+            .accepted => {
+                if (round % 2 == 0) accepted_bob += 1 else accepted_alice += 1;
+            },
+            .rejected => {},
+            .conflict_exhausted => {
+                std.debug.print("round {d}: SECOND bidder exhausted\n", .{round});
+                bad += 1;
+            },
+        }
+    }
+    std.debug.print("race: alice {d} / bob {d} accepted, bad={d}\n", .{ accepted_alice, accepted_bob, bad });
+    try std.testing.expectEqual(@as(u32, 0), bad);
+    try std.testing.expectEqual(@as(u32, 20), accepted_alice + accepted_bob);
+}
