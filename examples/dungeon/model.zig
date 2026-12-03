@@ -453,3 +453,538 @@ fn containsIgnoreCase(haystack: []const u8, needle: []const u8) bool {
     }
     return false;
 }
+
+// ---------------------------------------------------------------------------
+// Wire face (raw ids + remote operations)
+//
+// The typed ids are comptime-derived under auto_ids: class ids via
+// schema.classDefOf(T).class_id, property ids from the same defs, and
+// relationship ids via auto_id.hash32 — the same values the authority
+// registered, so the raw wire face can name everything without
+// redeclaring them.
+// ---------------------------------------------------------------------------
+
+const schema = zom.schema;
+const auto_id = zom.auto_id;
+
+pub fn wireClassId(comptime T: type) u64 {
+    return comptime schema.classDefOf(T).class_id;
+}
+
+pub fn wireLayout(comptime T: type) u32 {
+    return comptime schema.classDefOf(T).layout_version;
+}
+
+/// Comptime property id of T.field (auto_ids-derived, same path as the
+/// authority's registration).
+pub fn wirePropId(comptime T: type, comptime field: []const u8) u32 {
+    const def = comptime schema.classDefOf(T);
+    comptime var id: u32 = 0;
+    comptime {
+        @setEvalBranchQuota(10_000);
+        for (def.props) |p| {
+            if (std.mem.eql(u8, p.name, field)) id = p.id;
+        }
+    }
+    if (id == 0) @compileError(@typeName(T) ++ " has no property \"" ++ field ++ "\"");
+    return id;
+}
+
+pub fn wireRelId(comptime T: type, comptime field: []const u8) u32 {
+    return comptime auto_id.hash32(@typeName(T) ++ "." ++ field);
+}
+
+/// The world's handle over the wire: root serial + owned collection
+/// serials, decoded from the World payload (collections are payload
+/// properties — their OIDs ride in the payload, serial-only on the wire).
+pub const WorldHandle = struct {
+    serial: u64,
+    rooms: u64,
+    players: u64,
+    log: u64,
+};
+
+pub fn worldHandle(tx: anytype, arena: std.mem.Allocator) !?WorldHandle {
+    const root = (try tx.getRoot("dungeon")) orelse return null;
+    const r = try tx.read(root.serial);
+    const w = try zom.codec.decode(World, r.payload, arena);
+    return .{
+        .serial = root.serial,
+        .rooms = w.rooms.?.oid.serial,
+        .players = w.players.?.oid.serial,
+        .log = w.log.?.oid.serial,
+    };
+}
+
+pub const RoomHandle = struct {
+    serial: u64,
+    name: []const u8,
+    blurb: []const u8,
+    monster_name: []const u8 = "",
+    monster_hp: i64 = 0,
+    monster_damage: i64 = 0,
+    exits: u64,
+    items: u64,
+};
+
+pub fn roomBySerial(tx: anytype, arena: std.mem.Allocator, serial: u64) !RoomHandle {
+    const r = try tx.read(serial);
+    const room = try zom.codec.decode(Room, r.payload, arena);
+    return .{
+        .serial = serial,
+        .name = room.name,
+        .blurb = room.blurb,
+        .monster_name = room.monster_name,
+        .monster_hp = room.monster_hp,
+        .monster_damage = room.monster_damage,
+        .exits = room.exits.?.oid.serial,
+        .items = room.items.?.oid.serial,
+    };
+}
+
+pub fn roomByName(tx: anytype, arena: std.mem.Allocator, world: WorldHandle, name: []const u8) !?RoomHandle {
+    // Text keys are canonical as-is (encodeKey passes them through);
+    // max_key_len is enforced by the stage site.
+    const serial = (try tx.dictGet(world.rooms, name)) orelse return null;
+    return try roomBySerial(tx, arena, serial);
+}
+
+// Player payload helpers on the wire. The Player carries hp/gold + the
+// room ref + pack set; decode via codec into the typed struct.
+
+pub const PlayerHandle = struct {
+    serial: u64,
+    name: []const u8,
+    hp: i64,
+    gold: i64,
+    room: ?u64,
+    pack: ?u64,
+};
+
+pub fn playerBySerial(tx: anytype, arena: std.mem.Allocator, serial: u64) !PlayerHandle {
+    const r = try tx.read(serial);
+    const p = try zom.codec.decode(Player, r.payload, arena);
+    return .{
+        .serial = serial,
+        .name = p.name,
+        .hp = p.hp,
+        .gold = p.gold,
+        .room = if (p.room) |rr| rr.oid.serial else null,
+        .pack = if (p.pack) |pk| pk.oid.serial else null,
+    };
+}
+
+pub fn playerByName(tx: anytype, arena: std.mem.Allocator, world: WorldHandle, name: []const u8) !?PlayerHandle {
+    const members = try tx.setMembers(world.players);
+    for (members) |m| {
+        const ph = try playerBySerial(tx, arena, m);
+        if (std.mem.eql(u8, ph.name, name)) return ph;
+    }
+    return null;
+}
+
+/// Reference property bytes for a ref splice over the wire: 16-byte
+/// database id + LE serial (garage's assign pattern; null = .null tag).
+fn refBytes(client: *zom.Client, serial: u64) !struct { buf: [24]u8, len: usize, tag: zom.codec.Tag } {
+    var buf: [24]u8 = undefined;
+    if (serial == 0) return .{ .buf = buf, .len = 0, .tag = .null };
+    @memcpy(buf[0..16], client.database_id[0..16]);
+    std.mem.writeInt(u64, buf[16..24], serial, .little);
+    return .{ .buf = buf, .len = 24, .tag = .reference };
+}
+
+pub const JoinOutcome = union(enum) {
+    joined: u64, // new player serial
+    name_taken: void,
+    conflict_exhausted: void,
+};
+
+/// `as <name>` over the wire: create the Player payload + setAdd to the
+/// world's roster set. Duplicate names are rejected app-side (the set is
+/// not keyed); a commit conflict retries.
+pub fn joinPlayer(client: *zom.Client, arena: std.mem.Allocator, name: []const u8) !JoinOutcome {
+    var attempt: u8 = 0;
+    while (attempt < 6) : (attempt += 1) {
+        if (attempt > 0) zom.sleepMs(10 * attempt);
+        const tx = try client.begin(.read_write);
+        defer tx.abort() catch {};
+
+        const world = (try worldHandle(tx, arena)) orelse return error.NoWorld;
+        if ((try playerByName(tx, arena, world, name)) != null) return .name_taken;
+
+        const payload = blk: {
+            const p = Player{
+                .name = name,
+                .hp = 10,
+                .gold = 0,
+                .room = null,
+                .pack = null,
+                .world = Ref(World).fromOid(.{ .database_id = client.database_id, .serial = world.serial }),
+            };
+            break :blk try encodeW(arena, p);
+        };
+        const res = try tx.create(wireClassId(Player), wireLayout(Player), payload);
+        try tx.setAdd(world.players, res.serial);
+
+        // Spawn at the gatehouse: seek the rooms dict, splice the room ref.
+        const gate = (try roomByName(tx, arena, world, "gatehouse")) orelse return error.NoWorld;
+        const rb = try refBytes(client, gate.serial);
+        const placed = try zom.codec.replaceProperty(
+            arena,
+            (try tx.read(res.serial)).payload,
+            wirePropId(Player, "room"),
+            rb.tag,
+            rb.buf[0..rb.len],
+        );
+        try tx.update(res.serial, wireClassId(Player), wireLayout(Player), placed);
+
+        switch (try tx.commit(null)) {
+            .committed => return .{ .joined = res.serial },
+            .conflict => {},
+        }
+    }
+    return .conflict_exhausted;
+}
+
+fn encodeW(arena: std.mem.Allocator, value: Player) ![]const u8 {
+    var buf: std.ArrayList(u8) = .empty;
+    try zom.codec.encode(Player, arena, &value, &buf);
+    return buf.items;
+}
+
+pub const Look = struct {
+    room: RoomHandle,
+    item_names: []const []const u8,
+    player_names: []const []const u8,
+    exit_dirs: []const []const u8,
+};
+
+/// `look` over the wire: room payload + items set + co-occupants extent
+/// scan + exit keys (dictEntries).
+pub fn look(client: *zom.Client, arena: std.mem.Allocator, player_serial: u64) !Look {
+    const tx = try client.begin(.read_only);
+    defer _ = tx.commit(null) catch {};
+
+    const ph = try playerBySerial(tx, arena, player_serial);
+    const room = (try roomBySerial(tx, arena, ph.room orelse return error.Limbo));
+
+    var item_names: std.ArrayList([]const u8) = .empty;
+    const items = try tx.setMembers(room.items);
+    for (items) |m| {
+        const r = try tx.read(m);
+        const item = try zom.codec.decode(Item, r.payload, arena);
+        try item_names.append(arena, item.name);
+    }
+
+    var player_names: std.ArrayList([]const u8) = .empty;
+    const world = (try worldHandle(tx, arena)).?;
+    const players = try tx.setMembers(world.players);
+    for (players) |m| {
+        if (m == player_serial) continue;
+        const ph2 = try playerBySerial(tx, arena, m);
+        if (ph2.room != null and ph2.room.? == room.serial) {
+            try player_names.append(arena, ph2.name);
+        }
+    }
+
+    var exit_dirs: std.ArrayList([]const u8) = .empty;
+    const entries = try tx.dictEntries(room.exits);
+    for (entries) |e| {
+        try exit_dirs.append(arena, try arena.dupe(u8, e.key));
+    }
+
+    return .{
+        .room = room,
+        .item_names = item_names.items,
+        .player_names = player_names.items,
+        .exit_dirs = exit_dirs.items,
+    };
+}
+
+pub const MoveOutcome = union(enum) {
+    moved: u64, // new room serial
+    no_exit: void,
+    conflict_exhausted: void,
+};
+
+/// `go <dir>` over the wire: seek the CURRENT room's exits dict, then
+/// splice the new room ref into the Player payload. One dict seek + one
+/// read + one update — the graph walk is two wire round-trips.
+pub fn movePlayerWire(client: *zom.Client, arena: std.mem.Allocator, player_serial: u64, dir: []const u8) !MoveOutcome {
+    var attempt: u8 = 0;
+    while (attempt < 6) : (attempt += 1) {
+        if (attempt > 0) zom.sleepMs(10 * attempt);
+        const tx = try client.begin(.read_write);
+        defer tx.abort() catch {};
+
+        const ph = try playerBySerial(tx, arena, player_serial);
+        const room_serial = ph.room orelse return .no_exit;
+        const room = try roomBySerial(tx, arena, room_serial);
+        const there = (try tx.dictGet(room.exits, dir)) orelse return .no_exit;
+
+        const rb = try refBytes(client, there);
+        const spliced = try zom.codec.replaceProperty(
+            arena,
+            (try tx.read(player_serial)).payload,
+            wirePropId(Player, "room"),
+            rb.tag,
+            rb.buf[0..rb.len],
+        );
+        try tx.update(player_serial, wireClassId(Player), wireLayout(Player), spliced);
+        try tx.emitEvent("dungeon", try std.fmt.allocPrint(arena, "{{\"player\":{d},\"room\":{d}}}", .{ player_serial, there }));
+
+        switch (try tx.commit(null)) {
+            .committed => return .{ .moved = there },
+            .conflict => {},
+        }
+    }
+    return .conflict_exhausted;
+}
+
+pub const TakeOutcome = union(enum) {
+    took: u64, // item serial
+    nothing_here: void,
+    conflict_exhausted: void,
+};
+
+/// `take <item>` over the wire: setRemove from room.items + setAdd to the
+/// pack (creating the pack set if absent) + null the item's room ref.
+pub fn takeItemWire(client: *zom.Client, arena: std.mem.Allocator, player_serial: u64, needle: []const u8) !TakeOutcome {
+    var attempt: u8 = 0;
+    while (attempt < 6) : (attempt += 1) {
+        if (attempt > 0) zom.sleepMs(10 * attempt);
+        const tx = try client.begin(.read_write);
+        defer tx.abort() catch {};
+
+        const ph = try playerBySerial(tx, arena, player_serial);
+        const room_serial = ph.room orelse return .nothing_here;
+        const room = try roomBySerial(tx, arena, room_serial);
+
+        // Find a case-insensitive match on the floor.
+        var found: ?u64 = null;
+        var found_name: []const u8 = "";
+        const items = try tx.setMembers(room.items);
+        for (items) |m| {
+            const r = try tx.read(m);
+            const item = try zom.codec.decode(Item, r.payload, arena);
+            if (containsIgnoreCase(item.name, needle)) {
+                found = m;
+                found_name = item.name;
+                break;
+            }
+        }
+        const item_serial = found orelse return .nothing_here;
+
+        try tx.setRemove(room.items, item_serial);
+        var pack = ph.pack;
+        if (pack == null) {
+            // Packs are created lazily over the wire (raw createSet) and
+            // spliced into the player payload so later reads see it.
+            const new_pack = try tx.createSet(wireClassId(Item));
+            const rb0 = try refBytes(client, new_pack);
+            const with_pack = try zom.codec.replaceProperty(
+                arena,
+                (try tx.read(player_serial)).payload,
+                wirePropId(Player, "pack"),
+                rb0.tag,
+                rb0.buf[0..rb0.len],
+            );
+            try tx.update(player_serial, wireClassId(Player), wireLayout(Player), with_pack);
+            pack = new_pack;
+        }
+        try tx.setAdd(pack.?, item_serial);
+
+        // Null the item's room ref (splice .room → .null).
+        const rb = try refBytes(client, 0);
+        const spliced = try zom.codec.replaceProperty(
+            arena,
+            (try tx.read(item_serial)).payload,
+            wirePropId(Item, "room"),
+            rb.tag,
+            rb.buf[0..rb.len],
+        );
+        try tx.update(item_serial, wireClassId(Item), wireLayout(Item), spliced);
+        try tx.emitEvent("dungeon", try std.fmt.allocPrint(arena, "{{\"player\":{d},\"took\":\"{s}\"}}", .{ player_serial, found_name }));
+
+        switch (try tx.commit(null)) {
+            .committed => return .{ .took = item_serial },
+            .conflict => {},
+        }
+    }
+    return .conflict_exhausted;
+}
+
+pub const FightOutcome = union(enum) {
+    hit: []const u8, // caller prints; arena-owned
+    nothing_here: void,
+    dead_already: void,
+    conflict_exhausted: void,
+};
+
+/// `fight` over the wire: the same deterministic exchange as the typed
+/// face (player hits with best weapon, monster retaliates if alive) —
+/// two payload splices per exchange, replayable under a request key.
+pub fn fightWire(client: *zom.Client, arena: std.mem.Allocator, player_serial: u64) !FightOutcome {
+    var attempt: u8 = 0;
+    while (attempt < 6) : (attempt += 1) {
+        if (attempt > 0) zom.sleepMs(10 * attempt);
+        const tx = try client.begin(.read_write);
+        defer tx.abort() catch {};
+
+        const ph = try playerBySerial(tx, arena, player_serial);
+        if (ph.hp <= 0) return .dead_already;
+        const room_serial = ph.room orelse return .nothing_here;
+        const room = try roomBySerial(tx, arena, room_serial);
+        if (room.monster_name.len == 0 or room.monster_hp <= 0) return .nothing_here;
+
+        // Best weapon in the pack.
+        var best_dmg: i64 = 1;
+        if (ph.pack) |pack| {
+            const items = try tx.setMembers(pack);
+            for (items) |m| {
+                const r = try tx.read(m);
+                const item = try zom.codec.decode(Item, r.payload, arena);
+                if (item.damage > best_dmg) best_dmg = item.damage;
+            }
+        }
+
+        const a = arena;
+        if (room.monster_hp - best_dmg <= 0) {
+            // Monster dies: loot gold, clear the monster fields.
+            const gold = room.monster_hp * 2;
+            const room_payload = (try tx.read(room.serial)).payload;
+            var p1 = try zom.codec.replaceProperty(arena, room_payload, wirePropId(Room, "monster_hp"), .int_signed, &zeroI64);
+            p1 = try zom.codec.replaceProperty(arena, p1, wirePropId(Room, "monster_name"), .string, &emptyText);
+            p1 = try zom.codec.replaceProperty(arena, p1, wirePropId(Room, "monster_damage"), .int_signed, &zeroI64);
+            try tx.update(room.serial, wireClassId(Room), wireLayout(Room), p1);
+
+            const p2 = try zom.codec.replaceProperty(arena, (try tx.read(player_serial)).payload, wirePropId(Player, "gold"), .int_signed, &toBytesI64(ph.gold + gold));
+            try tx.update(player_serial, wireClassId(Player), wireLayout(Player), p2);
+
+            try tx.emitEvent("dungeon", try std.fmt.allocPrint(arena, "{{\"player\":{d},\"slain\":\"{s}\"}}", .{ player_serial, room.monster_name }));
+            switch (try tx.commit(null)) {
+                .committed => return .{ .hit = try std.fmt.allocPrint(a, "you strike the {s} for {d} — it falls! +{d} gold", .{ room.monster_name, best_dmg, gold }) },
+                .conflict => {},
+            }
+        } else {
+            const new_hp = ph.hp - room.monster_damage;
+            const room_payload = (try tx.read(room.serial)).payload;
+            const p1 = try zom.codec.replaceProperty(arena, room_payload, wirePropId(Room, "monster_hp"), .int_signed, &toBytesI64(room.monster_hp - best_dmg));
+            try tx.update(room.serial, wireClassId(Room), wireLayout(Room), p1);
+
+            const p2 = try zom.codec.replaceProperty(arena, (try tx.read(player_serial)).payload, wirePropId(Player, "hp"), .int_signed, &toBytesI64(new_hp));
+            try tx.update(player_serial, wireClassId(Player), wireLayout(Player), p2);
+
+            const msg = if (new_hp <= 0)
+                try std.fmt.allocPrint(a, "the {s} hits you for {d} — YOU DIE", .{ room.monster_name, room.monster_damage })
+            else
+                try std.fmt.allocPrint(a, "you hit the {s} for {d}; it hits back for {d} (you: {d} hp, it: {d} hp)", .{ room.monster_name, best_dmg, room.monster_damage, new_hp, room.monster_hp - best_dmg });
+            try tx.emitEvent("dungeon", try std.fmt.allocPrint(arena, "{{\"player\":{d},\"fight\":true}}", .{player_serial}));
+            switch (try tx.commit(null)) {
+                .committed => return .{ .hit = msg },
+                .conflict => {},
+            }
+        }
+    }
+    return .conflict_exhausted;
+}
+
+/// The wire face of the quest log: the protocol has no seq_append/read
+/// ops (only in-place set_at/swap), so the wire log rides the DURABLE
+/// OUTBOX — `emitEvent` in the same transaction as the mutation it
+/// describes (the pager shape), consumed with readOutbox/ackOutbox.
+/// The typed sequence stays the authority-side log.
+pub fn logEventWire(client: *zom.Client, arena: std.mem.Allocator, turn: i64, text: []const u8) !void {
+    const tx = try client.begin(.read_write);
+    defer tx.abort() catch {};
+    const payload = try std.fmt.allocPrint(arena, "{{\"turn\":{d},\"text\":\"{s}\"}}", .{ turn, text });
+    try tx.emitEvent("dungeon-log", payload);
+    _ = try tx.commit(null);
+}
+
+/// Read the wire log (outbox) from a position; returns raw JSON payloads.
+pub fn readWireLog(client: *zom.Client, since: ?u64) ![]zom.Client.OutboxEvent {
+    return client.readOutbox("dungeon-log", since, 100);
+}
+
+fn toBytesI64(v: i64) [8]u8 {
+    var b: [8]u8 = undefined;
+    std.mem.writeInt(u64, &b, @bitCast(v), .little);
+    return b;
+}
+const zeroI64 = toBytesI64(0);
+const emptyText: [0]u8 = .{};
+
+/// Build the starter dungeon (idempotent). Returns room count.
+pub fn seedWorld(db: *zom.Database) !usize {
+    var session = db.session();
+    defer session.deinit();
+    var tx = try session.begin(.read_write);
+    defer tx.deinit();
+    const world = (try tx.getRoot(World, "dungeon")).?;
+    const rooms_coll = (try tx.get(world, .rooms)).?;
+    if (try tx.dictCount(rooms_coll) > 0) return 0;
+
+    // Rooms: 5-room loop + treasure vault.
+    const infos = [_]struct { name: []const u8, blurb: []const u8, monster: []const u8 = "", mhp: i64 = 0, mdmg: i64 = 0 }{
+        .{ .name = "gatehouse", .blurb = "cracked portcullis, cold draught" },
+        .{ .name = "hall", .blurb = "long table, rotted tapestries", .monster = "goblin", .mhp = 4, .mdmg = 2 },
+        .{ .name = "armoury", .blurb = "racks of rusted steel" },
+        .{ .name = "shrine", .blurb = "a hooded statue, wax on the floor" },
+        .{ .name = "vault", .blurb = "gold dust in every crack", .monster = "ogre", .mhp = 8, .mdmg = 4 },
+    };
+    var refs: [infos.len]zom.Ref(Room) = undefined;
+    for (infos, 0..) |info, i| {
+        const exits = try tx.createDict(Room, []const u8);
+        const items = try tx.createSet(Item);
+        refs[i] = try tx.create(Room, .{
+            .name = info.name,
+            .blurb = info.blurb,
+            .monster_name = info.monster,
+            .monster_hp = info.mhp,
+            .monster_damage = info.mdmg,
+            .exits = exits,
+            .items = items,
+            .world = world,
+        });
+        try tx.dictPut(rooms_coll, info.name, refs[i]);
+    }
+    // The graph: gatehouse↔hall, hall↔armoury, hall↔shrine, armoury↔vault, shrine↔vault.
+    const edges = [_]struct { a: usize, dir: []const u8, b: usize }{
+        .{ .a = 0, .dir = "north", .b = 1 },
+        .{ .a = 1, .dir = "south", .b = 0 },
+        .{ .a = 1, .dir = "west", .b = 2 },
+        .{ .a = 2, .dir = "east", .b = 1 },
+        .{ .a = 1, .dir = "east", .b = 3 },
+        .{ .a = 3, .dir = "west", .b = 1 },
+        .{ .a = 2, .dir = "north", .b = 4 },
+        .{ .a = 4, .dir = "south", .b = 2 },
+        .{ .a = 3, .dir = "north", .b = 4 },
+        .{ .a = 4, .dir = "south", .b = 3 },
+    };
+    for (edges) |e| {
+        const exit_coll = (try tx.get(refs[e.a], .exits)).?;
+        try tx.dictPut(exit_coll, e.dir, refs[e.b]);
+    }
+    // Loot: a sword in the armoury, a shield at the shrine.
+    const sword = try tx.create(Item, .{ .name = "short sword", .damage = 3, .room = refs[2] });
+    const armoury_items = (try tx.get(refs[2], .items)).?;
+    try tx.setAdd(armoury_items, sword);
+    const shield = try tx.create(Item, .{ .name = "oak shield", .defense = 2, .room = refs[3] });
+    const shrine_items = (try tx.get(refs[3], .items)).?;
+    try tx.setAdd(shrine_items, shield);
+    // A locked door: armoury → vault, findable only once unlocked.
+    _ = try hangDoor(&tx, refs[2], refs[4], "vault-door");
+    // The hero starts at the gatehouse.
+    const hero = try tx.create(Player, .{ .name = "wanderer", .room = refs[0], .world = world });
+    const players_coll = (try tx.get(world, .players)).?;
+    try tx.setAdd(players_coll, hero);
+    try logEvent(&tx, world, "the wanderer arrives at the gatehouse");
+    switch (try tx.commit()) {
+        .committed => return infos.len,
+        .conflict => return error.Conflict,
+    }
+}
+
+pub const default_wire_port: u16 = 8400;
+pub const default_token = [16]u8{ 0xD6, 0xD6, 0xD6, 0xD6, 0xD6, 0xD6, 0xD6, 0xD6, 0xD6, 0xD6, 0xD6, 0xD6, 0xD6, 0xD6, 0xD6, 0xD6 };

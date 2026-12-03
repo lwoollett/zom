@@ -747,3 +747,88 @@ test "raw dict faces enforce max_key_len at the stage site, not scan time" {
         try std.testing.expect(report.ok());
     }
 }
+
+test "upsert across the commit boundary: re-put of a durable key replaces in place" {
+    // Pins the dictPut UPSERT semantics at the DURABLE face (the T-13-lite
+    // overwrite above lives entirely in one transaction): put key K, commit;
+    // a second transaction re-puts K. The count stays flat, the member is
+    // replaced, and the old member is unreachable by key — no duplicate_key
+    // conflict is raised for an owned standalone dictionary.
+    var tdb = try TestDb.init();
+    defer tdb.deinit();
+
+    var dict_oid: zom.Oid = undefined;
+    var v1_oid: zom.Oid = undefined;
+    {
+        const db = try tdb.open();
+        defer db.close();
+        try db.registerClass(Order); // the certifier walks every stored payload
+        var session = db.session();
+        defer session.deinit();
+        var tx = try session.begin(.read_write);
+        defer tx.deinit();
+        const d = try tx.createDict(Order, i64);
+        dict_oid = d.oid;
+        const v1 = try tx.create(Order, .{ .order_number = 1, .amount = 1 });
+        v1_oid = v1.oid;
+        try tx.dictPut(d, @as(i64, 7), v1);
+        _ = try expectCommitted(try tx.commit());
+    }
+    {
+        const db = try tdb.open();
+        defer db.close();
+        try db.registerClass(Order);
+        var session = db.session();
+        defer session.deinit();
+        var tx = try session.begin(.read_write);
+        defer tx.deinit();
+        const d = zom.DictRef(Order, i64).fromOid(dict_oid);
+
+        // Precondition: the durable entry resolves to v1.
+        const before = try tx.dictGet(d, @as(i64, 7));
+        try std.testing.expect(before.?.oid.eql(v1_oid));
+        try std.testing.expectEqual(@as(u64, 1), try tx.dictCount(d));
+
+        // The upsert: same key, new member.
+        const v2 = try tx.create(Order, .{ .order_number = 2, .amount = 2 });
+        try tx.dictPut(d, @as(i64, 7), v2);
+        try std.testing.expectEqual(@as(u64, 1), try tx.dictCount(d));
+        const after = try tx.dictGet(d, @as(i64, 7));
+        try std.testing.expect(after.?.oid.eql(v2.oid));
+        _ = try expectCommitted(try tx.commit());
+    }
+    {
+        // Durable after restart: count flat, key resolves to v2 only.
+        const db = try tdb.open();
+        defer db.close();
+        var session = db.session();
+        defer session.deinit();
+        var tx = try session.begin(.read_only);
+        defer tx.deinit();
+        const d = zom.DictRef(Order, i64).fromOid(dict_oid);
+        try std.testing.expectEqual(@as(u64, 1), try tx.dictCount(d));
+        const got = try tx.dictGet(d, @as(i64, 7));
+        try std.testing.expectEqual(@as(i64, 2), try tx.get(got.?, .order_number));
+        var it = try tx.dictIter(d);
+        var seen: usize = 0;
+        while (it.next()) |e| {
+            try std.testing.expect(e.member.oid.eql(got.?.oid));
+            seen += 1;
+        }
+        try std.testing.expectEqual(@as(usize, 1), seen);
+        _ = try tx.commit();
+    }
+    {
+        const db = try tdb.open();
+        defer db.close();
+        try db.registerClass(Order);
+        var report = try db.certify(std.testing.allocator);
+        defer report.deinit();
+        if (!report.ok()) {
+            for (report.problems) |p| {
+                std.debug.print("  certify problem: {s} serial={d}\n", .{ @tagName(p.kind), p.serial });
+            }
+        }
+        try std.testing.expect(report.ok());
+    }
+}

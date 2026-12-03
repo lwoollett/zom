@@ -87,6 +87,7 @@ pub const DictIterator = transaction_mod.DictIterator;
 pub const DictEntry = transaction_mod.DictEntry;
 
 const coll_mod = @import("collection/collections.zig");
+pub const coll = coll_mod;
 pub const encodeKey = coll_mod.encodeKey;
 pub const decodeKey = coll_mod.decodeKey;
 pub const KeyKind = coll_mod.KeyKind;

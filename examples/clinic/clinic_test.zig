@@ -390,3 +390,69 @@ test "certifier agrees with the derived state" {
     // 3 practitioners + 2 appointments + the clinic
     try std.testing.expectEqual(@as(u64, 6), report.checked_objects);
 }
+
+test "member-key re-claim across the commit boundary: move frees the old key durably" {
+    // Pins the RELATIONSHIP-backed member-key face at the durable boundary
+    // (T-14/T-13 cover property dicts and the same-transaction face):
+    // appointment A holds (day_a, 14:00); moving A to 15:00 must release
+    // the old slot DURABLY — a new appointment B then claims (day_a, 14:00)
+    // in a later transaction, while mkGet resolves A at 15:00. This is the
+    // clinic/dungeon door semantics: key ownership follows the payload.
+    var tdb = try TestDb.init();
+    defer tdb.deinit();
+    const db = try tdb.open();
+    defer db.close();
+    _ = try model.seed(db);
+
+    const t1500: i64 = 15 * 60;
+    const serial_a = try model.book(db, "Patel", "Alice", day_a, t1400, 40, zom.Decimal.fromUnits(9000));
+
+    // Move A: 14:00 -> 15:00 (one field set; the commit re-indexes both keys).
+    {
+        var session = db.session();
+        defer session.deinit();
+        var tx = try session.begin(.read_write);
+        defer tx.deinit();
+        var it = try tx.allInstances(model.Appointment);
+        var a_ref: ?zom.Ref(model.Appointment) = null;
+        while (it.next()) |e| {
+            if (e.member.oid.serial == serial_a) a_ref = e.member;
+        }
+        const a = a_ref orelse return error.TestUnexpectedResult;
+        try tx.set(a, .start_min, t1500);
+        switch (try tx.commit()) {
+            .committed => {},
+            .conflict => return error.TestUnexpectedConflict,
+        }
+    }
+
+    // Durable: old slot free, new slot held — in a FRESH process view.
+    {
+        var session = db.session();
+        defer session.deinit();
+        var tx = try session.begin(.read_only);
+        defer tx.deinit();
+        const p = (try model.findPractitioner(&tx, "Patel")).?;
+        try std.testing.expect((try model.slotHolder(&tx, p, day_a, t1400)) == null);
+        const holder = (try model.slotHolder(&tx, p, day_a, t1500)).?;
+        try std.testing.expectEqual(serial_a, holder.oid.serial);
+    }
+
+    // B claims the freed key in a later transaction — must succeed.
+    const serial_b = try model.book(db, "Patel", "Bob", day_a, t1400, 40, zom.Decimal.fromUnits(9000));
+    try std.testing.expect(serial_b != serial_a);
+
+    {
+        var session = db.session();
+        defer session.deinit();
+        var tx = try session.begin(.read_only);
+        defer tx.deinit();
+        const p = (try model.findPractitioner(&tx, "Patel")).?;
+        const b = (try model.slotHolder(&tx, p, day_a, t1400)).?;
+        try std.testing.expectEqual(serial_b, b.oid.serial);
+        const a = (try model.slotHolder(&tx, p, day_a, t1500)).?;
+        try std.testing.expectEqual(serial_a, a.oid.serial);
+        // Both on the conditional inverse: exactly 2 confirmed bookings.
+        try std.testing.expectEqual(@as(u64, 2), try tx.inverseCount(p, model.Appointment, .practitioner));
+    }
+}
