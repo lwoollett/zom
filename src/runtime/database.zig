@@ -1035,6 +1035,33 @@ pub const Database = struct {
         return @import("../diagnostics/certifier.zig").certify(self, alloc);
     }
 
+    /// Reachability analysis (spec "Garbage collection": the future
+    /// reachability tool). READ-ONLY — reports unreachable-object
+    /// candidates; never deletes. Caller owns the report and must call
+    /// `report.deinit()`.
+    pub fn analyzeReachability(
+        self: *Database,
+        alloc: std.mem.Allocator,
+        opts: @import("../diagnostics/reachability.zig").Options,
+    ) !@import("../diagnostics/reachability.zig").Report {
+        const report = try @import("../diagnostics/reachability.zig").analyze(self, alloc, opts);
+        self.event_log.log(
+            "reachability_scan",
+            "objects={d} collections={d} unreachable={d} detached_collections={d} under_orphans={d} roots={d} frozen={d} edges={d}",
+            .{
+                report.objects_total,
+                report.collections_total,
+                report.unreachable_objects.len,
+                report.detached_collections.len,
+                report.unreachable_collections_under_orphans.len,
+                report.roots_considered,
+                report.frozen_considered,
+                report.edges_walked,
+            },
+        );
+        return report;
+    }
+
     /// Consistent backup (spec "Backup"): SQLite's VACUUM INTO produces a
     /// transactionally consistent copy including WAL state. The destination
     /// file must not exist.

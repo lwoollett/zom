@@ -8,6 +8,93 @@ C) Build a small example project in examples/
 Read the dated entries below before starting — don't repeat, and check what
 the last cycle flagged for follow-up.
 
+### 2026-12-03 — cycle: reachability analysis (spec "Garbage collection" future-tool closed)
+
+Done (option A — the spec line 1350 "future reachability tool MAY
+identify candidates" had no implementation; found by reading the spec's
+GC section rather than grepping TODOs — the repo has exactly one TODO
+and it's a deliberate test comment):
+
+- **src/diagnostics/reachability.zig** — `analyze(db, alloc, opts)`:
+  computes the application navigation graph READ-ONLY and reports
+  candidates; never deletes (the spec's explicit non-goal stays intact).
+  `Database.analyzeReachability()` wraps it with the
+  `reachability_scan` event log; exported as
+  `zom.ReachabilityReport`/`zom.ReachabilityOptions`.
+- **Liveness rules** (each edge is a path app code can walk):
+  seeds = named roots + FROZEN objects (a deletion policy must never
+  propose immutable objects) + optional `extra_root_class_ids` extents
+  (base-typed, subclasses included — the allInstances rule); cascade
+  ownership flows OWNER -> CHILD (reference_edges store child -> owner —
+  the walk REVERSES them); collection membership flows COLLECTION ->
+  MEMBER; owned collections flow OWNER -> COLLECTION through PAYLOAD
+  slots (certifier direction-2 shape, so a cleared slot surfaces as a
+  detached candidate instead of silently looking reached); RESTRICT
+  flows REFERRER -> TARGET (deleting the target is rejected while the
+  referrer lives); NULLIFY lends nothing.
+- **Report** partitions: `unreachable_objects`,
+  `unreachable_collections_under_orphans` (die with the orphan),
+  `detached_collections` (owner reached, collection not —
+  certifier-visible corruption), plus statistics. `ok()` mirrors the
+  certifier's Report.
+- **Tests** (tests/reachability_test.zig, 8): full-graph clean run,
+  stray + restrict semantics, transitive cascade chain, frozen-as-root,
+  root-removal orphaning (9/9 objects + collection under orphan),
+  extra-root extents incl. subclass, detached-collection bucket (raw
+  SQLite corruption fixture — the API cannot produce that shape:
+  set(.log, null) correctly kills the collection, so the fixture
+  UPDATEs the payload through `zom.sqlite.Conn` directly), and the
+  read-only guarantee (certify green after scans, exactly 2
+  `reachability_scan` events in the log).
+- Docs: spec.md GC section gained the [Implemented] reconciliation
+  block; README diagnostics list gained the tool; event-log sweep map
+  updated.
+
+Verified: `zig build test` Debug exit 0 AND ReleaseSafe exit 0 (the
+known lone scm_interp listen-mode ghost `failed command` again —
+dismissed standalone on the exact seed, 267/267 both modes);
+`zig build run` embedded demo OK; `zig build examples` OK.
+
+Learned:
+- **Direction trap**: reference_edges point child -> owner. The first
+  draft walked them forward and reached only leaves; the second
+  reversed cascade but ALSO treated restrict as owner-protective of the
+  referrer. The correct model: restrict protects its TARGET (delete
+  rejected while referrer lives), so liveness flows referrer -> target
+  — and an unreferenced-from target-side object (the ledger fixture) is
+  still a genuine candidate. Working it out on paper BEFORE the third
+  compile would have saved a cycle.
+- `replaceProperty` returns `out.items` from an ArrayList — the
+  result's allocator-freedom depends on growth history; never
+  free it with the testing allocator (use a tx arena), and never
+  `defer free` it.
+- Nullify relationships REQUIRE `?Ref(...)` fields (compile-time
+  registry check) — fixture adjustment.
+- Collection serials are not readable via `readRaw` (LifetimeViolation
+  guard above the object range); verify collections via
+  `seqMembersRaw`/`seqCount`.
+- The generative tester's model wasn't touched (no runtime behaviour
+  changed — new code is additive diagnostics only), and the certifier
+  stays green after scans by construction (read-only).
+- One nested-fn compile error (Zig has no local fn declarations) and
+  one getOrPut arity slip — both fixed mechanically; the 0.17
+  Unmanaged HashMaps want explicit allocators everywhere.
+
+Next cycle:
+- The wire face (`get_status`-style reachability op) is the natural
+  protocol v12 candidate if a remote consumer ever wants it — left
+  embedded-only deliberately (matches certify, which is also
+  embedded-only).
+- Dungeon note's remaining candidates stand: shared-room notifications
+  wire face.
+- Both named flakes (auction, scm_interp ghost) did not appear again;
+  ghost dismissed-standalone per convention (20th+ consecutive).
+- Orb emulator still absent — option B beyond runner-only scm work
+  remains gated.
+- A policy tool that CONSUMES the report (e.g. an explicit
+  `deleteCandidates` console command in an example) would demo the
+  "separate policy decision" half; not required by spec.
+
 ## Cycle log
 
 ### 2026-10-28 — baseline (Hermes setup cycle, not an agent cycle)
