@@ -193,6 +193,17 @@ pub fn build(b: *std.Build) void {
     const durability_tests = b.addTest(.{ .root_module = durability_test_mod });
     const run_durability_tests = b.addRunArtifact(durability_tests);
 
+    // Protocol v12 seq wire tests (tests/seq_wire_test.zig) —
+    // seq_append + seq_entries against a real authority.
+    const seq_wire_test_mod = b.createModule(.{
+        .root_source_file = b.path("tests/seq_wire_test.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{.{ .name = "zom", .module = mod }},
+    });
+    const seq_wire_tests = b.addTest(.{ .root_module = seq_wire_test_mod });
+    const run_seq_wire_tests = b.addRunArtifact(seq_wire_tests);
+
     // Real SIGKILL durability: child writer exe + the kill-test module
     // (the module receives the writer binary's install dir via env).
     const kill_writer_mod = b.createModule(.{
@@ -346,6 +357,7 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_dungeon_tests.step);
     test_step.dependOn(&run_dungeon_wire_tests.step);
     test_step.dependOn(&run_durability_tests.step);
+    test_step.dependOn(&run_seq_wire_tests.step);
     test_step.dependOn(&run_durability_kill_tests.step);
     test_step.dependOn(&run_lc_tests.step);
     test_step.dependOn(&run_garage_tests.step);

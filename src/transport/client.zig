@@ -608,6 +608,40 @@ pub const Client = struct {
             _ = try self.client.request(.seq_swap, enc.buf.items);
         }
 
+        /// Append a member at the next dense position (protocol v12;
+        /// wire face of Transaction.seqAppendRaw). The member must exist
+        /// and is resolved INSIDE the server's transaction snapshot —
+        /// a concurrent delete of the member conflicts this transaction
+        /// at commit, exactly like the embedded seqAppend.
+        pub fn seqAppend(self: RemoteTxn, serial: u64, member: u64) !void {
+            const a = self.client.arena_state.allocator();
+            var enc = protocol.Encoder.init();
+            try enc.u64v(a, self.txn_id);
+            try enc.u64v(a, serial);
+            try enc.u64v(a, member);
+            _ = try self.client.request(.seq_append, enc.buf.items);
+        }
+
+        /// The sequence's FINAL merged entries in position order
+        /// (protocol v12; read-your-writes: entries appended in THIS
+        /// transaction appear; committed rows from concurrent commits
+        /// past the snapshot conflict at commit). Caller-owned arena
+        /// allocation; empty for an empty sequence. Positions are NOT
+        /// returned — dense from 0 unless member-deletion propagation
+        /// left gaps (use seqSetAt/seqSwap for in-place edits).
+        pub fn seqEntries(self: RemoteTxn, serial: u64) ![]u64 {
+            const a = self.client.arena_state.allocator();
+            var enc = protocol.Encoder.init();
+            try enc.u64v(a, self.txn_id);
+            try enc.u64v(a, serial);
+            const body = try self.client.request(.seq_entries, enc.buf.items);
+            var dec = protocol.Decoder.init(body);
+            const count = try dec.u32v();
+            const out = try a.alloc(u64, count);
+            for (out) |*m| m.* = try dec.u64v();
+            return out;
+        }
+
         /// Sequence create over the wire (protocol v4, kind=2).
         pub fn createSeq(self: RemoteTxn, element_class_id: u64) !u64 {
             const a = self.client.arena_state.allocator();

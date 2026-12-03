@@ -47,7 +47,17 @@ const std = @import("std");
 /// registry (dynamic descriptors + relationship ref fields, kind
 /// validation and blessed-scalar coercion identical to setDynamic), and
 /// returns the canonical payload for `create_object`/`update_object`.
-pub const protocol_version: u32 = 11;
+/// v12: `seq_append` + `seq_entries` — typed sequences become drivable
+/// over the wire. Until now only the S4.4 IN-PLACE ops (set_at/swap,
+/// v4) crossed: a remote client could not grow a sequence or read its
+/// position order at all (the dungeon quest log had to live on the
+/// durable outbox instead). seq_append stages through the SAME
+/// Transaction.seqAppendRaw path the scm runner uses (member resolved
+/// inside the transaction snapshot, overlay appends, edge-version bump
+/// via collectionDelta), seq_entries reads the FINAL merged order
+/// (committed + staged, read-your-writes) with the same coarse
+/// revision dependency tx.seqCount records.
+pub const protocol_version: u32 = 12;
 pub const max_frame_len: u32 = 1 << 20;
 
 pub const Op = enum(u16) {
@@ -110,6 +120,12 @@ pub const Op = enum(u16) {
     /// Canonical payload construction from (name, value) pairs
     /// (protocol v11; wire face of Transaction.buildRawPayload).
     build_payload = 47,
+    /// Sequence append + position-order read (protocol v12; wire face
+    /// of Transaction.seqAppendRaw / seqMembersRaw). Until v12 only the
+    /// S4.4 in-place ops (set_at/swap) crossed the wire — a remote
+    /// client could not grow a sequence or read its order at all.
+    seq_append = 48,
+    seq_entries = 49,
 };
 
 /// Stable error categories (spec.md "Error model"). Values never change.

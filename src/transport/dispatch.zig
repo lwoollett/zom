@@ -483,6 +483,26 @@ pub fn dispatch(state: *Server.ConnState, hdr: protocol.RequestHeader, dec: *pro
             const members = try tx.dynamicMemberMembersRaw(serial, property_id, a);
             try encodeSerialList(enc, a, members);
         },
+        .seq_append => {
+            // Protocol v12: wire face of Transaction.seqAppendRaw — the
+            // same staging path the scm runner drives (member resolved
+            // inside the snapshot, overlay append at the next dense
+            // position, revision dependency recorded).
+            const tx = try txnFor(state, try dec.u64v());
+            const serial = try dec.u64v();
+            const member = try dec.u64v();
+            try tx.seqAppendRaw(serial, member);
+        },
+        .seq_entries => {
+            // Protocol v12: FINAL merged order (committed + staged,
+            // read-your-writes) in position order — the same entries
+            // tx.seqMembersRaw returns, with the same coarse revision
+            // dependency (positions shift on any sequence mutation).
+            const tx = try txnFor(state, try dec.u64v());
+            const serial = try dec.u64v();
+            const members = try tx.seqMembersRaw(serial, a);
+            try encodeSerialList(enc, a, members);
+        },
         .build_payload => {
             // Protocol v11: canonical payload construction from
             // (name, value) pairs (wire face of buildRawPayload). Pure
