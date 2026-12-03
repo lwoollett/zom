@@ -27,8 +27,11 @@ model; no JADE file or source compatibility.)
   (WAL + `synchronous=FULL`, the default — every commit survives power
   loss) or `.normal` (`synchronous=NORMAL` — survives process crash;
   recent commits may be lost on power loss; for embedders whose source
-  data can be replayed). Plus `Limits.scan_friendly` for bulk scans
-  and `Database.loadChunked` for chunked batch loads.
+  data can be replayed), verified by a real SIGKILL-mid-commit test
+  under both modes. Plus `Limits.scan_friendly` for bulk scans,
+  `Database.loadChunked` for chunked batch loads, and
+  `streamInstancesFiltered(T, .{ .after_serial = N })` for warm-index
+  catch-up (streams only rows above a serial).
 - **Conflicts are values, never silent reruns** — `commit()` returns a
   `CommitResult` union; deterministic rule violations are errors.
 - **Durable idempotent commits** — request keys make retries safe; every

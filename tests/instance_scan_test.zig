@@ -673,3 +673,49 @@ test "streamInstances: serial parity + byte-identical payloads vs tx.get" {
         try std.testing.expectEqual(@as(usize, 3), n);
     }
 }
+
+test "streamInstances: after_serial resumes the extent (warm-index catch-up)" {
+    var tdb = try TestDb.init();
+    defer tdb.deinit();
+    const db = try tdb.open();
+    defer db.close();
+    var session = db.session();
+    defer session.deinit();
+
+    var last_serial: u64 = 0;
+    {
+        var tx = try session.begin(.read_write);
+        defer tx.deinit();
+        _ = try tx.create(Account, .{ .name = "one", .balance = 1 });
+        const two = try tx.create(Account, .{ .name = "two", .balance = 2 });
+        last_serial = two.oid.serial;
+        _ = try tx.create(Account, .{ .name = "three", .balance = 3 });
+        try expectCommitted(try tx.commit());
+    }
+
+    // An indexer that ingested through `last_serial` resumes: only rows
+    // STRICTLY above it stream.
+    {
+        var tx = try session.begin(.read_only);
+        defer tx.deinit();
+        var stream = try tx.streamInstancesFiltered(Account, .{ .after_serial = last_serial });
+        defer stream.deinit();
+        var n: usize = 0;
+        while (try stream.next()) |entry| {
+            try std.testing.expect(entry.serial > last_serial);
+            n += 1;
+        }
+        try std.testing.expectEqual(@as(usize, 1), n); // only "three"
+    }
+
+    // Resume from 0 = the full extent (backwards-compatible default).
+    {
+        var tx = try session.begin(.read_only);
+        defer tx.deinit();
+        var stream = try tx.streamInstancesFiltered(Account, .{});
+        defer stream.deinit();
+        var total: usize = 0;
+        while (try stream.next()) |_| total += 1;
+        try std.testing.expectEqual(@as(usize, 3), total);
+    }
+}
