@@ -2410,3 +2410,53 @@ Next cycle:
   not appear this cycle.
 - Orb emulator still absent — option B beyond runner-only scm work
   remains gated.
+
+## 2026-12-03 — dungeon wire face + durable upsert/re-claim pins (Hermes, ad-hoc)
+
+TASK 1 (dungeon wire): serve/desk modes; comptime-derived ids for the
+raw face (wireClassId/wirePropId/wireRelId from schema.classDefOf +
+auto_id.hash32 — same values the authority registered, zero id
+duplication); join/move/take/fight as raw ops; quest log on the
+durable OUTBOX. 3 wire tests vs a live authority incl. co-occupant
+visibility across two clients.
+
+TASK 2 (pins): collections_test "upsert across the commit boundary"
+(durable re-put: count flat, member replaced, certifier green) +
+clinic_test "member-key re-claim across the commit boundary" (move
+frees the old slot durably; a new booking claims it; both keys
+resolve).
+
+Learned:
+- THE WIRE HAS NO SEQ APPEND/READ OPS (only in-place set_at/swap at
+  protocol v4). A typed SeqRef cannot be driven remotely at all — the
+  quest log moved to the durable outbox. Candidate protocol-v12 ops:
+  seq_append + seq_entries.
+- encodeKey for TEXT keys passes the bytes through UNCHANGED — the
+  *[8]u8 out-param is int-keys only. Buffer-based key encoding is
+  wrong for text; pass the slice. (Cost a live-smoke failure on the
+  9-char 'gatehouse' key.)
+- RemoteTxn has NO .arena() — pass the caller's arena into decode
+  helpers (worldHandle/roomBySerial/playerBySerial all grew an arena
+  param).
+- std.c.getenv("HOME") is the 0.17 way (process.getEnvVarOwned is
+  gone); std.heap.DebugAllocator replaces GeneralPurposeAllocator.
+- zom.coll was not exported from root.zig (max_key_len unreachable
+  from client code) — exported now.
+- Stale zig-out binary trap struck again: `zig build run-dungeon`
+  compiles but ./zig-out/bin serves the OLD binary unless
+  `zig build examples` (or the run step) re-installed. Always rebuild
+  examples before a console smoke.
+- joinPlayer must SPAWN (splice a gatehouse ref) — a null-room player
+  makes `look` return error.Limbo and the desk dies on first look.
+- Wire tests: per-test ArenaAllocator over std.testing.allocator —
+  model fns return arena-owned lists and the client holds txn arenas;
+  closing with the strict testing allocator leaks without it.
+
+Next cycle:
+- seq_append/seq_entries wire ops (protocol v12) so typed sequences
+  cross the wire; the dungeon quest log can then leave the outbox.
+- The dictPut upsert-vs-conflict SPEC decision still stands (upsert
+  is now pinned at the durable face too — decide if that's the
+  intended semantics for unique standalone dicts).
+- Two-client CONCURRENT move conflict (both walk the same corridor;
+  one conflicts, retries) is untested.
