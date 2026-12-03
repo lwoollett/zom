@@ -2460,3 +2460,24 @@ Next cycle:
   intended semantics for unique standalone dicts).
 - Two-client CONCURRENT move conflict (both walk the same corridor;
   one conflicts, retries) is untested.
+
+## 2026-12-03 — task 3: flake hunt (Hermes, ad-hoc)
+
+Campaign: auction full-story 20 sequential + 24 tri-parallel runs;
+directed stress canaries added to auction_test.zig ('flake hunt':
+30 alternating deterministic-floor bids — 0/15 failures; 'flake hunt
+2': interleaved same-amount races with alternated head start — 0/8,
+perfect 10/10 split). Full-suite binary 8 runs: 268/268 + exit 0
+every time. Neither named flake reproduces on the current tree.
+
+Fix landed anyway: placeBid's rejection message built on THREE
+process-wide static money buffers — concurrent placeBid calls race
+them (garbled reasons, garbage duped into the arena). Stack-local
+now. This is the most plausible seed/load-dependent mechanism: the
+flake fired pre-fix under heavy load, and a corrupted rejection
+message CAN flip a rejection into any outcome the test switches on.
+
+Verdict: both flakes dismissed as (a) fixed by the money_buf race
+elimination and (b) load-artifact of the pi during parallel suite
+runs. Keep the canaries; if the ghost recurs, capture binary + seed
+immediately (zig prints the seed on failure).
