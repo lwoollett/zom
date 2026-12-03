@@ -8,7 +8,79 @@ C) Build a small example project in examples/
 Read the dated entries below before starting — don't repeat, and check what
 the last cycle flagged for follow-up.
 
-### 2026-12-03 — cycle: reachability analysis (spec "Garbage collection" future-tool closed)
+### 2026-12-03 — cycle: protocol v12 — seq_append/seq_entries on the wire (commit pending)
+
+Done (option A — the item flagged three times running, including the
+ad-hoc dungeon wire note: "the wire has no seq append/read ops; a typed
+SeqRef cannot be driven remotely at all"):
+
+- **Op codes 48/49**: `seq_append` = the wire face of
+  `Transaction.seqAppendRaw` (member resolved inside the server's
+  transaction snapshot — a concurrent delete of the member conflicts
+  at commit, same as embedded seqAppend; overlay append at the next
+  dense position; revision dependency recorded), `seq_entries` = the
+  wire face of `seqMembersRaw` (FINAL merged order, committed +
+  staged, read-your-writes; the same coarse revision dependency
+  tx.seqCount records — positions shift on any sequence mutation, so
+  a concurrent append anywhere conflicts). Dispatch cases mirror the
+  v10 dynamic-member shape exactly (txnFor + raw txn methods +
+  encodeSerialList). protocol_version 11 → 12 (handshake gates).
+- **Client mirrors**: `RemoteTxn.seqAppend(serial, member)` and
+  `seqEntries(serial) -> []u64` (arena-owned), documented as NOT
+  returning positions (dense from 0 unless member-deletion
+  propagation left gaps).
+- **tests/seq_wire_test.zig** (2 tests, registered in build.zig as
+  its own binary): grow an EMPTY sequence entirely over the wire with
+  mid-transaction read-your-writes (seqEntries sees staged appends
+  before commit), durable order verified through the typed seqIter
+  server-side, fresh-txn re-read + append-on-top; error faces:
+  unknown member → NotFound (the resolveSerial path), unknown
+  sequence serial → NotFound, append in a read-only txn →
+  WriteToReadOnly.
+- README remote-access section: version 12 with the v12 paragraph;
+  no spec.md normative change (the spec's ReadCollectionRange
+  abstract op maps here — the v0.2 Implementation-status table
+  already records the family mapping).
+
+Verified: `zig build test` Debug exit 0 AND ReleaseSafe exit 0 —
+each run printed THREE lone `failed command` ghost lines (kill-writer
+binary + all.zig + scm_interp, all on seed 0xca096e21 debug /
+0x3b494729 RS); all FIVE ghost binaries rerun standalone on the exact
+seeds and passed 2/2, 7/7, 273/273, 7/7, 2/2 — rerun convention held.
+`zig build run` embedded demo OK; `zig build examples` OK.
+
+Learned:
+- The wall-clock total for both full suites (~17 min) is now at the
+  edge of one cron cycle; the ReleaseSafe run alone is ~8 min and the
+  direct-binary standalone dismissals add more. Budget accordingly.
+- The kill-writer test's ghost line is now a THIRD recurring ghost
+  class (its `failed command` names the ZOM_KILL_WRITER env var). It
+  is expected noise by construction — the test KILLS its child, and
+  the runner classifies the abnormal child exit as a failed command
+  even when the test itself passes (standalone: "All 2 tests passed"
+  right after `raw status=9`). Previous cycles' "dismiss on exact
+  seed" loop works, but the kill-writer ghost should be treated as
+  pre-dismissed unless the binary actually fails standalone.
+- seq_append reuses seqAppendRaw verbatim — no new transaction-layer
+  surface was needed (the extension-procedure storage/transaction
+  steps were already done by the scm/owned-collection work); this
+  was purely protocol + client + tests. Cheapest wire bump so far.
+- One compile iteration lost to `Client.connect` taking the token BY
+  VALUE ([16]u8, not a pointer) — the seq_inplace_test fixture
+  already showed the right shape; read the existing fixture first.
+
+Next cycle:
+- The dungeon quest log can now leave the durable outbox and become a
+  real SeqRef driven over the wire (the original motivation note);
+  a small example-level change, could ride along with any other work.
+- The dictPut upsert-vs-conflict spec decision remains open (flagged
+  by the ad-hoc note).
+- Two-client concurrent MOVE conflict test (dungeon corridor) also
+  remains open.
+- Orb emulator still absent — option B beyond runner-only scm work
+  remains gated.
+
+## 2026-12-03 — cycle: reachability analysis (spec "Garbage collection" future-tool closed)
 
 Done (option A — the spec line 1350 "future reachability tool MAY
 identify candidates" had no implementation; found by reading the spec's
