@@ -3102,9 +3102,36 @@ pub const Transaction = struct {
     }
 
     pub fn streamInstances(self: *Transaction, comptime T: type) Error!PayloadStream {
+        return self.streamInstancesFiltered(T, .{});
+    }
+
+    /// Stream options: `after_serial` resumes the extent ABOVE a serial
+    /// (warm-index catch-up — an indexer that ingested everything up to
+    /// and including `after_serial` re-streams only newer rows). The
+    /// filter is applied to the extent enumeration itself, so skipped
+    /// rows cost nothing (no per-row skip).
+    pub const StreamOptions = struct {
+        after_serial: u64 = 0,
+    };
+
+    pub fn streamInstancesFiltered(self: *Transaction, comptime T: type, options: StreamOptions) Error!PayloadStream {
         try self.requireActive();
         const def = comptime schema.classDefOf(T);
         const serials = try self.allInstancesRaw(def.class_id, self.arena());
+        // Apply the resume filter across the materialized extent (committed
+        // + staged, already sorted). Cost: one linear pass over serials —
+        // the PAYLOADS still cost nothing until next() reaches them.
+        var start_idx: usize = 0;
+        if (options.after_serial > 0) {
+            // binary search the first serial > after_serial
+            var lo: usize = 0;
+            var hi: usize = serials.len;
+            while (lo < hi) {
+                const mid = lo + (hi - lo) / 2;
+                if (serials[mid] <= options.after_serial) lo = mid + 1 else hi = mid;
+            }
+            start_idx = lo;
+        }
         const conn = self.read_conn.?;
         // One statement, re-bound per committed row.
         const stmt = try conn.prepare(
@@ -3117,7 +3144,7 @@ pub const Transaction = struct {
         const tracked = try self.arena().create(PayloadStream);
         tracked.* = .{
             .tx = self,
-            .serials = serials,
+            .serials = serials[start_idx..],
             .i = 0,
             .stmt = stmt,
             .done = false,

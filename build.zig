@@ -67,6 +67,19 @@ pub fn build(b: *std.Build) void {
     const bench_run = b.addRunArtifact(bench_exe);
     bench_step.dependOn(&bench_run.step);
 
+    // Embedding-workload acceptance benchmark (zom_improvements.md):
+    // load vs stream vs per-object at 20k x 768f32.
+    const embed_bench_mod = b.createModule(.{
+        .root_source_file = b.path("bench/embedding_workload.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{.{ .name = "zom", .module = mod }},
+    });
+    const embed_bench_exe = b.addExecutable(.{ .name = "zom-bench-embedding", .root_module = embed_bench_mod });
+    const embed_bench_step = b.step("bench-embedding", "Run the embedding-workload benchmark (stream vs get vs load)");
+    const embed_bench_run = b.addRunArtifact(embed_bench_exe);
+    embed_bench_step.dependOn(&embed_bench_run.step);
+
     // Examples (zig build examples / zig build run-auction-house)
     const examples_step = b.step("examples", "Build all example applications");
     inline for (.{ "auction-house", "jukebox", "museum", "till", "clinic", "garage", "pager", "dungeon" }) |name| {
@@ -179,6 +192,31 @@ pub fn build(b: *std.Build) void {
     });
     const durability_tests = b.addTest(.{ .root_module = durability_test_mod });
     const run_durability_tests = b.addRunArtifact(durability_tests);
+
+    // Real SIGKILL durability: child writer exe + the kill-test module
+    // (the module receives the writer binary's install dir via env).
+    const kill_writer_mod = b.createModule(.{
+        .root_source_file = b.path("tests/kill_writer_main.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{.{ .name = "zom", .module = mod }},
+    });
+    const kill_writer_exe = b.addExecutable(.{ .name = "zom-kill-writer", .root_module = kill_writer_mod });
+    b.installArtifact(kill_writer_exe);
+    // The test binary runs with the build root as CWD, and install puts
+    // the writer in zig-out/bin — a relative dir is stable.
+    const kill_writer_bin_dir = "zig-out/bin";
+    const durability_kill_test_mod = b.createModule(.{
+        .root_source_file = b.path("tests/durability_kill_test.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{.{ .name = "zom", .module = mod }},
+    });
+    const durability_kill_tests = b.addTest(.{ .root_module = durability_kill_test_mod });
+    const run_durability_kill_tests = b.addRunArtifact(durability_kill_tests);
+        run_durability_kill_tests.setEnvironmentVariable("ZOM_KILL_WRITER", kill_writer_bin_dir);
+    // The test needs the writer INSTALLED before it runs.
+    run_durability_kill_tests.step.dependOn(b.getInstallStep());
 
     // Garage example tests (examples/garage/garage_test.zig) — the
     // inheritance + remote-wire showcase.
@@ -308,6 +346,7 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_dungeon_tests.step);
     test_step.dependOn(&run_dungeon_wire_tests.step);
     test_step.dependOn(&run_durability_tests.step);
+    test_step.dependOn(&run_durability_kill_tests.step);
     test_step.dependOn(&run_lc_tests.step);
     test_step.dependOn(&run_garage_tests.step);
     test_step.dependOn(&run_pager_tests.step);
