@@ -65,7 +65,10 @@ const front = @import("scm");
 
 const database_mod = @import("runtime/database.zig");
 pub const Database = database_mod.Database;
+pub const Durability = database_mod.Durability;
+pub const Limits = database_mod.Limits;
 pub const Session = database_mod.Session;
+pub const DbError = database_mod.Error;
 
 const transaction_mod = @import("transaction/transaction.zig");
 pub const Transaction = transaction_mod.Transaction;
@@ -151,7 +154,6 @@ const events_mod = @import("diagnostics/events.zig");
 pub const EventLog = events_mod.EventLog;
 pub const EventLogChoice = database_mod.EventLogChoice;
 pub const OpenOptions = database_mod.OpenOptions;
-pub const Limits = database_mod.Limits;
 pub const FaultPoint = database_mod.FaultPoint;
 
 test {

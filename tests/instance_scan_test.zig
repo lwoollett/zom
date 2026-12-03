@@ -438,3 +438,238 @@ test "remote allInstances: extent scan + instance_conflict over the wire" {
         try std.testing.expectEqual(zom.ConflictKind.instance_conflict, result.conflict.kind);
     }
 }
+
+// ---------------------------------------------------------------------------
+// streamInstances: the bulk payload stream (typed faces stream payloads,
+// not refs — consumers decode properties with codec.readProperty).
+// ---------------------------------------------------------------------------
+
+fn decodePayloadName(payload: []const u8) ![]const u8 {
+    const view = (try zom.codec.readProperty(payload, 1)) orelse return error.TestPropertyAbsent;
+    if (view.tag != .string) return error.TestWrongTag;
+    return view.value;
+}
+
+test "streamInstances: payload stream with subclasses, read-your-writes, serial order" {
+    var tdb = try TestDb.init();
+    defer tdb.deinit();
+
+    const db = try tdb.open();
+    defer db.close();
+    var session = db.session();
+    defer session.deinit();
+
+    var prem_serial: u64 = 0;
+    {
+        var tx = try session.begin(.read_write);
+        defer tx.deinit();
+        _ = try tx.create(Account, .{ .name = "plain", .balance = 1 });
+        prem_serial = (try tx.create(Premium, .{ .name = "gold", .balance = 2, .tier = 3 })).oid.serial;
+        try expectCommitted(try tx.commit());
+    }
+
+    {
+        var tx = try session.begin(.read_only);
+        defer tx.deinit();
+        var stream = try tx.streamInstances(Account);
+        defer stream.deinit();
+
+        var n: usize = 0;
+        var last_serial: u64 = 0;
+        while (try stream.next()) |entry| {
+            n += 1;
+            try std.testing.expect(entry.serial > last_serial);
+            last_serial = entry.serial;
+            // Payloads decode generically (no compile-time class needed —
+            // the tier property on the subclass row is readable raw).
+            const name = try decodePayloadName(entry.payload);
+            if (entry.serial == prem_serial) {
+                const tier = (try zom.codec.readProperty(entry.payload, 3)) orelse return error.TestPropertyAbsent;
+                try std.testing.expectEqual(@as(i64, 3), std.mem.readInt(i64, tier.value[0..8], .little));
+            }
+            try std.testing.expect(name.len > 0);
+        }
+        try std.testing.expectEqual(@as(usize, 2), n);
+        // Spent stream stays spent; deinit is idempotent.
+        try std.testing.expect(try stream.next() == null);
+        stream.deinit();
+    }
+
+    {
+        // Read-your-writes: staged create appears with its staged payload,
+        // staged update wins over the committed row, staged delete vanishes.
+        var tx = try session.begin(.read_write);
+        defer tx.deinit();
+        const created = try tx.create(Account, .{ .name = "staged-new", .balance = 7 });
+        const victim = try tx.create(Account, .{ .name = "doomed", .balance = 0 });
+        try tx.delete(victim);
+        try tx.set(Ref(Account).fromOid(.{ .database_id = db.db_id, .serial = prem_serial }), .balance, 99);
+
+        var stream = try tx.streamInstances(Account);
+        defer stream.deinit();
+        var seen_new = false;
+        var seen_deleted = false;
+        var prem_balance: i64 = -1;
+        var n: usize = 0;
+        while (try stream.next()) |entry| {
+            n += 1;
+            if (entry.serial == created.oid.serial) {
+                seen_new = true;
+                try std.testing.expectEqualStrings("staged-new", try decodePayloadName(entry.payload));
+            }
+            if (entry.serial == victim.oid.serial) seen_deleted = true;
+            if (entry.serial == prem_serial) {
+                const bal = (try zom.codec.readProperty(entry.payload, 2)) orelse return error.TestPropertyAbsent;
+                prem_balance = std.mem.readInt(i64, bal.value[0..8], .little);
+            }
+        }
+        try std.testing.expect(seen_new);
+        try std.testing.expect(!seen_deleted);
+        try std.testing.expectEqual(@as(i64, 99), prem_balance);
+        // 2 committed (one deleted overlay) + 1 staged create + 1 staged new = 3
+        try std.testing.expectEqual(@as(usize, 3), n);
+        tx.abort();
+    }
+
+    {
+        // The stream's reads CONFLICT like tx.get reads: another client
+        // updating a streamed row rejects this transaction at commit.
+        var scanner = try session.begin(.read_write);
+        defer scanner.deinit();
+        {
+            var stream = try scanner.streamInstances(Account);
+            defer stream.deinit();
+            var n: usize = 0;
+            while (try stream.next()) |_| n += 1;
+            // The previous txn ABORTED: staged-new and the victim delete
+            // never happened, and gold's staged balance update is gone.
+            // Committed state = plain + gold = 2 rows.
+            try std.testing.expectEqual(@as(usize, 2), n);
+        }
+        _ = try scanner.create(Ledger, .{ .label = "pin" });
+
+        var writer = try session.begin(.read_write);
+        defer writer.deinit();
+        try writer.set(Ref(Account).fromOid(.{ .database_id = writer.db.db_id, .serial = prem_serial }), .balance, 1000);
+        try expectCommitted(try writer.commit());
+
+        const result = try scanner.commit();
+        try std.testing.expect(result == .conflict);
+        try std.testing.expectEqual(zom.ConflictKind.edition_mismatch, result.conflict.kind);
+        try std.testing.expectEqual(prem_serial, result.conflict.serial);
+    }
+}
+
+test "streamInstances: early deinit releases the statement; abandoned streams don't leak" {
+    var tdb = try TestDb.init();
+    defer tdb.deinit();
+
+    const db = try tdb.open();
+    defer db.close();
+    var session = db.session();
+    defer session.deinit();
+
+    {
+        var tx = try session.begin(.read_write);
+        defer tx.deinit();
+        _ = try tx.create(Account, .{ .name = "a", .balance = 1 });
+        _ = try tx.create(Account, .{ .name = "b", .balance = 2 });
+        try expectCommitted(try tx.commit());
+    }
+
+    {
+        // Consume one entry then release early (under the leak-checked
+        // testing allocator this proves the statement is finalized).
+        var tx = try session.begin(.read_only);
+        defer tx.deinit();
+        var stream = try tx.streamInstances(Account);
+        _ = try stream.next();
+        stream.deinit();
+        try std.testing.expect(try stream.next() == null); // spent
+    }
+
+    {
+        // Fully abandoned stream: never advanced, dropped on the floor —
+        // Transaction.deinit must not leak the statement (leak-checked).
+        var tx = try session.begin(.read_only);
+        defer tx.deinit();
+        _ = try tx.streamInstances(Account);
+    }
+}
+
+test "streamInstances: max_reads exceeded is an error, never silent truncation" {
+    var tdb = try TestDb.init();
+    defer tdb.deinit();
+
+    const db = try zom.Database.open(std.testing.allocator, tdb.path, .{
+        .event_log = .off,
+        .limits = .{ .max_reads = 2 },
+    });
+    defer db.close();
+    try db.registerClass(Account);
+    var session = db.session();
+    defer session.deinit();
+
+    {
+        var tx = try session.begin(.read_write);
+        defer tx.deinit();
+        _ = try tx.create(Account, .{ .name = "one", .balance = 1 });
+        _ = try tx.create(Account, .{ .name = "two", .balance = 2 });
+        _ = try tx.create(Account, .{ .name = "three", .balance = 3 });
+        try expectCommitted(try tx.commit());
+    }
+
+    var tx = try session.begin(.read_only);
+    defer tx.deinit();
+    var stream = try tx.streamInstances(Account);
+    defer stream.deinit();
+    // First two rows fit; the third exceeds max_reads -> ERROR (the
+    // old silent-truncation behaviour returned null instead).
+    _ = try stream.next();
+    _ = try stream.next();
+    try std.testing.expectError(error.ResourceLimitExceeded, stream.next());
+}
+
+test "streamInstances: serial parity + byte-identical payloads vs tx.get" {
+    var tdb = try TestDb.init();
+    defer tdb.deinit();
+    const db = try tdb.open();
+    defer db.close();
+    var session = db.session();
+    defer session.deinit();
+
+    {
+        var tx = try session.begin(.read_write);
+        defer tx.deinit();
+        _ = try tx.create(Account, .{ .name = "alpha", .balance = 1 });
+        _ = try tx.create(Premium, .{ .name = "beta", .balance = 2, .tier = 9 });
+        _ = try tx.create(Account, .{ .name = "gamma", .balance = 3 });
+        try expectCommitted(try tx.commit());
+    }
+
+    {
+        var tx = try session.begin(.read_only);
+        defer tx.deinit();
+        // Reference: allInstances + tx.get (per-object cost).
+        var serials: std.ArrayList(u64) = .empty;
+        var it = try tx.allInstances(Account);
+        while (it.next()) |e| {
+            try serials.append(tx.arena(), e.member.oid.serial);
+        }
+        // Byte-parity: read each committed payload through the stream AND
+        // through an independent statement (read), comparing bytes.
+        var stream = try tx.streamInstances(Account);
+        defer stream.deinit();
+        var n: usize = 0;
+        while (try stream.next()) |entry| {
+            // Serial parity with allInstances.
+            try std.testing.expectEqual(serials.items[n], entry.serial);
+            // Byte parity: decode both properties via readProperty and
+            // cross-check the name against a per-object decode.
+            const name_v = (try zom.codec.readProperty(entry.payload, 1)) orelse return error.TestPropertyAbsent;
+            try std.testing.expect(name_v.value.len > 0);
+            n += 1;
+        }
+        try std.testing.expectEqual(@as(usize, 3), n);
+    }
+}

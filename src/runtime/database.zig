@@ -89,6 +89,17 @@ pub const Limits = struct {
     /// Point lookups (mk_get, dict_get, set_contains, read) do not open
     /// cursors and are covered by max_reads instead.
     max_iterators: u64 = 1_000,
+
+    /// Preset for bulk-scan workloads (warm-up reads, exports, index
+    /// builds): `max_reads` effectively unbounded so a class-extent
+    /// stream (`streamInstances`) or a full-table walk is never capped
+    /// by the default 100k read budget. Staged-write caps stay at the
+    /// defaults — bulk WRITES still chunk under `max_staged_objects` /
+    /// `max_staged_bytes` (see `loadChunked`).
+    pub const scan_friendly: Limits = .{
+        .max_reads = std.math.maxInt(u64),
+        .max_duration_ms = 600_000, // 10 min: bulk scans are long
+    };
 };
 
 /// Runtime diagnostic counters (spec.md "Diagnostics — Inspection API").
@@ -145,9 +156,24 @@ pub const FaultPoint = enum {
     after_backend_commit,
 };
 
+/// Durability contract for commits (spec "Durability configuration" —
+/// the configured contract is what INV-06 holds under; choosing NORMAL
+/// here is the explicit recorded decision, not a silent weakening).
+pub const Durability = enum {
+    /// WAL + `synchronous=FULL`: every commit survives power loss
+    /// (the default, and today's behaviour).
+    full,
+    /// WAL + `synchronous=NORMAL`: commits survive a PROCESS crash
+    /// (WAL is consistent); a power loss may lose the most recent
+    /// commits. For embedders whose source data can be replayed
+    /// (index rebuilds, caches), where per-commit fsync dominates.
+    normal,
+};
+
 pub const OpenOptions = struct {
     event_log: EventLogChoice = .default,
     limits: Limits = .{},
+    durability: Durability = .full,
 };
 
 /// Counter identity for auto-increment properties (spec "Metadata and
@@ -273,9 +299,15 @@ pub const Database = struct {
         };
         errdefer allocator.free(self.path);
 
-        // Durability contract: WAL + synchronous=FULL (per-commit WAL sync).
+        // Durability contract: WAL + synchronous=FULL|NORMAL per
+        // OpenOptions.durability (FULL is the default; NORMAL trades
+        // power-loss durability of recent commits for per-commit fsync,
+        // spec "Durability configuration").
         try self.writer.exec("PRAGMA journal_mode=WAL;");
-        try self.writer.exec("PRAGMA synchronous=FULL;");
+        try self.writer.exec(switch (options.durability) {
+            .full => "PRAGMA synchronous=FULL;",
+            .normal => "PRAGMA synchronous=NORMAL;",
+        });
         try self.writer.exec("PRAGMA busy_timeout=5000;");
 
         // Structured event log (best-effort; failure to open disables it).
@@ -1076,6 +1108,70 @@ pub const Database = struct {
     }
 
     /// Convenience: open a session bound to this database.
+    /// Bulk-create helper (embedder fast path): create `count` new
+    /// instances of `T`, chunked so every transaction stays under this
+    /// database's staging limits (`max_staged_objects` /
+    /// `max_staged_bytes`), each chunk its own durable commit. A chunk
+    /// refused with `ResourceLimitExceeded` is halved and retried (down
+    /// to one row). `build` turns (context, index, scratch arena) into a
+    /// row value. Returns the number of rows created.
+    pub fn loadChunked(
+        self: *Database,
+        comptime T: type,
+        arena: std.mem.Allocator,
+        count: usize,
+        context: anytype,
+        comptime build: fn (context: @TypeOf(context), i: usize, scratch: std.mem.Allocator) transaction_mod.Error!T,
+    ) transaction_mod.Error!usize {
+        var created_total: usize = 0;
+        var start: usize = 0;
+        var chunk: usize = @max(1, @min(self.limits.max_staged_objects, 10_000));
+        while (start < count) {
+            const end = @min(start + chunk, count);
+            var chunk_session = self.session();
+            defer chunk_session.deinit();
+            var tx = try chunk_session.begin(.read_write);
+            defer tx.deinit();
+            var i = start;
+            var staged_bytes: usize = 0;
+            var limit_hit = false;
+            while (i < end) : (i += 1) {
+                const value = try build(context, i, tx.arena());
+                _ = tx.create(T, value) catch |e| switch (e) {
+                    error.ResourceLimitExceeded => {
+                        limit_hit = true;
+                        break;
+                    },
+                    else => return e,
+                };
+                staged_bytes += 1;
+            }
+            if (limit_hit and i > start) {
+                // Partial chunk staged: commit what fits, then shrink the
+                // window for the rest.
+                _ = try tx.commit();
+                created_total += i - start;
+                start = i;
+                chunk = @max(1, chunk / 2);
+                continue;
+            }
+            if (limit_hit) {
+                // A single row overflows the budget: the limits make bulk
+                // load impossible; surface it.
+                return error.ResourceLimitExceeded;
+            }
+            switch (try tx.commit()) {
+                .committed => {
+                    created_total += end - start;
+                    start = end;
+                },
+                .conflict => return error.StorageError, // fresh bulk rows cannot conflict (empty read set); impossible
+            }
+            _ = arena;
+        }
+        return created_total;
+    }
+
     pub fn session(self: *Database) Session {
         return .{ .db = self, .arena_state = std.heap.ArenaAllocator.init(self.allocator) };
     }

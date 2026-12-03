@@ -68,6 +68,11 @@ pub const Transaction = struct {
     /// "not read". INV-16: every authoritative read lands here.
     read_set: std.AutoHashMapUnmanaged(u64, u64) = .empty,
 
+    /// Open payload streams (streamInstances). An abandoned stream holds
+    /// a prepared statement on `read_conn` — tracked here so deinit can
+    /// finalize it (an unfinished stream must never leak).
+    open_streams: std.ArrayList(?*PayloadStream) = .empty,
+
     created: std.AutoHashMapUnmanaged(u64, StagedObject) = .empty,
     updated: std.AutoHashMapUnmanaged(u64, StagedObject) = .empty,
     deleted: std.AutoHashMapUnmanaged(u64, void) = .empty,
@@ -229,6 +234,15 @@ pub const Transaction = struct {
     /// Release all transaction resources. Must be called exactly once.
     pub fn deinit(self: *Transaction) void {
         self.abort();
+        // Abandoned payload streams: finalize their statements before the
+        // read connection is torn down by the session (abort above does
+        // not touch per-stream statements).
+        for (self.open_streams.items) |s| {
+            const stream = s orelse continue; // slot already deinit'd
+            stream.slot_ptr = null;
+            stream.deinit();
+        }
+        self.open_streams.deinit(self.arena());
         self.read_set.deinit(self.arena());
         self.created.deinit(self.arena());
         self.updated.deinit(self.arena());
@@ -3086,6 +3100,120 @@ pub const Transaction = struct {
         }
         return r;
     }
+
+    pub fn streamInstances(self: *Transaction, comptime T: type) Error!PayloadStream {
+        try self.requireActive();
+        const def = comptime schema.classDefOf(T);
+        const serials = try self.allInstancesRaw(def.class_id, self.arena());
+        const conn = self.read_conn.?;
+        // One statement, re-bound per committed row.
+        const stmt = try conn.prepare(
+            "SELECT edition, payload FROM objects WHERE serial = ?;",
+        );
+        // Track the stream so an ABANDONED one (never drained, never
+        // deinit'd) still gets its statement finalized at deinit/abort.
+        // The tracker owns a heap copy; the caller's copy shares the
+        // statement and clears the tracker slot on its own deinit.
+        const tracked = try self.arena().create(PayloadStream);
+        tracked.* = .{
+            .tx = self,
+            .serials = serials,
+            .i = 0,
+            .stmt = stmt,
+            .done = false,
+            .slot_ptr = null,
+        };
+        try self.open_streams.append(self.arena(), tracked);
+        tracked.slot_ptr = &self.open_streams.items[self.open_streams.items.len - 1];
+        return tracked.*;
+    }
+
+    pub const PayloadStream = struct {
+        tx: *Transaction,
+        serials: []const u64,
+        i: usize,
+        stmt: sqlite.Stmt,
+        /// Set once `next()` has returned null (statement finalized).
+        done: bool,
+        /// When the stream was created through `streamInstances` (i.e. the
+        /// transaction tracks it), this points at the open_streams slot so
+        /// the tracker entry can be cleared. Stack-created streams leave it
+        /// null; `Transaction.deinit` finalizes abandoned streams via the
+        /// tracker regardless.
+        slot_ptr: ?*?*PayloadStream,
+
+        pub const Entry = struct {
+            serial: u64,
+            /// Transaction-arena bytes; valid until the transaction ends.
+            payload: []const u8,
+        };
+
+        /// Release the statement early. Idempotent; also called by the
+        /// final `next()`, and by `Transaction.deinit` for abandoned
+        /// streams (an unfinished stream must never leak a statement).
+        pub fn deinit(self: *PayloadStream) void {
+            if (!self.done) {
+                self.stmt.finalize();
+                self.done = true;
+            }
+            if (self.slot_ptr) |sp| {
+                sp.* = null; // tracker slot cleared: tx.deinit skips
+                // null slots (a spent stream is already finalized)
+                self.slot_ptr = null;
+            }
+        }
+
+        /// Advance to the next live instance. Returns null at the end of
+        /// the extent (finalizes the statement; the stream is then spent).
+        pub fn next(self: *PayloadStream) Error!?Entry {
+            if (self.done) return null;
+            errdefer self.deinit();
+            while (self.i < self.serials.len) {
+                const serial = self.serials[self.i];
+                self.i += 1;
+                const a = self.tx.arena();
+
+                // Overlay first: staged create/update wins over the
+                // committed row (read-your-writes). The recorded edition
+                // is the staged base_edition — 0 for fresh creates, i.e.
+                // the same absence-dependency semantics `resolve` uses.
+                if (self.tx.created.get(serial)) |staged| {
+                    try self.tx.read_set.put(a, serial, staged.base_edition);
+                    try self.chargeRead();
+                    return .{ .serial = serial, .payload = staged.payload };
+                }
+                if (self.tx.updated.get(serial)) |staged| {
+                    try self.tx.read_set.put(a, serial, staged.base_edition);
+                    try self.chargeRead();
+                    return .{ .serial = serial, .payload = staged.payload };
+                }
+
+                // Committed row: one re-bind + step (edition + payload in
+                // the same statement — no per-object re-prepare).
+                self.stmt.reset();
+                try self.stmt.bindInt(1, @intCast(serial));
+                if (try self.stmt.step() != .row) continue; // vanished from the snapshot: skip
+                const edition: u64 = @intCast(@max(self.stmt.columnInt(0), 0));
+                try self.tx.read_set.put(a, serial, edition);
+                try self.chargeRead();
+                return .{ .serial = serial, .payload = try a.dupe(u8, self.stmt.columnBlob(1)) };
+            }
+            self.deinit();
+            return null;
+        }
+
+        /// Shared post-read accounting: object-read counter + max_reads
+        /// (ERROR, never truncation — resolve()'s charge check, same
+        /// arithmetic and same event-log line).
+        fn chargeRead(self: *PayloadStream) Error!void {
+            self.tx.db.diag.object_reads += 1;
+            if (self.tx.read_set.count() > self.tx.limits.max_reads) {
+                self.tx.db.event_log.log("resource_limit", "limit=reads count={d} max={d}", .{ self.tx.read_set.count(), self.tx.limits.max_reads });
+                return error.ResourceLimitExceeded;
+            }
+        }
+    };
+
 };
 
 /// Field type of `T.field_sel` after normalizing the selector.

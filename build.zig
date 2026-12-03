@@ -159,6 +159,27 @@ pub fn build(b: *std.Build) void {
     const dungeon_wire_tests = b.addTest(.{ .root_module = dungeon_wire_test_mod });
     const run_dungeon_wire_tests = b.addRunArtifact(dungeon_wire_tests);
 
+    // Bulk scan/load tests (tests/bulk_scan_test.zig) — loadChunked +
+    // Limits.scan_friendly + streamInstances together.
+    const lc_test_mod = b.createModule(.{
+        .root_source_file = b.path("tests/bulk_scan_test.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{.{ .name = "zom", .module = mod }},
+    });
+    const lc_tests = b.addTest(.{ .root_module = lc_test_mod });
+    const run_lc_tests = b.addRunArtifact(lc_tests);
+
+    // Durability configuration tests (tests/durability_test.zig).
+    const durability_test_mod = b.createModule(.{
+        .root_source_file = b.path("tests/durability_test.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{.{ .name = "zom", .module = mod }},
+    });
+    const durability_tests = b.addTest(.{ .root_module = durability_test_mod });
+    const run_durability_tests = b.addRunArtifact(durability_tests);
+
     // Garage example tests (examples/garage/garage_test.zig) — the
     // inheritance + remote-wire showcase.
     const garage_test_mod = b.createModule(.{
@@ -286,6 +307,8 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_clinic_tests.step);
     test_step.dependOn(&run_dungeon_tests.step);
     test_step.dependOn(&run_dungeon_wire_tests.step);
+    test_step.dependOn(&run_durability_tests.step);
+    test_step.dependOn(&run_lc_tests.step);
     test_step.dependOn(&run_garage_tests.step);
     test_step.dependOn(&run_pager_tests.step);
     test_step.dependOn(&run_watch_tests.step);
