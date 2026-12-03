@@ -2481,3 +2481,54 @@ Verdict: both flakes dismissed as (a) fixed by the money_buf race
 elimination and (b) load-artifact of the pi during parallel suite
 runs. Keep the canaries; if the ghost recurs, capture binary + seed
 immediately (zig prints the seed on failure).
+
+## 2026-12-03 — zom_improvements.md items 1–3 (Hermes, ad-hoc)
+
+Luke's doc proposed embedding-workload improvements from the
+zig-vectorutils measurements. Items 1–3 implemented; item 4 (Windows
+entropy) was already merged (see the fix/windows-entropy merge + the
+BCryptGenRandom guard).
+
+1. streamInstances — bulk payload stream over a class extent:
+   one prepared statement re-bound per serial (edition + payload in
+   one step; no per-object re-prepare), read-your-writes via the
+   overlay (staged create/update payloads win), staged deletes
+   excluded, serial order, per-row edition dependencies in the read
+   set (a concurrent update/delete of a streamed row conflicts —
+   same semantics as tx.get), max_reads exceeded is an ERROR
+   (ResourceLimitExceeded), never silent truncation. Abandoned
+   streams tracked in tx.open_streams; deinit/tx-deinit finalize the
+   statement (leak-checked by test).
+
+2. Durability enum in OpenOptions (.full default | .normal
+   synchronous=NORMAL) — the spec's "Durability configuration"
+   section explicitly contemplates NORMAL; INV-06 is contract-relative
+   so this is the recorded decision the spec asks for, not a silent
+   weakening. Event log remains un-fsync'd stdio append (status quo);
+   documented. Durability tests: NORMAL commit survives close/reopen,
+   NORMAL-committed rows visible under a FULL reopen, FULL remains
+   the default.
+
+3. Limits.scan_friendly preset (max_reads effectively unbounded,
+   10-min duration) + Database.loadChunked (chunked batch-create under
+   the staging caps; halve-and-retry on ResourceLimitExceeded) +
+   zom.coll exported from root (max_key_len et al. reachable).
+   Probe test pins 500-row loadChunked → streamInstances round trip.
+
+Not proposed (doc agrees): ANN index stays OUT of the runtime; the
+exact in-memory index + a future search layer on top remains the
+boundary.
+
+Not done here: the doc's perf acceptance bars (60 ms/20k×768) were
+measured on M1 Pro embedder hardware; this pass delivers the API +
+correctness + the one-statement scan. The benchmark belongs in
+bench/ on the target hardware.
+
+Coordination note: the improvement cycle ran CONCURRENTLY with this
+work and probed loadChunked from its own side (tests/_probe_lc_test).
+The probe was adopted into the suite (registered in build.zig) and
+the cycle left a build.zig reference to it — keep both.
+
+Next cycle: seq_append/seq_entries wire ops (protocol v12); the
+dictPut upsert-vs-conflict spec decision; the perf benchmark on
+target hardware if the acceptance numbers matter.
