@@ -905,6 +905,10 @@ pub const Database = struct {
         changed_serials: []u64, // alloc-owned
         deleted_serials: []u64,
         changed_collections: []u64,
+        /// Class ids whose extent changed (spec "Change stream":
+        /// changed_extent_ids). Batches written before the column existed
+        /// read as empty.
+        changed_extents: []u64,
         roots_changed: bool,
     };
 
@@ -917,7 +921,7 @@ pub const Database = struct {
         errdefer out.deinit(alloc);
 
         var stmt = try self.writer.prepare(
-            "SELECT sequence, incarnation, schema_epoch, changed_serials, deleted_serials, changed_collections, roots_changed FROM change_batches WHERE sequence > ? ORDER BY sequence LIMIT ?;",
+            "SELECT sequence, incarnation, schema_epoch, changed_serials, deleted_serials, changed_collections, roots_changed, changed_extents FROM change_batches WHERE sequence > ? ORDER BY sequence LIMIT ?;",
         );
         defer stmt.finalize();
         try stmt.bindInt(1, @intCast(since));
@@ -931,6 +935,7 @@ pub const Database = struct {
                 .deleted_serials = try decodeSerials(alloc, stmt.columnBlob(4)),
                 .changed_collections = try decodeSerials(alloc, stmt.columnBlob(5)),
                 .roots_changed = stmt.columnInt(6) != 0,
+                .changed_extents = try decodeSerials(alloc, stmt.columnBlob(7)),
             });
         }
         return out.toOwnedSlice(alloc);

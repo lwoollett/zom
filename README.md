@@ -334,7 +334,7 @@ const result = try tx.read(serial);                   // + readBatch with editio
 try tx.commit(.{ .client_id = id, .request_id = rid, .request_seq = seq });
 ```
 
-- Token-authenticated TCP, protocol version 12 (wire handshake gates
+- Token-authenticated TCP, protocol version 13 (wire handshake gates
   compatibility, not the zom version string). v10 put the dynamic
   MEMBERSHIP ops on the wire (spec "Dynamic properties"):
   `tx.dynamicMemberAdd/Remove(serial, property_id, member)` stage the
@@ -356,6 +356,13 @@ try tx.commit(.{ .client_id = id, .request_id = rid, .request_seq = seq });
   the FINAL merged order (committed + staged, read-your-writes). Until
   v12 only the S4.4 in-place ops (set_at/swap) crossed the wire — a
   remote client could not grow a sequence or read its order at all.
+  v13 closes a spec-MUST gap in the change stream: every durable
+  change batch now carries `changed_extent_ids` (spec "Distributed
+  coherency — Change stream") — the class ids whose extent version
+  tokens the commit bumped (instance class AND every walked ancestor).
+  `client.getChanges(since)` returns the raw replay (arena-owned); the
+  field is advisory for cache purposes (an extent change alone never
+  invalidates cached payloads — editions gate those).
 - The client caches reads and validates them by edition certificate
   inside the server's transaction snapshot — stale caches never serve
   authoritative values. Every read (`read`, `readBatch`) carries the

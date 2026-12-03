@@ -124,6 +124,14 @@ pub const Transaction = struct {
     // so concurrent membership changes conflict.
     class_read_set: std.AutoHashMapUnmanaged(u64, u64) = .empty,
 
+    /// Class ids whose EXTENT changed in this transaction (subclass +
+    /// every walked ancestor, exactly the ids `bumpClassExtentVersions`
+    /// bumped). Recorded into the durable change batch as
+    /// `changed_extent_ids` (spec "Distributed coherency — Change
+    /// stream") so remote consumers see membership-changing commits
+    /// without re-deriving class ids from payloads. Arena-owned.
+    changed_extents: std.AutoHashMapUnmanaged(u64, void) = .empty,
+
     // Fine-grained collection deps (P3 "finer-grained collection conflict
     // tracking"): "coll-LE ++ canonical-key bytes" -> expected member
     // serial (0 = absent). Point reads validate exactly the entry read;

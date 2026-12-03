@@ -24,6 +24,11 @@ pub const ChangeBatch = struct {
     changed_serials: []u64,
     deleted_serials: []u64,
     changed_collections: []u64,
+    /// Class ids whose extent changed (protocol v13). Advisory for cache
+    /// purposes: an extent change alone does not invalidate cached
+    /// payloads (editions gate those); it tells consumers WHICH classes
+    /// gained/lost members.
+    changed_extents: []u64,
     roots_changed: bool,
 };
 
@@ -1282,6 +1287,14 @@ pub const Client = struct {
     /// (see client_changes.zig).
     pub fn refreshChanges(self: *Client) !void {
         return changes_mod.refreshChanges(self);
+    }
+
+    /// Raw replay WITHOUT cache bookkeeping (protocol v13 consumer face):
+    /// ordered batches after `since`, arenas owned. Distinct from
+    /// `refreshChanges` (which also prunes the cache) and `pollChanges`
+    /// (which blocks server-side): this is the explicit read.
+    pub fn getChanges(self: *Client, since: u64) !ChangeBatchList {
+        return changes_mod.getChanges(self, since);
     }
 
     /// Peek at the LOCAL cache without contacting the authority (spec
