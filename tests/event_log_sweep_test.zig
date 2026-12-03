@@ -33,6 +33,8 @@
 //!                  (owner_dead / replaced / displaced),
 //!                  collection_already_owned, owned_attach_missing,
 //!                  schema_migrate_collections_owner
+//!   reachability:  reachability_scan (the spec "Garbage collection"
+//!                  future-tool; tests/reachability_test.zig)
 
 const std = @import("std");
 const zom = @import("zom");

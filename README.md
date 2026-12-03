@@ -410,6 +410,11 @@ try tx.commit(.{ .client_id = id, .request_id = rid, .request_seq = seq });
   derived state against authoritative payloads in **both** directions
   (every stored derived row is reproducible, and every payload's implied
   derived rows exist), including dynamic references.
+- **Reachability analysis** — `db.analyzeReachability(alloc, opts)`
+  walks the navigation graph from named roots + frozen objects
+  (cascade ownership, collection membership, owned-collection slots,
+  restrict references) and reports unreachable-object candidates.
+  Read-only, event-logged; deletion stays your policy decision.
 - **Inspection** — `db.inspect()` reports incarnation, commit sequence,
   schema epoch, serial watermarks, and row counts; `db.backupTo(path)`
   takes a backup.

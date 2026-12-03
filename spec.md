@@ -1349,6 +1349,23 @@ P1 MUST NOT automatically delete persistent objects simply because no persistent
 
 A future reachability tool MAY identify candidates, but deletion remains a separate policy decision.
 
+> [Implemented (spec v0.2 reconciliation)] The reachability tool exists:
+> `Database.analyzeReachability()` (embedded diagnostics, the certifier's
+> contract — writer connection under the db mutex, read-only, every scan
+> event-logged as `reachability_scan`). It computes the application
+> navigation graph from named roots + frozen objects over cascade
+> ownership (owner → child), collection membership (collection →
+> member), owned-collection payload slots (owner → collection), and
+> RESTRICT references (referrer → target: deleting the target is
+> rejected while the referrer lives, so a live referrer keeps its target
+> off the candidate list; nullify lends no liveness). The report
+> partitions candidates into unreachable objects, owned collections
+> dying with unreachable owners, and detached owned collections (a
+> payload slot cleared without the collection dying — certifier-visible
+> corruption). Nothing is ever deleted; `Options.extra_root_class_ids`
+> lets an application extend the seed set with base-typed extents
+> (subclasses included). Deletion remains a separate policy decision.
+
 ## Cache design
 
 ### Cache layers
