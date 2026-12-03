@@ -95,6 +95,53 @@ Next cycle:
   `deleteCandidates` console command in an example) would demo the
   "separate policy decision" half; not required by spec.
 
+### 2026-12-03 — cycle addendum: the orphaned WIP autopsy (supplements the items 1-3 entry below)
+
+The ad-hoc entry at the bottom of this file records WHAT landed
+(zom_improvements.md items 1-3). This cycle's contribution is HOW the
+work was recovered: the tree carried ~100 uncommitted, NEVER-COMPILED
+lines from a killed session — `streamInstances` appended BELOW
+transaction.zig's closing `};` (so `tx.streamInstances` did not even
+resolve), database.zig helpers never analyzed, build.zig referencing a
+tests/durability_test.zig that did not exist. Rather than revert, the
+cycle finished it and pinned it. What the raw WIP got wrong:
+
+- `stmt` stored as `*sqlite.Stmt` (prepare returns a VALUE — first real
+  use would not compile); the declared position outside the struct.
+- `max_reads` exceeded silently returned null (silent truncation —
+  every other charged face errors); every other error path also
+  swallowed into `return null`, making a partial stream
+  indistinguishable from an exhausted one.
+- An abandoned stream leaked its prepared statement (no owner, no
+  finalize) — fixed with the open_streams tracker + tx-deinit close.
+- database.zig: `var sess` shadowed the `session` decl (compile error
+  on first use); `Error!usize` used the Database-level error set which
+  lacks TransactionClosed/WriteToReadOnly (loadChunked now returns
+  `transaction_mod.Error`); the impossible `.conflict` arm returned an
+  error outside the set.
+- Tests this cycle added on top of the adopted work: the
+  edition_mismatch conflict pin (a concurrent update of a streamed row
+  conflicts the scanner), staged-delete exclusion and staged-update-
+  wins assertions, leak-checked early/abandoned stream deinit, the
+  max_reads=2 ERROR pin, and the 500-row loadChunked → streamInstances
+  round trip.
+
+Learned (new this cycle):
+- **Uncompiled WIP is worse than no WIP**: most bug classes above were
+  mechanical (die at first compile) but the silent-truncation limit and
+  the abandoned-statement leak were SEMANTIC and only testable.
+  Finish-or-revert beats leaving it; Zig's lazy analysis hides
+  everything with no caller.
+- `zig build test -Dtest-filter=X` with a filter matching NO test
+  prints NOTHING (empty output, exit 0) — grep for "steps succeeded"
+  to tell "ran and passed" from "did not run".
+- ArrayList(?*T) + slot_ptr back-pointer: the tracker owns the heap
+  copy, the caller's by-value copy clears the slot on deinit — the
+  arena free at deinit makes dangling slot pointers harmless.
+- A cycle that starts on a dirty tree should re-check `git log` right
+  before committing: the finishing commits landed from Luke's ad-hoc
+  session mid-cycle (4e95961 + 40b3f31) — verify, don't double-commit.
+
 ## Cycle log
 
 ### 2026-10-28 — baseline (Hermes setup cycle, not an agent cycle)
