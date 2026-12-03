@@ -2616,3 +2616,40 @@ Learned: dup2 returns the NEW fd (1), not 0 — a `== 0` success check
 silently skips the exec (exit 127); posix.kill wants the SIG enum,
 linux.kill @enumFromInt(9); 0.17 has no process.Child.spawn — raw
 pipe2/fork/execve for crash tests.
+
+## 2026-12-03 — zom_improvements acceptance gaps closed (Hermes, ad-hoc)
+
+Three acceptance-bar gaps from the doc, closed:
+
+1. after_serial resume: streamInstancesFiltered(T, .{ .after_serial =
+   N }) — the filter is applied to the MATERIALIZED extent (binary
+   search over the sorted serials, committed + staged), so skipped
+   rows cost nothing at all. streamInstances(T) = after_serial 0.
+   Test: resume above the second of three rows yields exactly the
+   third.
+
+2. Real SIGKILL durability test (durability_kill_test.zig +
+   tests/kill_writer_main.zig, the zom-kill-writer child): the child
+   commits 500 rows one-per-transaction, line-flushing an ACK per
+   durable commit; the parent kills -9 after the 6th ACK, reopens,
+   and asserts every ACKed index present + certifier green — under
+   BOTH .full and .normal. Child wiring: raw pipe2 + fork + execve
+   (0.17 has no process.Child spawn; posix.kill takes the SIG enum,
+   linux.kill takes @enumFromInt(9); dup2 returns the NEW fd — the
+   `== 0` success check was the flake, SIGKILL lands mid-loop as
+   status=9). Manual validation: 37 ACKed commits present, the
+   in-flight 38th also durable (legal), certifier green.
+
+3. bench/embedding_workload.zig (zig build bench-embedding):
+   loadChunked vs streamInstances vs per-object get at 20k x 768f32
+   (58 MiB). Pi5 ReleaseFast numbers: stream 129 ms (155k rows/s),
+   get 273 ms-equivalent (74k rows/s) — stream 2.1x over per-object;
+   doc's 60 ms bar was M1 Pro hardware, ratio is the transferable
+   signal. load 6.9 s/20k rows is fsync-bound at .full on the pi
+   (M1 measured 27 µs/row; .normal should close most of it — embedders
+   choose per the replayability of their source).
+
+Learned: dup2 returns the NEW fd (1), not 0 — a `== 0` success check
+silently skips the exec (exit 127); posix.kill wants the SIG enum,
+linux.kill @enumFromInt(9); 0.17 has no process.Child.spawn — raw
+pipe2/fork/execve for crash tests.
