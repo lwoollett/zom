@@ -57,7 +57,14 @@ const std = @import("std");
 /// via collectionDelta), seq_entries reads the FINAL merged order
 /// (committed + staged, read-your-writes) with the same coarse
 /// revision dependency tx.seqCount records.
-pub const protocol_version: u32 = 12;
+/// v13: the durable change batch carries `changed_extent_ids` (spec
+/// "Distributed coherency — Change stream": a MUST field zom never
+/// wrote). get_changes/poll_changes append one more serial list per
+/// batch; the client prunes nothing from it (an extent change alone
+/// does not invalidate cached PAYLOADS — editions still gate those)
+/// but remote consumers can now see WHICH classes gained/lost members,
+/// including subclass walks, without decoding payloads.
+pub const protocol_version: u32 = 13;
 pub const max_frame_len: u32 = 1 << 20;
 
 pub const Op = enum(u16) {

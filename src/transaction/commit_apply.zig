@@ -480,6 +480,9 @@ pub fn bumpClassExtentVersions(tx: *Transaction, new_seq: u64) Error!void {
             try bump.bindInt(1, @intCast(class_id));
             try bump.bindInt(2, @intCast(new_seq));
             _ = try bump.step();
+            // Same id set into the durable change batch (changed_extents
+            // shares the arena with everything else staged here).
+            try tx.changed_extents.put(a, class_id, {});
             tx.db.event_log.log("class_extent_bump", "class={d} version={d}", .{ class_id, new_seq });
             // Roots store parent id 0 in the registry; stop there.
             const parent = tx.db.registry.parentClassIdOf(class_id) orelse break;
@@ -826,6 +829,7 @@ pub fn writeChangeBatch(tx: *Transaction, conn: sqlite.Conn, new_seq: u64) Error
     var changed: std.ArrayList(u8) = .empty;
     var deleted: std.ArrayList(u8) = .empty;
     var collections: std.ArrayList(u8) = .empty;
+    var extents: std.ArrayList(u8) = .empty;
 
     var b8: [8]u8 = undefined;
     var it = tx.created.iterator();
@@ -859,9 +863,20 @@ pub fn writeChangeBatch(tx: *Transaction, conn: sqlite.Conn, new_seq: u64) Error
         std.mem.writeInt(u64, &b8, e.key_ptr.*, .little);
         try collections.appendSlice(a, &b8);
     }
+    // changed_extent_ids (spec "Distributed coherency — Change stream"):
+    // the class ids whose extent version tokens this commit bumped,
+    // recorded with the batch so change-stream consumers see
+    // membership-changing commits without re-deriving class ids from
+    // payloads. Written even for previously-created (pre-column)
+    // databases as an empty list.
+    var it7 = tx.changed_extents.iterator();
+    while (it7.next()) |e| {
+        std.mem.writeInt(u64, &b8, e.key_ptr.*, .little);
+        try extents.appendSlice(a, &b8);
+    }
 
     var stmt = try tx.db.prepareCached(
-        "INSERT INTO change_batches(sequence, incarnation, schema_epoch, changed_serials, deleted_serials, changed_collections, roots_changed) VALUES(?, ?, ?, ?, ?, ?, ?);",
+        "INSERT INTO change_batches(sequence, incarnation, schema_epoch, changed_serials, deleted_serials, changed_collections, roots_changed, changed_extents) VALUES(?, ?, ?, ?, ?, ?, ?, ?);",
     );
     defer stmt.reset();
     try stmt.bindInt(1, @intCast(new_seq));
@@ -871,6 +886,7 @@ pub fn writeChangeBatch(tx: *Transaction, conn: sqlite.Conn, new_seq: u64) Error
     try stmt.bindBlob(5, deleted.items);
     try stmt.bindBlob(6, collections.items);
     try stmt.bindInt(7, if (tx.root_writes.items.len > 0) 1 else 0);
+    try stmt.bindBlob(8, extents.items);
     _ = try stmt.step();
 }
 

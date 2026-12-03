@@ -2725,3 +2725,47 @@ Learned: dup2 returns the NEW fd (1), not 0 — a `== 0` success check
 silently skips the exec (exit 127); posix.kill wants the SIG enum,
 linux.kill @enumFromInt(9); 0.17 has no process.Child.spawn — raw
 pipe2/fork/execve for crash tests.
+
+### 2026-12-03 — cycle: protocol v13 — changed_extent_ids closes the Change-stream MUST (commit pending)
+
+Found by re-reading spec "Distributed coherency — Change stream" (a
+MUST list): every durable change batch must contain
+`changed_extent_ids`, and zom never wrote it — `change_batches` carried
+changed/deleted serials + collection ids only, while the extent version
+tokens (`class_instance_versions`, bumped by every membership-changing
+commit) stayed server-internal. A remote consumer literally could not
+see WHICH classes gained/lost members without decoding payloads.
+
+Done:
+- Storage: `change_batches.changed_extents BLOB` (fresh DDL + a
+  pragma_table_info ALTER migration; backfill = empty list, documented
+  as "no extent delta", NOT "all extents unchanged").
+- Commit: `tx.changed_extents` collected inside
+  `bumpClassExtentVersions` — the SAME id walk (instance class + every
+  ancestor), so the batch and the conflict tokens can never disagree.
+  `writeChangeBatch` writes the fifth blob.
+- Wire: protocol v13; get_changes/poll_changes append one more serial
+  list per batch; client `ChangeBatch.changed_extents` + a public
+  `client.getChanges(since)` (raw replay without cache bookkeeping —
+  refreshChanges prunes, pollChanges blocks, this just reads).
+- Tests (remote_test.zig): create → batch carries the class id
+  (embedded AND wire round trip); update-only → empty extent list
+  while changed_serials stays 1; delete → extent id present.
+
+Learned:
+- `zig build test 2>&1 | tail` LIES about exit code ($? is tail's).
+  Redirect to a file and echo $? there. (Cost one false-green scare.)
+- ChangeBatchList.deinit must take the CLIENT arena
+  (`c.arena_state.allocator()`), not the caller's — items are
+  arena-owned; freeing with testing.allocator = invalid-free panic.
+- The extent-id capture had to live INSIDE bumpClassExtentVersions'
+  ancestor walk, not re-derived in writeChangeBatch — two walks would
+  drift (AGENTS rule 4 discipline: compute-from-authority once).
+
+Next cycle:
+- The changed_extents list is WRITTEN but has no CONSUMER: a client
+  could invalidate extent-derived UI state from it (examples/pager
+  could show it); or the generative tester could assert batch-extents
+  == bumpClassExtentVersions' walk for random commits.
+- The dictPut upsert-vs-conflict spec decision still stands.
+- Two-client concurrent move conflict test still untested.

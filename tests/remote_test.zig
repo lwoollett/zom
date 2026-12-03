@@ -682,6 +682,7 @@ test "T-23: crash after durability but before invalidation — change delivery r
                 std.testing.allocator.free(b.changed_serials);
                 std.testing.allocator.free(b.deleted_serials);
                 std.testing.allocator.free(b.changed_collections);
+                std.testing.allocator.free(b.changed_extents);
             }
             std.testing.allocator.free(batches);
         }
@@ -1852,4 +1853,109 @@ test "cache hints: invalidation ignores hints — a changed pinned object is pru
         try std.testing.expect(r.edition > pinned_edition);
         _ = try rtx.commit(null);
     }
+}
+
+// ---------------------------------------------------------------------------
+// Change-stream extent ids (spec "Distributed coherency — Change stream"):
+// every durable change batch records changed_extent_ids — the class ids
+// whose extent version tokens the commit bumped (the instance class AND
+// every walked ancestor, exactly the ids validateClassReadSet conflicts
+// against). Protocol v13 carries the list to remote consumers.
+// ---------------------------------------------------------------------------
+
+test "change stream: membership-changing commit records changed_extent_ids incl. ancestors" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a_alloc = arena_state.allocator();
+
+    var env = try Env.init();
+    defer env.deinit();
+    const c = try env.client();
+    defer c.close();
+
+    const pre_seq = env.db.commit_seq;
+    {
+        const tx = try c.begin(.read_write);
+        _ = try tx.create(class_id, layout, try encodeCustomer(a_alloc, "Alice", 1));
+        _ = try tx.create(class_id, layout, try encodeCustomer(a_alloc, "Bob", 2));
+        _ = try expectCommittedSeq(try tx.commit(null));
+    }
+
+    // Embedded face: the durable batch carries the extent ids.
+    const batches = try env.db.getChanges(a_alloc, pre_seq, 256);
+    defer a_alloc.free(batches);
+    try std.testing.expectEqual(@as(usize, 1), batches.len);
+    try std.testing.expectEqual(@as(usize, 1), batches[0].changed_extents.len);
+    try std.testing.expectEqual(@as(u64, class_id), batches[0].changed_extents[0]);
+
+    // Wire face: the same list survives the round trip.
+    const replayed = try c.getChanges(pre_seq);
+    defer replayed.deinit(c.arena_state.allocator());
+    try std.testing.expectEqual(@as(usize, 1), replayed.items.len);
+    try std.testing.expectEqual(@as(usize, 1), replayed.items[0].changed_extents.len);
+    try std.testing.expectEqual(@as(u64, class_id), replayed.items[0].changed_extents[0]);
+}
+
+test "change stream: update-only commit records NO extent ids" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a_alloc = arena_state.allocator();
+
+    var env = try Env.init();
+    defer env.deinit();
+    const c = try env.client();
+    defer c.close();
+
+    var serial: u64 = 0;
+    {
+        const tx = try c.begin(.read_write);
+        serial = (try tx.create(class_id, layout, try encodeCustomer(a_alloc, "v1", 1))).serial;
+        _ = try expectCommittedSeq(try tx.commit(null));
+    }
+    const pre_seq = env.db.commit_seq;
+    {
+        const tx = try c.begin(.read_write);
+        _ = try tx.read(serial);
+        try tx.update(serial, class_id, layout, try encodeCustomer(a_alloc, "v2", 2));
+        _ = try expectCommittedSeq(try tx.commit(null));
+    }
+
+    const batches = try c.getChanges(pre_seq);
+    defer batches.deinit(c.arena_state.allocator());
+    try std.testing.expectEqual(@as(usize, 1), batches.items.len);
+    // Editions moved, but no instance was created or deleted: the extent
+    // delta is empty (a cache must not treat this as a membership change).
+    try std.testing.expectEqual(@as(usize, 0), batches.items[0].changed_extents.len);
+    try std.testing.expectEqual(@as(usize, 1), batches.items[0].changed_serials.len);
+}
+
+test "change stream: delete records the extent id; no-extent commits write an empty list" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a_alloc = arena_state.allocator();
+
+    var env = try Env.init();
+    defer env.deinit();
+    const c = try env.client();
+    defer c.close();
+
+    var serial: u64 = 0;
+    {
+        const tx = try c.begin(.read_write);
+        serial = (try tx.create(class_id, layout, try encodeCustomer(a_alloc, "Doomed", 1))).serial;
+        _ = try expectCommittedSeq(try tx.commit(null));
+    }
+    const pre_seq = env.db.commit_seq;
+    {
+        const tx = try c.begin(.read_write);
+        try tx.delete(serial);
+        _ = try expectCommittedSeq(try tx.commit(null));
+    }
+
+    const batches = try c.getChanges(pre_seq);
+    defer batches.deinit(c.arena_state.allocator());
+    try std.testing.expectEqual(@as(usize, 1), batches.items.len);
+    try std.testing.expectEqual(@as(usize, 1), batches.items[0].changed_extents.len);
+    try std.testing.expectEqual(@as(u64, class_id), batches.items[0].changed_extents[0]);
+    try std.testing.expectEqual(@as(usize, 1), batches.items[0].deleted_serials.len);
 }

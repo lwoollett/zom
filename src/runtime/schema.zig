@@ -175,7 +175,8 @@ const schema_ddl = [_]Ddl{
     \\  changed_serials BLOB NOT NULL,
     \\  deleted_serials BLOB NOT NULL,
     \\  changed_collections BLOB NOT NULL,
-    \\  roots_changed INTEGER NOT NULL
+    \\  roots_changed INTEGER NOT NULL,
+    \\  changed_extents BLOB NOT NULL DEFAULT x''
     \\)
     },
     .{ .kind = .table, .name = "auto_id_counters", .body =
@@ -289,6 +290,7 @@ pub fn initOrRecover(db: *Database) Error!void {
     try db.writer.exec(recovery_schema_sql);
     try migrateOutcomesRequestSeq(db);
     try migrateCollectionsOwner(db);
+    try migrateChangeBatchExtents(db);
     if (try metaU64(db, "root_revision") == null) {
         const root_rev_zero = le64(0);
         try putMetaRaw(db, "root_revision", &root_rev_zero);
@@ -369,6 +371,24 @@ pub fn migrateCollectionsOwner(db: *Database) Error!void {
     try db.writer.exec("ALTER TABLE collections ADD COLUMN owner_property_id INTEGER NOT NULL DEFAULT 0;");
     try db.writer.exec("CREATE INDEX IF NOT EXISTS collections_owner ON collections(owner_serial);");
     db.event_log.logPlain("schema_migrate_collections_owner");
+}
+
+/// Add `changed_extents` to change_batches for databases created before
+/// the change stream carried class-extent ids (spec "Change stream":
+/// changed_extent_ids). Existing rows backfill with an empty list —
+/// batches written before this migration genuinely carried no extent
+/// information, and a consumer must treat that as "no extent delta",
+/// not "all extents unchanged".
+pub fn migrateChangeBatchExtents(db: *Database) Error!void {
+    var check = try db.writer.prepare(
+        "SELECT count(*) FROM pragma_table_info('change_batches') WHERE name = 'changed_extents';",
+    );
+    defer check.finalize();
+    const step = try check.step();
+    std.debug.assert(step == .row);
+    if (check.columnInt(0) != 0) return;
+    try db.writer.exec("ALTER TABLE change_batches ADD COLUMN changed_extents BLOB NOT NULL DEFAULT x'';");
+    db.event_log.logPlain("schema_migrate_change_batch_extents");
 }
 
 pub fn le64(v: u64) [8]u8 {

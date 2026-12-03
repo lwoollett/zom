@@ -127,6 +127,7 @@ pub fn pollChanges(cl: *Client, timeout_ms: u32) !ChangeBatchList {
         const changed = try decodeSerialsOwned(a, &dec);
         const deleted = try decodeSerialsOwned(a, &dec);
         const collections = try decodeSerialsOwned(a, &dec);
+        const extents = try decodeSerialsOwned(a, &dec);
         const roots = try dec.u8v();
         items[i] = .{
             .sequence = seq,
@@ -135,6 +136,7 @@ pub fn pollChanges(cl: *Client, timeout_ms: u32) !ChangeBatchList {
             .changed_serials = changed,
             .deleted_serials = deleted,
             .changed_collections = collections,
+            .changed_extents = extents,
             .roots_changed = roots != 0,
         };
         if (seq > cl.last_change_seq) cl.last_change_seq = seq;
@@ -155,6 +157,7 @@ pub const ChangeBatchList = struct {
             alloc.free(b.changed_serials);
             alloc.free(b.deleted_serials);
             alloc.free(b.changed_collections);
+            alloc.free(b.changed_extents);
         }
         alloc.free(cl.items);
     }
@@ -176,6 +179,7 @@ pub fn getChanges(cl: *Client, since: u64) !ChangeBatchList {
         const changed = try decodeSerialsOwned(a, &dec);
         const deleted = try decodeSerialsOwned(a, &dec);
         const collections = try decodeSerialsOwned(a, &dec);
+        const extents = try decodeSerialsOwned(a, &dec);
         const roots = try dec.u8v();
         items[i] = .{
             .sequence = seq,
@@ -184,6 +188,7 @@ pub fn getChanges(cl: *Client, since: u64) !ChangeBatchList {
             .changed_serials = changed,
             .deleted_serials = deleted,
             .changed_collections = collections,
+            .changed_extents = extents,
             .roots_changed = roots != 0,
         };
     }

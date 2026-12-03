@@ -420,6 +420,7 @@ pub fn dispatch(state: *Server.ConnState, hdr: protocol.RequestHeader, dec: *pro
                         try encodeSerialList(enc, a, b.changed_serials);
                         try encodeSerialList(enc, a, b.deleted_serials);
                         try encodeSerialList(enc, a, b.changed_collections);
+                        try encodeSerialList(enc, a, b.changed_extents);
                         try enc.u8v(a, if (b.roots_changed) 1 else 0);
                     }
                     return;
@@ -600,6 +601,7 @@ pub fn dispatch(state: *Server.ConnState, hdr: protocol.RequestHeader, dec: *pro
                     a.free(b.changed_serials);
                     a.free(b.deleted_serials);
                     a.free(b.changed_collections);
+                    a.free(b.changed_extents);
                 }
                 a.free(batches);
             }
@@ -611,6 +613,7 @@ pub fn dispatch(state: *Server.ConnState, hdr: protocol.RequestHeader, dec: *pro
                 try encodeSerialList(enc, a, b.changed_serials);
                 try encodeSerialList(enc, a, b.deleted_serials);
                 try encodeSerialList(enc, a, b.changed_collections);
+                try encodeSerialList(enc, a, b.changed_extents);
                 try enc.u8v(a, if (b.roots_changed) 1 else 0);
             }
         },
