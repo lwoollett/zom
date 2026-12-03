@@ -433,11 +433,16 @@ pub fn placeBid(
         const top = try topBidCents(tx, lot.serial);
         const floor = if (top > 0) top + min_increment_cents else lot.lot.reserve_cents;
         if (amount_cents < floor) {
+            // Stack-local money scratch (never global): concurrent placeBid
+            // calls race on process-wide statics and print garbled reasons.
+            var m1: [24]u8 = undefined;
+            var m2: [24]u8 = undefined;
+            var m3: [24]u8 = undefined;
             var buf: [128]u8 = undefined;
             const msg = std.fmt.bufPrint(&buf, "bid must be at least {s} (top {s}, min step {s})", .{
-                fmtMoney(&money_buf_1, floor),
-                fmtMoney(&money_buf_2, top),
-                fmtMoney(&money_buf_3, min_increment_cents),
+                fmtMoney(&m1, floor),
+                fmtMoney(&m2, top),
+                fmtMoney(&m3, min_increment_cents),
             }) catch "bid too low";
             return .{ .rejected = try arena.dupe(u8, msg) };
         }
@@ -467,9 +472,6 @@ pub fn placeBid(
     return .conflict_exhausted;
 }
 
-var money_buf_1: [24]u8 = undefined;
-var money_buf_2: [24]u8 = undefined;
-var money_buf_3: [24]u8 = undefined;
 
 pub fn findLotByNo(tx: anytype, arena: std.mem.Allocator, lot_no: i64) !?LotView {
     const lots = try listLots(tx, arena);
