@@ -29,6 +29,41 @@ pub fn main(init: std.process.Init) !void {
     const io = init.io;
     const arena: std.mem.Allocator = init.arena.allocator();
 
+    // Subcommands: serve (authority) / desk (remote console). No
+    // subcommand = the embedded single-player REPL.
+    {
+        var argit = try std.process.Args.Iterator.initAllocator(init.minimal.args, init.gpa);
+        defer argit.deinit();
+        _ = argit.next(); // argv[0]
+        if (argit.next()) |first| {
+            const serve = @import("serve.zig");
+            const desk = @import("desk.zig");
+            if (std.mem.eql(u8, first, "serve")) {
+                var rest: [32][]const u8 = undefined;
+                var n: usize = 0;
+                while (argit.next()) |a| {
+                    if (n < rest.len) {
+                        rest[n] = a;
+                        n += 1;
+                    }
+                }
+                return serve.run(io, arena, rest[0..n]);
+            }
+            if (std.mem.eql(u8, first, "desk")) {
+                var rest: [32][]const u8 = undefined;
+                var n: usize = 0;
+                while (argit.next()) |a| {
+                    if (n < rest.len) {
+                        rest[n] = a;
+                        n += 1;
+                    }
+                }
+                return desk.run(io, arena, rest[0..n]);
+            }
+            // any other first arg falls through to embedded mode
+        }
+    }
+
     var db_path: []const u8 = "";
     var do_seed = false;
     {
@@ -59,7 +94,7 @@ pub fn main(init: std.process.Init) !void {
 
     try printMasthead(out);
     if (do_seed) {
-        const n = try seedWorld(db);
+        const n = try model.seedWorld(db);
         try out.print("  seeded {d} room(s){s}\n", .{ n, ansi.reset });
     }
 
@@ -116,76 +151,6 @@ fn printHelp(out: anytype) !void {
 // Seeding
 // ---------------------------------------------------------------------------
 
-/// Build the starter dungeon (idempotent). Returns room count.
-pub fn seedWorld(db: *zom.Database) !usize {
-    var session = db.session();
-    defer session.deinit();
-    var tx = try session.begin(.read_write);
-    defer tx.deinit();
-    const world = (try tx.getRoot(model.World, "dungeon")).?;
-    const rooms_coll = (try tx.get(world, .rooms)).?;
-    if (try tx.dictCount(rooms_coll) > 0) return 0;
-
-    // Rooms: 5-room loop + treasure vault.
-    const infos = [_]struct { name: []const u8, blurb: []const u8, monster: []const u8 = "", mhp: i64 = 0, mdmg: i64 = 0 }{
-        .{ .name = "gatehouse", .blurb = "cracked portcullis, cold draught" },
-        .{ .name = "hall", .blurb = "long table, rotted tapestries", .monster = "goblin", .mhp = 4, .mdmg = 2 },
-        .{ .name = "armoury", .blurb = "racks of rusted steel" },
-        .{ .name = "shrine", .blurb = "a hooded statue, wax on the floor" },
-        .{ .name = "vault", .blurb = "gold dust in every crack", .monster = "ogre", .mhp = 8, .mdmg = 4 },
-    };
-    var refs: [infos.len]zom.Ref(model.Room) = undefined;
-    for (infos, 0..) |info, i| {
-        const exits = try tx.createDict(model.Room, []const u8);
-        const items = try tx.createSet(model.Item);
-        refs[i] = try tx.create(model.Room, .{
-            .name = info.name,
-            .blurb = info.blurb,
-            .monster_name = info.monster,
-            .monster_hp = info.mhp,
-            .monster_damage = info.mdmg,
-            .exits = exits,
-            .items = items,
-            .world = world,
-        });
-        try tx.dictPut(rooms_coll, info.name, refs[i]);
-    }
-    // The graph: gatehouse↔hall, hall↔armoury, hall↔shrine, armoury↔vault, shrine↔vault.
-    const edges = [_]struct { a: usize, dir: []const u8, b: usize }{
-        .{ .a = 0, .dir = "north", .b = 1 },
-        .{ .a = 1, .dir = "south", .b = 0 },
-        .{ .a = 1, .dir = "west", .b = 2 },
-        .{ .a = 2, .dir = "east", .b = 1 },
-        .{ .a = 1, .dir = "east", .b = 3 },
-        .{ .a = 3, .dir = "west", .b = 1 },
-        .{ .a = 2, .dir = "north", .b = 4 },
-        .{ .a = 4, .dir = "south", .b = 2 },
-        .{ .a = 3, .dir = "north", .b = 4 },
-        .{ .a = 4, .dir = "south", .b = 3 },
-    };
-    for (edges) |e| {
-        const exit_coll = (try tx.get(refs[e.a], .exits)).?;
-        try tx.dictPut(exit_coll, e.dir, refs[e.b]);
-    }
-    // Loot: a sword in the armoury, a shield at the shrine.
-    const sword = try tx.create(model.Item, .{ .name = "short sword", .damage = 3, .room = refs[2] });
-    const armoury_items = (try tx.get(refs[2], .items)).?;
-    try tx.setAdd(armoury_items, sword);
-    const shield = try tx.create(model.Item, .{ .name = "oak shield", .defense = 2, .room = refs[3] });
-    const shrine_items = (try tx.get(refs[3], .items)).?;
-    try tx.setAdd(shrine_items, shield);
-    // A locked door: armoury → vault, findable only once unlocked.
-    _ = try model.hangDoor(&tx, refs[2], refs[4], "vault-door");
-    // The hero starts at the gatehouse.
-    const hero = try tx.create(model.Player, .{ .name = "wanderer", .room = refs[0], .world = world });
-    const players_coll = (try tx.get(world, .players)).?;
-    try tx.setAdd(players_coll, hero);
-    try model.logEvent(&tx, world, "the wanderer arrives at the gatehouse");
-    switch (try tx.commit()) {
-        .committed => return infos.len,
-        .conflict => return error.Conflict,
-    }
-}
 
 // ---------------------------------------------------------------------------
 // Dispatch
@@ -206,7 +171,7 @@ fn dispatch(out: anytype, arena: std.mem.Allocator, db: *zom.Database, line: []c
     if (eq(cmd, "help")) {
         try printHelp(out);
     } else if (eq(cmd, "seed")) {
-        const n = try seedWorld(db);
+        const n = try model.seedWorld(db);
         try out.print("seeded {d} room(s)\n", .{n});
     } else if (eq(cmd, "map")) {
         const rooms_coll = (try tx.get(world, .rooms)).?;

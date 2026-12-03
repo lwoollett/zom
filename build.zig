@@ -148,6 +148,17 @@ pub fn build(b: *std.Build) void {
     const dungeon_tests = b.addTest(.{ .root_module = dungeon_test_mod });
     const run_dungeon_tests = b.addRunArtifact(dungeon_tests);
 
+    // Dungeon wire tests (examples/dungeon/dungeon_wire_test.zig) — the
+    // remote face against a real authority.
+    const dungeon_wire_test_mod = b.createModule(.{
+        .root_source_file = b.path("examples/dungeon/dungeon_wire_test.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{.{ .name = "zom", .module = mod }},
+    });
+    const dungeon_wire_tests = b.addTest(.{ .root_module = dungeon_wire_test_mod });
+    const run_dungeon_wire_tests = b.addRunArtifact(dungeon_wire_tests);
+
     // Garage example tests (examples/garage/garage_test.zig) — the
     // inheritance + remote-wire showcase.
     const garage_test_mod = b.createModule(.{
@@ -274,6 +285,7 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_till_tests.step);
     test_step.dependOn(&run_clinic_tests.step);
     test_step.dependOn(&run_dungeon_tests.step);
+    test_step.dependOn(&run_dungeon_wire_tests.step);
     test_step.dependOn(&run_garage_tests.step);
     test_step.dependOn(&run_pager_tests.step);
     test_step.dependOn(&run_watch_tests.step);
