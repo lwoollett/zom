@@ -2841,3 +2841,41 @@ Next cycle: Luke's own next-cycle list (in the entry above) stands —
 changed_extents consumer, two-client concurrent move conflict test,
 quest log to seq_append. Orb emulator still absent — option B beyond
 runner-only scm work remains gated.
+
+### 2026-12-04 (late) — cycle: changed_extent_ids generative assertion + created-then-deleted bump bug
+
+Work-queue item (a): the generative tester now verifies, after every
+committed transaction, that the durable change batch's
+changed_extent_ids equals an op-derived walk (created + deleted leaf
+classes, closed upward over the parent chain via a hardcoded
+6002->6001 edge). Full pipeline pinned: bumpClassExtentVersions ->
+writeChangeBatch -> Database.getChanges. The parent-chain closure is
+fixture-local by design (a registry-shaped oracle would just re-run
+the runtime's own code).
+
+The assertion caught a REAL BUG on its first run (seed 0xad4fe3d3,
+round 66): created-then-deleted-in-same-tx objects move out of
+tx.created into tx.deleted, and bumpClassExtentVersions resolved
+their class by SQL 'SELECT class_id FROM objects' — the row never
+existed, so the class extent token was never bumped and
+changed_extent_ids omitted the class (Holder, 6003). Change-stream
+consumers would silently miss membership changes for exactly these
+objects. Fixed in the runtime: tx.deleted_classes (stage-time,
+authoritative) is now the primary source; the SQL walk remains as a
+fallback. Never the model.
+
+- zig build test Debug exit 0 AND ReleaseSafe exit 0; 5 lone ghost
+  'failed command' lines (3 Debug, 2 RS), all the recurring benign
+  class — each binary rerun standalone on its recorded seed: exit 0.
+  zig build run demo OK.
+- INFRA: the 3-hourly cache prune deleted o/ dirs still referenced by
+  h/ manifests; zig then fails with "unable to load options.zig" on
+  EVERY build. Fix: sweep .zig-cache/h for manifests whose embedded
+  'o/<hex>/' paths point at missing dirs (also try the raw 16-byte
+  digest) and delete those manifests. 1766 stale manifests removed.
+  The prune script should learn this or zig needs a cache-gc-aware
+  eviction (candidate next-cycle infra work).
+
+Next cycle: two-client concurrent move conflict test in
+examples/dungeon (item b); consider hardening the prune script
+(manifest-consistency sweep) as paired infra work.
