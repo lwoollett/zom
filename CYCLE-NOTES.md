@@ -2769,3 +2769,36 @@ Next cycle:
   == bumpClassExtentVersions' walk for random commits.
 - The dictPut upsert-vs-conflict spec decision still stands.
 - Two-client concurrent move conflict test still untested.
+
+## 2026-12-03 — dictPut semantics DECIDED: insert-only on unique dicts (Luke ruling)
+
+Luke ruled on the long-standing upsert-vs-conflict question:
+**CONFLICT.** A put of a key that holds a DIFFERENT member in a unique
+dictionary (standalone OR member-key relationship) now returns
+error.DuplicateKey at STAGE TIME — deterministic, immediate, identical
+across the typed, raw/wire, embedded, and remote faces. Re-putting the
+SAME member is an idempotent no-op. Re-keying is explicit: dictRemove
+then dictPut. Commit-time checkUniqueConstraints unchanged (backstop).
+spec.md gained "Uniqueness policy semantics (dictionaries)".
+
+Call sites updated (7): collections_test T-13-lite/T-15/durable pin;
+remote_collections_test (wire duplicate_key); p3_test +
+event_log_sweep_test (stage-time DuplicateKey; entry_conflict reworked
+to the explicit re-key shape); generative_test (dict_put consults
+dictGet and SKIPS on a live different-member key — model stays in
+lockstep).
+
+The new semantics exposed a REAL dungeon seed bug: the vault had two
+"south" exits that upsert silently dropped. Layout fixed; the
+exits-graph test pins duplicate-edge rejection.
+
+Learned:
+- The stage-time conflict return path is dictGet-consult-then-error —
+  the same final-state walk dictGet uses, so typed and raw faces
+  agree by construction.
+- Silent replace had been MASKING a data bug in the dungeon seed for
+  three cycles. Uniqueness-as-invariant finds real corruption.
+
+Next cycle: changed_extents consumer (generative-tester assertion ==
+bumpClassExtentVersions walk); two-client concurrent move conflict
+test; quest log migration to seq_append wire ops (protocol v12).
