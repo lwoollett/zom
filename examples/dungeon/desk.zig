@@ -2,8 +2,9 @@
 //!
 //! Everything through RemoteTxn raw ops: join (create + setAdd), look
 //! (dictEntries/setMembers/extent), go (dict seek + ref splice), take
-//! (set moves + collection create), fight (payload splices), the wire
-//! log (durable outbox), and a live change tail (subscribe/poll).
+//! (set moves + collection create), fight (payload splices), the quest
+//! log (protocol v12 seq ops), the pager stream (durable outbox), and a
+//! live change tail (subscribe/poll).
 //!
 //! Run:  zom-dungeon desk [--host 127.0.0.1] [--port 8400] [--token HEX32]
 //!                       [--as NAME] [--exec "commands;…"]
@@ -117,7 +118,8 @@ fn dispatch(d: *Desk, line: []const u8) !void {
             \\inv                      your pack
             \\stats                    hp/gold
             \\fight                    one exchange (deterministic splices)
-            \\events                   tail the wire log (durable outbox)
+            \\events                   tail the pager stream (durable outbox)
+            \\log                      the frozen quest log (seq_entries)
             \\changes                  poll the change stream
             \\quit
             \\
@@ -184,6 +186,12 @@ fn dispatch(d: *Desk, line: []const u8) !void {
             try out.print("  [{d}] {s}\n", .{ e.position, e.payload });
         }
         if (events.len == 0) try out.print("  (empty)\n", .{});
+    } else if (eq(cmd, "log")) {
+        const entries = try model.readQuestLogWire(d.client, d.arena);
+        for (entries) |e| {
+            try out.print("  [{d}] ({d}) {s}\n", .{ e.turn, e.serial, e.text });
+        }
+        if (entries.len == 0) try out.print("  (empty)\n", .{});
     } else if (eq(cmd, "changes")) {
         _ = try d.client.refreshChanges();
         const batches = try d.client.pollChanges(500);

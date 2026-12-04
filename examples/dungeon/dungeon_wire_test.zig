@@ -2,7 +2,8 @@
 //! authority: join over the wire (create + roster setAdd + spawn splice),
 //! the exits-dict graph walk (go), take/drop as set moves across the
 //! boundary, deterministic combat, co-occupant visibility from a SECOND
-//! client, and the outbox wire log with per-consumer read.
+//! client, the quest log via protocol v12 seq ops (append/freeze/read),
+//! and the outbox pager stream with per-consumer read.
 
 const std = @import("std");
 const zom = @import("zom");
@@ -183,7 +184,7 @@ test "wire: a second client sees the first client's hero (shared world)" {
     }
 }
 
-test "wire: the outbox log records the wire actions in order" {
+test "wire: the quest log appends via seq ops, freezes entries, reads back in order" {
     var env = try Env.init(true);
     defer env.deinit();
     const client = try env.client();
@@ -202,16 +203,56 @@ test "wire: the outbox log records the wire actions in order" {
         else => return error.TestUnexpectedResult,
     };
     try model.logEventWire(client, arena, 1, "entered the hall");
+    try model.logEventWire(client, arena, 2, "fought the goblin");
+
+    // Typed sequence read back over the wire: position order, decoded
+    // payloads, and the frozen entries match what was appended. The
+    // seed already appended one entry ("the wanderer arrives...").
+    const entries = try model.readQuestLogWire(client, arena);
+    try std.testing.expectEqual(@as(usize, 3), entries.len);
+    try std.testing.expectEqual(@as(i64, 0), entries[0].turn);
+    try std.testing.expectEqualStrings("the wanderer arrives at the gatehouse", entries[0].text);
+    try std.testing.expectEqual(@as(i64, 1), entries[1].turn);
+    try std.testing.expectEqualStrings("entered the hall", entries[1].text);
+    try std.testing.expectEqual(@as(i64, 2), entries[2].turn);
+    try std.testing.expectEqualStrings("fought the goblin", entries[2].text);
+
+    // The same serials are visible to a SECOND client (co-reader).
+    const client2 = try env.client();
+    defer client2.close();
+    var arena2_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena2_state.deinit();
+    const entries2 = try model.readQuestLogWire(client2, arena2_state.allocator());
+    try std.testing.expectEqual(@as(usize, 3), entries2.len);
+    try std.testing.expectEqualStrings("entered the hall", entries2[1].text);
+    try std.testing.expectEqual(entries[1].serial, entries2[1].serial);
+}
+
+test "wire: the outbox pager records mutation events in order" {
+    var env = try Env.init(true);
+    defer env.deinit();
+    const client = try env.client();
+    defer client.close();
+
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const j = try model.joinPlayer(client, arena, "ronan");
+    const serial = switch (j) {
+        .joined => |s| s,
+        else => return error.TestUnexpectedResult,
+    };
+    _ = switch (try model.movePlayerWire(client, arena, serial, "north")) {
+        .moved => |s| s,
+        else => return error.TestUnexpectedResult,
+    };
 
     const events = try model.readWireLog(client, null);
-    try std.testing.expect(events.len >= 2);
-    // The outbox preserves order: a room move event precedes the log line.
+    try std.testing.expect(events.len >= 1);
+    // The outbox preserves the mutation events it was emitted alongside.
     var saw_move = false;
-    var saw_log = false;
     for (events) |e| {
         if (std.mem.indexOf(u8, e.payload, "\"room\"") != null) saw_move = true;
-        if (std.mem.indexOf(u8, e.payload, "entered the hall") != null) saw_log = true;
     }
     try std.testing.expect(saw_move);
-    try std.testing.expect(saw_log);
 }
