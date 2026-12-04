@@ -889,20 +889,61 @@ pub fn fightWire(client: *zom.Client, arena: std.mem.Allocator, player_serial: u
     return .conflict_exhausted;
 }
 
-/// The wire face of the quest log: the protocol has no seq_append/read
-/// ops (only in-place set_at/swap), so the wire log rides the DURABLE
-/// OUTBOX — `emitEvent` in the same transaction as the mutation it
-/// describes (the pager shape), consumed with readOutbox/ackOutbox.
-/// The typed sequence stays the authority-side log.
+/// The wire face of the quest log (protocol v12): append rides
+/// `seq_append` — create the LogEntry payload over the wire, append it to
+/// the world's log sequence, freeze it — the SAME create/append/freeze
+/// shape as the authority-side `logEvent`, in one transaction. The
+/// member must exist in the server's snapshot at commit; a concurrent
+/// delete conflicts, exactly like the embedded path.
 pub fn logEventWire(client: *zom.Client, arena: std.mem.Allocator, turn: i64, text: []const u8) !void {
     const tx = try client.begin(.read_write);
     defer tx.abort() catch {};
-    const payload = try std.fmt.allocPrint(arena, "{{\"turn\":{d},\"text\":\"{s}\"}}", .{ turn, text });
-    try tx.emitEvent("dungeon-log", payload);
+
+    const world = (try worldHandle(tx, arena)) orelse return error.NoWorld;
+    const payload = blk: {
+        const e = LogEntry{ .turn = turn, .text = text };
+        var buf: std.ArrayList(u8) = .empty;
+        try zom.codec.encode(LogEntry, arena, &e, &buf);
+        break :blk buf.items;
+    };
+    const res = try tx.create(wireClassId(LogEntry), wireLayout(LogEntry), payload);
+    try tx.seqAppend(world.log, res.serial);
+    try tx.freeze(res.serial);
     _ = try tx.commit(null);
 }
 
-/// Read the wire log (outbox) from a position; returns raw JSON payloads.
+/// Read the quest log over the wire (protocol v12 `seq_entries`): the
+/// sequence's final merged member serials in position order, then one
+/// batched read for the payloads, decoded into (turn, text) entries.
+/// Caller-owned arena allocation.
+pub fn readQuestLogWire(client: *zom.Client, arena: std.mem.Allocator) ![]QuestEntryWire {
+    const tx = try client.begin(.read_only);
+    defer _ = tx.commit(null) catch {};
+
+    const world = (try worldHandle(tx, arena)) orelse return error.NoWorld;
+    const members = try tx.seqEntries(world.log);
+    const out = try arena.alloc(QuestEntryWire, members.len);
+    const batch = try tx.readBatch(members);
+    for (members, 0..) |serial, i| {
+        const entry = batch[i];
+        if (!entry.present or entry.serial != serial) return error.ProtocolMismatch;
+        const e = try zom.codec.decode(LogEntry, entry.payload, arena);
+        out[i] = .{ .serial = serial, .turn = e.turn, .text = e.text };
+    }
+    return out;
+}
+
+pub const QuestEntryWire = struct {
+    serial: u64,
+    turn: i64,
+    text: []const u8,
+};
+
+/// The pager-style wire event stream (durable outbox): mutation-side
+/// actions like room moves are `emitEvent`ed in the same transaction as
+/// the mutation they describe, consumed per-consumer with
+/// readOutbox/ackOutbox. This remains the outbox's legitimate use — the
+/// quest LOG itself is a typed sequence read via readQuestLogWire.
 pub fn readWireLog(client: *zom.Client, since: ?u64) ![]zom.Client.OutboxEvent {
     return client.readOutbox("dungeon-log", since, 100);
 }

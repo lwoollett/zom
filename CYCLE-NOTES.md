@@ -2879,3 +2879,30 @@ fallback. Never the model.
 Next cycle: two-client concurrent move conflict test in
 examples/dungeon (item b); consider hardening the prune script
 (manifest-consistency sweep) as paired infra work.
+
+## 2026-12-04 (cycle) — dungeon quest log migrated to protocol v12 seq ops
+
+**What**: `logEventWire` no longer rides the durable outbox — the quest log
+now appends via `seq_append` (create LogEntry payload → seqAppend → freeze,
+same shape as the authority-side `logEvent`, one transaction). New
+`readQuestLogWire` reads `seq_entries` + one batched read, decoded into
+`QuestEntryWire{serial, turn, text}`. The desk gained a `log` command; the
+`events` command stays as the pager-stream tail (room-move/fight events are
+the outbox's legitimate use — documented as such in README/model).
+
+**Learned**: the wire-test rework initially asserted `entries.len == 2` and
+failed with found=3 — `seedWorld` already appends "the wanderer arrives at
+the gatehouse" at turn 0. Also re-confirmed the prune-vs-manifest trap: a
+fresh-`zig build` after the 24h cache prune died on a missing
+`zom_build_options` options.zig until the stale `o/<hash>` dir + `h/` were
+removed (second consecutive cycle; consider pruning manifests alongside
+`o/` in the script).
+
+**Tests**: dungeon_wire_test quest-log test rewritten (3 entries incl. the
+seed line; frozen payloads; second-client co-read with matching serials) +
+a dedicated outbox-pager test. Full suite green Debug AND ReleaseSafe.
+
+**Next-cycle candidates**: (a) two-client concurrent move conflict test in
+examples/dungeon; (b) spec-vs-implementation conformance pass toward 1.0;
+(c) prune script should also drop stale `h/` manifest entries referencing
+pruned `o/` dirs.
