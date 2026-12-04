@@ -2802,3 +2802,42 @@ Learned:
 Next cycle: changed_extents consumer (generative-tester assertion ==
 bumpClassExtentVersions walk); two-client concurrent move conflict
 test; quest log migration to seq_append wire ops (protocol v12).
+
+### 2026-12-04 — cycle: dictPut insert-only — independent verification record
+
+The improvement cycle picked the dictPut decision item and had audited
+the dirty-tree WIP and run the full double suite when Luke's ad-hoc
+session committed+pushed the same work mid-cycle (196d9fb + 192af02,
+the second occurrence of this race). Per the 2026-12-02 precedent the
+cycle's contribution is the VERIFICATION record those commits don't
+carry:
+
+- Semantics audit: typed dictPut (dictGet final-state consult) and
+  dictPutRaw (dictGetRaw consult + h != member) agree; re-put of the
+  SAME member stages nothing; re-key is remove+put; the put now
+  records a per-entry read dependency via the dictGet consult — a
+  concurrent re-key conflicts the putter at commit (the reworked
+  p3/event-log-sweep shapes are correct, not incidental).
+- Full `zig build test` Debug exit 0 AND ReleaseSafe exit 0. FOUR lone
+  `failed command` ghost lines this cycle (all.zig Debug + RS on seed
+  0x22f2e118, kill-writer Debug on the same seed, kill-writer RS on
+  0xc1868fe0) — all four binaries rerun standalone on the exact seeds:
+  276/276, 7/7, 2/2, 2/2. The kill-writer ghost is pre-dismissed noise
+  by construction (the test kills its child); the all.zig pair is the
+  recurring ghost class, rerun convention held.
+- `zig build run` embedded demo OK; `zig build examples` (nine
+  binaries) OK; README/spec grep clean — no doc still describes upsert.
+
+Learned:
+- The wait clamp: process_manage(wait) clamps its timeout to ~180s in
+  this environment — poll repeatedly for the ~8-min ReleaseSafe suite
+  instead of one long wait (the wait returning early is not failure).
+- Ghost hunting by binary hash, not name: this cycle's ghosts hashed
+  cb3e0580 (all.zig Debug), 229d6ff3 (all.zig RS), 9d88886c/2f4f0ae8
+  (kill-writer Debug/RS); `strings | grep -m1 <suite-name>` identifies
+  the binary, then the standalone seed rerun dismisses.
+
+Next cycle: Luke's own next-cycle list (in the entry above) stands —
+changed_extents consumer, two-client concurrent move conflict test,
+quest log to seq_append. Orb emulator still absent — option B beyond
+runner-only scm work remains gated.
