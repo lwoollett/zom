@@ -404,7 +404,12 @@ test "fine-grained: unrelated dictionary keys do not conflict" {
         _ = try expectCommitted(try tx_y.commit()); // no false conflict
     }
     {
-        // Same key: the second commit conflicts per-entry.
+        // Same key, two faces:
+        // (a) INSERT-ONLY — a put of the LIVE key by a different member
+        //     conflicts at stage time (DuplicateKey, immediate);
+        // (b) a RE-KEY (remove + put) of the same committed entry by X
+        //     conflicts Y, which recorded an entry dependency via its
+        //     earlier dictGet (entry_conflict at commit).
         var tx_y = try session.begin(.read_write);
         defer tx_y.deinit();
         const d = zom.DictRef(Plain, i64).fromOid(dict_oid);
@@ -413,6 +418,8 @@ test "fine-grained: unrelated dictionary keys do not conflict" {
         var tx_x = try session.begin(.read_write);
         defer tx_x.deinit();
         const p3 = try tx_x.create(Plain, .{ .v = 4 });
+        try std.testing.expectError(error.DuplicateKey, tx_x.dictPut(d, @as(i64, 1), p3));
+        try tx_x.dictRemove(d, @as(i64, 1));
         try tx_x.dictPut(d, @as(i64, 1), p3);
         _ = try expectCommitted(try tx_x.commit());
 

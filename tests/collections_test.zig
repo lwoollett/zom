@@ -170,14 +170,19 @@ test "dict: put, get, overwrite, remove, ordering, string keys" {
         try std.testing.expect(got != null);
         try std.testing.expectEqual(@as(i64, 10), try tx.get(got.?, .order_number));
 
-        // Unique overwrite: same key re-put coalesces to the new member.
+        // INSERT-ONLY (spec "Uniqueness policy semantics"): a put of a
+        // LIVE key held by a DIFFERENT member conflicts at stage time.
         const o3 = try tx.create(Order, .{ .order_number = 11, .amount = 3 });
-        try tx.dictPut(by_number, @as(i64, 10), o3);
+        try std.testing.expectError(error.DuplicateKey, tx.dictPut(by_number, @as(i64, 10), o3));
         try std.testing.expectEqual(@as(u64, 2), try tx.dictCount(by_number));
-        const replaced = try tx.dictGet(by_number, @as(i64, 10));
-        try std.testing.expect(replaced.?.oid.eql(o3.oid));
+        const still = try tx.dictGet(by_number, @as(i64, 10));
+        try std.testing.expect(still.?.oid.eql(o1.oid)); // o1 holds the key
 
-        // Removal then re-add within one transaction.
+        // Re-put of the SAME member is an idempotent no-op.
+        try tx.dictPut(by_number, @as(i64, 10), o1);
+        try std.testing.expectEqual(@as(u64, 2), try tx.dictCount(by_number));
+
+        // Re-keying is EXPLICIT: remove then put.
         try tx.dictRemove(by_number, @as(i64, 20));
         try std.testing.expectEqual(@as(u64, 1), try tx.dictCount(by_number));
         try tx.dictPut(by_number, @as(i64, 20), o2);
@@ -386,10 +391,13 @@ test "T-15 swap two unique keys in one transaction succeeds" {
         _ = try expectCommitted(try tx.commit());
     }
     {
-        // The swap: final state has both keys, members exchanged.
+        // The swap: re-keying is EXPLICIT (remove + put) — a direct put
+        // of a live key would now conflict (insert-only semantics).
         var tx = try session.begin(.read_write);
         defer tx.deinit();
         const d = zom.DictRef(Order, i64).fromOid(dict_oid);
+        try tx.dictRemove(d, @as(i64, 1));
+        try tx.dictRemove(d, @as(i64, 2));
         try tx.dictPut(d, @as(i64, 1), Ref(Order).fromOid(b_oid));
         try tx.dictPut(d, @as(i64, 2), Ref(Order).fromOid(a_oid));
         _ = try expectCommitted(try tx.commit());
@@ -748,7 +756,7 @@ test "raw dict faces enforce max_key_len at the stage site, not scan time" {
     }
 }
 
-test "upsert across the commit boundary: re-put of a durable key replaces in place" {
+test "insert-only across the commit boundary: a live key conflicts, the holder keeps it" {
     // Pins the dictPut UPSERT semantics at the DURABLE face (the T-13-lite
     // overwrite above lives entirely in one transaction): put key K, commit;
     // a second transaction re-puts K. The count stays flat, the member is
@@ -789,16 +797,18 @@ test "upsert across the commit boundary: re-put of a durable key replaces in pla
         try std.testing.expect(before.?.oid.eql(v1_oid));
         try std.testing.expectEqual(@as(u64, 1), try tx.dictCount(d));
 
-        // The upsert: same key, new member.
+        // INSERT-ONLY across the commit boundary: a put of the LIVE key
+        // held by a different member conflicts at stage time — the
+        // durable face behaves exactly like the staged face.
         const v2 = try tx.create(Order, .{ .order_number = 2, .amount = 2 });
-        try tx.dictPut(d, @as(i64, 7), v2);
+        try std.testing.expectError(error.DuplicateKey, tx.dictPut(d, @as(i64, 7), v2));
         try std.testing.expectEqual(@as(u64, 1), try tx.dictCount(d));
-        const after = try tx.dictGet(d, @as(i64, 7));
-        try std.testing.expect(after.?.oid.eql(v2.oid));
+        const still = try tx.dictGet(d, @as(i64, 7));
+        try std.testing.expect(still.?.oid.eql(v1_oid));
         _ = try expectCommitted(try tx.commit());
     }
     {
-        // Durable after restart: count flat, key resolves to v2 only.
+        // Durable after restart: the ORIGINAL member still holds the key.
         const db = try tdb.open();
         defer db.close();
         var session = db.session();
@@ -808,7 +818,7 @@ test "upsert across the commit boundary: re-put of a durable key replaces in pla
         const d = zom.DictRef(Order, i64).fromOid(dict_oid);
         try std.testing.expectEqual(@as(u64, 1), try tx.dictCount(d));
         const got = try tx.dictGet(d, @as(i64, 7));
-        try std.testing.expectEqual(@as(i64, 2), try tx.get(got.?, .order_number));
+        try std.testing.expectEqual(@as(i64, 1), try tx.get(got.?, .order_number));
         var it = try tx.dictIter(d);
         var seen: usize = 0;
         while (it.next()) |e| {

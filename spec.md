@@ -1001,6 +1001,20 @@ uniqueness_policy
 revision
 ```
 
+### Uniqueness policy semantics (dictionaries)
+
+A put of a key that ALREADY holds a member in a unique dictionary
+(standalone `createDict` OR a member-key relationship dictionary)
+conflicts at commit with `duplicate_key`. Uniqueness is an invariant:
+a silent replace would corrupt the modeled constraint (one appointment
+per slot, one mechanic per vehicle, one row per index key) and hide
+lost-update bugs. Re-keying is remove + put (or the T-15 two-put swap);
+clients that want replace-by-key check `dictGet` first and remove
+explicitly.
+
+Decided 2026-12-03: dictPut is INSERT-ONLY on unique dictionaries,
+everywhere (same-transaction, durable, and remote faces alike).
+
 ### Ordering
 
 The comparator MUST be deterministic and versioned.

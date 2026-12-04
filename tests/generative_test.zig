@@ -295,11 +295,16 @@ pub fn runRound(seed: u64) !void {
                 try tx.setRemove(zom.SetRef(Customer).fromOid(set_oid), Ref(Customer).fromOid(.{ .database_id = db.db_id, .serial = serial }));
                 try ops.append(alloc, .{ .kind = .set_remove, .serial = serial });
             } else if (pick < 84) {
-                // dict_put
+                // dict_put — INSERT-ONLY: if the key holds a DIFFERENT
+                // member, the put conflicts; skip the op entirely (the
+                // reference model records nothing, matching the runtime).
                 const serial = tx_live.items[rnd.uintLessThan(usize, tx_live.items.len)];
                 const key: i64 = @intCast(rnd.uintLessThan(u32, 16));
-                try tx.dictPut(zom.DictRef(Customer, i64).fromOid(dict_oid), key, Ref(Customer).fromOid(.{ .database_id = db.db_id, .serial = serial }));
-                try ops.append(alloc, .{ .kind = .dict_put, .serial = serial, .key = key });
+                const held = try tx.dictGet(zom.DictRef(Customer, i64).fromOid(dict_oid), key);
+                if (held == null or held.?.oid.serial == serial) {
+                    try tx.dictPut(zom.DictRef(Customer, i64).fromOid(dict_oid), key, Ref(Customer).fromOid(.{ .database_id = db.db_id, .serial = serial }));
+                    try ops.append(alloc, .{ .kind = .dict_put, .serial = serial, .key = key });
+                }
             } else if (pick < 90) {
                 // dict_remove
                 const key: i64 = @intCast(rnd.uintLessThan(u32, 16));
