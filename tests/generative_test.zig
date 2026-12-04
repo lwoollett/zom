@@ -498,11 +498,16 @@ pub fn runRound(seed: u64) !void {
         if (commit) {
             const result = try tx.commit();
             switch (result) {
-                .committed => {
+                .committed => |c| {
                     last_ops = ops.items;
                     last_round = round;
                     for (ops.items) |op| try model.apply(op);
                     try model.endTxn();
+                    // Work-queue item (a): the durable change batch's
+                    // changed_extent_ids must equal an op-derived walk
+                    // of the same commit (checked after the model has
+                    // replayed, so a failure prints consistent state).
+                    try verifyChangeBatchExtents(db, alloc, c.commit_sequence, ops.items);
                 },
                 .conflict => |c| {
                     std.debug.print("unexpected conflict in single-thread model run: {any}\n", .{c});
@@ -761,5 +766,120 @@ fn verifyModel(
         } else {
             try std.testing.expect(got != null);
         }
+    }
+}
+
+/// Work-queue item (a): independently derive the class-extent bump set
+/// from the committed op log — the walk `bumpClassExtentVersions`
+/// performs (created + deleted classes, closed upward over the parent
+/// chain) — and compare it against the DURABLE change batch's
+/// changed_extent_ids read back via `Database.getChanges`. The runtime's
+/// two derivations share `tx.changed_extents` only at the leaf level;
+/// this check pins the whole pipeline: bump walk → batch write → batch
+/// read (spec "Distributed coherency — Change stream").
+fn verifyChangeBatchExtents(
+    db: *zom.Database,
+    alloc: std.mem.Allocator,
+    commit_sequence: u64,
+    ops: []const Op,
+) !void {
+    // Op-derived leaf classes touched by this commit (created/deleted
+    // objects only — sets, dicts, roots, and property writes do not
+    // change any extent; owned-seq attaches grow a collection, not a
+    // class extent).
+    var want: std.AutoHashMapUnmanaged(u64, void) = .empty;
+    defer want.deinit(alloc);
+    for (ops) |op| {
+        switch (op.kind) {
+            .create => try want.put(alloc, comptime zom.schema.classDefOf(Customer).class_id, {}),
+            .create_vip => try want.put(alloc, comptime zom.schema.classDefOf(VipCustomer).class_id, {}),
+            .create_ticket => try want.put(alloc, comptime zom.schema.classDefOf(Ticket).class_id, {}),
+            .create_holder => try want.put(alloc, comptime zom.schema.classDefOf(Holder).class_id, {}),
+            .create_tagged => try want.put(alloc, comptime zom.schema.classDefOf(Tagged).class_id, {}),
+            // delete: cls tag 0=Customer 1=Vip 2=Tagged 3=Holder. A vip
+            // delete resolves the LEAF class in the runtime (the row
+            // carries VipCustomer's class_id), matching model.vips
+            // membership — the base-typed Ref(Customer) delete walks
+            // the stored row, not the requested type.
+            .delete => {
+                const cid: u64 = switch (op.cls) {
+                    0 => comptime zom.schema.classDefOf(Customer).class_id,
+                    1 => comptime zom.schema.classDefOf(VipCustomer).class_id,
+                    2 => comptime zom.schema.classDefOf(Tagged).class_id,
+                    else => comptime zom.schema.classDefOf(Holder).class_id,
+                };
+                try want.put(alloc, cid, {});
+            },
+            else => {},
+        }
+    }
+    // A commit with no object create/delete writes no change batch at
+    // all (nothing changed); getChanges for its sequence must return
+    // nothing, and the bump walk must have recorded nothing.
+    if (want.count() == 0) return;
+
+    // Close upward over the parent chain, exactly the runtime's walk:
+    // every bumped ancestor is in the durable set too.
+    const parentOf = struct {
+        fn of(class_id: u64) ?u64 {
+            return switch (class_id) {
+                6002 => 6001, // VipCustomer inherits Customer
+                else => null,
+            };
+        }
+    }.of;
+    var closed: std.AutoHashMapUnmanaged(u64, void) = .empty;
+    defer closed.deinit(alloc);
+    var wit = want.iterator();
+    while (wit.next()) |e| {
+        var cid = e.key_ptr.*;
+        var hops: usize = 0;
+        while (hops < 256) : (hops += 1) {
+            try closed.put(alloc, cid, {});
+            const parent = parentOf(cid) orelse break;
+            if (parent == 0) break;
+            cid = parent;
+        }
+    }
+
+    const batches = try db.getChanges(alloc, commit_sequence - 1, 1);
+    defer {
+        for (batches) |b| {
+            alloc.free(b.changed_serials);
+            alloc.free(b.deleted_serials);
+            alloc.free(b.changed_collections);
+            alloc.free(b.changed_extents);
+        }
+        alloc.free(batches);
+    }
+    if (batches.len != 1) {
+        std.debug.print("CHANGE BATCH missing for seq={d} (got {d})\n", .{ commit_sequence, batches.len });
+        dumpOps();
+        return error.ChangeBatchMissing;
+    }
+    const b = batches[0];
+
+    var got: std.AutoHashMapUnmanaged(u64, void) = .empty;
+    defer got.deinit(alloc);
+    for (b.changed_extents) |cid| try got.put(alloc, cid, {});
+
+    var mismatch = false;
+    var cit = closed.iterator();
+    while (cit.next()) |e| {
+        if (!got.contains(e.key_ptr.*)) {
+            std.debug.print("CHANGED_EXTENTS missing class={d} seq={d}\n", .{ e.key_ptr.*, commit_sequence });
+            mismatch = true;
+        }
+    }
+    var git = got.iterator();
+    while (git.next()) |e| {
+        if (!closed.contains(e.key_ptr.*)) {
+            std.debug.print("CHANGED_EXTENTS unexpected class={d} seq={d}\n", .{ e.key_ptr.*, commit_sequence });
+            mismatch = true;
+        }
+    }
+    if (mismatch) {
+        dumpOps();
+        return error.ChangedExtentsMismatch;
     }
 }
