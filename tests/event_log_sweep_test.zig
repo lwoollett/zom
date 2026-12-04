@@ -494,7 +494,11 @@ test "event log sweep: conflict and invalid-reference events" {
         }
         {
             // Fine-grained per-entry conflict: both transactions touch
-            // dictionary key 1.
+            // dictionary key 1. INSERT-ONLY: B's put of the LIVE key is
+            // a stage-time DuplicateKey, so B re-keys onto the free key 2
+            // (remove + put) and commits; A's recorded entry dependency
+            // on key 1 then conflicts at ITS commit (B's re-key bumped
+            // the entry).
             var tx_a = try session.begin(.read_write);
             defer tx_a.deinit();
             _ = try tx_a.dictGet(zom.DictRef(CC, i64).fromOid(d_oid), @as(i64, 1));
@@ -502,7 +506,9 @@ test "event log sweep: conflict and invalid-reference events" {
             var tx_b = try session.begin(.read_write);
             defer tx_b.deinit();
             const other = try tx_b.create(CC, .{ .v = 2 });
-            try tx_b.dictPut(zom.DictRef(CC, i64).fromOid(d_oid), @as(i64, 1), other);
+            try std.testing.expectError(error.DuplicateKey, tx_b.dictPut(zom.DictRef(CC, i64).fromOid(d_oid), @as(i64, 1), other));
+            try tx_b.dictRemove(zom.DictRef(CC, i64).fromOid(d_oid), @as(i64, 1));
+            try tx_b.dictPut(zom.DictRef(CC, i64).fromOid(d_oid), @as(i64, 2), other);
             _ = try expectCommitted(try tx_b.commit());
 
             _ = try tx_a.create(CC, .{ .v = 3 });

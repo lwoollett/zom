@@ -920,12 +920,19 @@ pub const Transaction = struct {
         const meta = try self.checkCollection(comptime coll.KeyTypeFor(K), serial);
         if (meta.element_class_id != comptime schema.classDefOf(T).class_id) return error.ClassMismatch;
         const kb = try self.encodeKeyBytes(K, key);
-        const d = try self.collectionDelta(serial, meta);
         if (meta.unique_keys) {
-            // A unique put assigns the key: clear any prior entry (snapshot
-            // or earlier staged ops) before inserting the new member.
-            try d.ops.append(self.arena(), .{ .remove = .{ .key = kb, .member = null } });
+            // INSERT-ONLY (spec "Uniqueness policy semantics", decided
+            // 2026-12-03): a put of a key that holds a DIFFERENT member —
+            // in the final staged/snapshot state — conflicts immediately.
+            // Re-keying is explicit: dictRemove then dictPut. Re-putting
+            // the SAME member is an idempotent no-op (stages nothing).
+            const held = try self.dictGet(dict_handle, key);
+            if (held) |h| {
+                if (h.oid.serial != member.oid.serial) return error.DuplicateKey;
+                return; // same member on the same key: nothing to stage
+            }
         }
+        const d = try self.collectionDelta(serial, meta);
         try d.ops.append(self.arena(), .{ .add = .{ .key = kb, .member = member.oid.serial } });
     }
 
@@ -2854,11 +2861,18 @@ pub const Transaction = struct {
         _ = try staging.resolveSerial(self, member);
         const meta = try self.collectionMetaNoDep(coll_serial) orelse return error.NotFound;
         if (meta.key_kind == .set) return error.ClassMismatch;
+        if (meta.unique_keys) {
+            // INSERT-ONLY on unique dicts (spec "Uniqueness policy
+            // semantics"): a key held by a DIFFERENT member conflicts at
+            // stage time. Same member re-put = idempotent no-op.
+            const held = try self.dictGetRaw(coll_serial, key);
+            if (held) |h| {
+                if (h != member) return error.DuplicateKey;
+                return;
+            }
+        }
         const d = try self.collectionDelta(coll_serial, meta);
         const kb = try self.arena().dupe(u8, key);
-        if (meta.unique_keys) {
-            try d.ops.append(self.arena(), .{ .remove = .{ .key = kb, .member = null } });
-        }
         try d.ops.append(self.arena(), .{ .add = .{ .key = kb, .member = member } });
     }
 

@@ -959,8 +959,6 @@ pub fn seedWorld(db: *zom.Database) !usize {
         .{ .a = 3, .dir = "west", .b = 1 },
         .{ .a = 2, .dir = "north", .b = 4 },
         .{ .a = 4, .dir = "south", .b = 2 },
-        .{ .a = 3, .dir = "north", .b = 4 },
-        .{ .a = 4, .dir = "south", .b = 3 },
     };
     for (edges) |e| {
         const exit_coll = (try tx.get(refs[e.a], .exits)).?;

@@ -116,17 +116,19 @@ test "the exits graph: seek, no-exit, duplicate edge conflicts" {
     try std.testing.expectEqualStrings("hall", try tx.get(there, .name));
     // hall -> down: no such exit
     try std.testing.expectError(error.NoExit, model.movePlayer(&tx, hero, "down"));
-    // re-adding the same key replaces the entry (dictPut is upsert):
-    // the count stays 1 and the member is the new one.
+    // INSERT-ONLY exits: a put of a live direction held by a DIFFERENT
+    // room conflicts (duplicate edge = DuplicateKey); re-adding the
+    // SAME room is an idempotent no-op.
     const rooms = (try tx.get(world, .rooms)).?;
     const hall = (try tx.dictGet(rooms, "hall")).?;
     const hall_exits = (try tx.get(hall, .exits)).?;
     try std.testing.expectEqual(@as(u64, 3), try tx.dictCount(hall_exits));
     const gh2 = try mkRoom(&tx, world, rooms, "gatehouse2");
-    try tx.dictPut(hall_exits, "south", gh2);
+    try std.testing.expectError(error.DuplicateKey, tx.dictPut(hall_exits, "south", gh2));
     try std.testing.expectEqual(@as(u64, 3), try tx.dictCount(hall_exits));
     const back = (try tx.dictGet(hall_exits, "south")).?;
-    try std.testing.expectEqual(gh2.oid.serial, back.oid.serial);
+    const gatehouse = (try tx.dictGet(rooms, "gatehouse")).?;
+    try std.testing.expectEqual(gatehouse.oid.serial, back.oid.serial); // still the gatehouse
     switch (try tx.commit()) {
         .committed => {},
         .conflict => return error.Conflict,

@@ -156,15 +156,16 @@ test "remote dict: keys as canonical bytes, ordered iteration, overwrite" {
         o2 = (try tx.create(9202, 1, try encodeOrder(a, 20, 2, null))).serial;
         try tx.dictPut(dict, &keyBytes(20), o2);
         try tx.dictPut(dict, &keyBytes(10), o1);
-        // Unique overwrite: key 10 now maps to o2.
-        try tx.dictPut(dict, &keyBytes(10), o2);
+        // INSERT-ONLY: a put of a live key held by a DIFFERENT member is
+        // rejected by the authority at stage time (duplicate_key).
+        try std.testing.expectError(zom.Error.DuplicateKey, tx.dictPut(dict, &keyBytes(10), o2));
         _ = try expectCommittedSeq(try tx.commit(null));
     }
     {
         const tx = try c.begin(.read_only);
         const got = try tx.dictGet(dict, &keyBytes(10));
         try std.testing.expect(got != null);
-        try std.testing.expectEqual(o2, got.?);
+        try std.testing.expectEqual(o1, got.?);
         try std.testing.expect((try tx.dictGet(dict, &keyBytes(999))) == null);
 
         // Ordered iteration by canonical key bytes (big-endian integers:
@@ -174,7 +175,7 @@ test "remote dict: keys as canonical bytes, ordered iteration, overwrite" {
         var kb1: [8]u8 = undefined;
         _ = zom.encodeKey(i64, 10, &kb1);
         try std.testing.expectEqualSlices(u8, &kb1, entries[0].key);
-        try std.testing.expectEqual(o2, entries[0].member);
+        try std.testing.expectEqual(o1, entries[0].member);
         _ = try tx.commit(null);
     }
 }
