@@ -454,11 +454,23 @@ pub fn bumpClassExtentVersions(tx: *Transaction, new_seq: u64) Error!void {
         }
     }
     {
+        // deleted_classes is the authoritative serial->class map for
+        // deletions (recorded by delete/deleteBySerial at stage time).
+        // The SQL fallback below cannot serve created-then-deleted
+        // objects: their rows never existed, so the extent bump for
+        // their class would be silently skipped. Prefer the map; the
+        // SQL walk stays for entries the map somehow lacks.
+        var it = tx.deleted_classes.iterator();
+        while (it.next()) |e| {
+            const class_id = e.value_ptr.*;
+            if (class_id != 0) try classes.put(a, class_id, {});
+        }
         var stmt = try tx.db.prepareCached("SELECT class_id FROM objects WHERE serial = ?;");
         defer stmt.reset();
-        var it = tx.deleted.iterator();
-        while (it.next()) |e| {
+        var it2 = tx.deleted.iterator();
+        while (it2.next()) |e| {
             const serial = e.key_ptr.*;
+            if (tx.deleted_classes.contains(serial)) continue;
             stmt.reset();
             try stmt.bindInt(1, @intCast(serial));
             if (try stmt.step() == .row) {
