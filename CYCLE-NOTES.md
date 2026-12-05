@@ -2906,3 +2906,32 @@ a dedicated outbox-pager test. Full suite green Debug AND ReleaseSafe.
 examples/dungeon; (b) spec-vs-implementation conformance pass toward 1.0;
 (c) prune script should also drop stale `h/` manifest entries referencing
 pruned `o/` dirs.
+
+## 2026-12-05 (cycle) — two-client concurrent move conflict test (item a done)
+
+**What**: New `dungeon_wire_test.zig` test: two clients `begin` against the
+SAME snapshot, each stages an opposite move for the same hero (exit-seek +
+payload splice via a `stageMove` helper — `movePlayerWire`'s body minus the
+commit), then commit sequentially. Pinned: first committer wins; the
+overlapping commit returns a VALUE conflict (`.edition_mismatch` or
+`.reference_conflict`, `.serial ==` the hero, `.found_edition >
+.expected_edition`) — never a silent overwrite; a final read-only tx proves
+exactly one move landed (hero in the winner's room, loser's target absent);
+the loser then retries optimistically through `movePlayerWire` and succeeds.
+
+**Learned**: Zig rejects doc comments (`///`) on `test` blocks — use `//`.
+The staged-commit shape (begin both txns before either commits) is the
+minimal deterministic way to force a conflict over the wire; no sleeps or
+thread coordination needed. Both wire-arena rules held (per-client arenas;
+no ChangeBatch deinit in this test).
+
+**Tests**: Full suite green Debug exit 0 AND ReleaseSafe exit 0, zero
+'failed command' ghost lines this time; `zig build run` demo OK. Committed
+a33309d and pushed.
+
+**Next-cycle candidates**: (a) spec-vs-implementation conformance pass
+toward 1.0 (item d — now the only remaining queue item); (b) prune script
+manifest-consistency sweep (drop stale `h/` entries whose `o/` dirs are
+gone) — two cycles have now hit it; (c) optionally pin the conflict's
+exact kind once the server's per-field validation order is stable (the
+test currently accepts either edition_mismatch or reference_conflict).
