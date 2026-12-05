@@ -8,6 +8,46 @@ C) Build a small example project in examples/
 Read the dated entries below before starting — don't repeat, and check what
 the last cycle flagged for follow-up.
 
+## 2026-12-05 (cycle) — spec-vs-implementation conformance pass toward 1.0 (item d, first tranche)
+
+**What**: Systematic audit of spec.md's normative claims against the shipped
+runtime. Verified programmatically: every acceptance ID T-01..T-34 is
+referenced by at least one test in `tests/` (the reconciliation note's claim
+is true, now stated as audited rather than asserted). Verified in source:
+token-authenticated `open_session` + connection-bound session/db_id/incarnation
+checks satisfy the envelope's "authentication before object access"; the v13
+change batch durably writes `changed_extent_ids` (commit_apply INSERT +
+get_changes read-back + wire decode); read-only commits validate-only and
+never create a commit sequence. Spec.md updates (commit 7be23c1): status table
+corrected 46 ops @ v11 → 49 ops @ v13 with the auth face documented; the
+envelope's "Deadlines and cancellation" MUST recorded as an explicit known gap
+(no per-request wire deadline — enforced equivalents are max_duration_ms at
+commit, connection-teardown aborts, and frame/input caps; wire deadlines would
+need async dispatch); Repairs section marked partially implemented (certifier
+is read-only and mutates nothing; NO operator-facing repair-plan/rebuild flow
+exists); "Known divergences" rewritten as a dated conformance audit with the
+remaining unreconciled list (milestone exit-criterion wording, SCM subsystem
+has no spec section, repair mode missing).
+
+**Learned**: The audit's highest-value finding was not code — it was the
+reconciliation record drifting two protocol versions behind the wire (46 @ v11
+vs actual 49 @ v13), which is exactly the failure mode a conformance pass
+exists to catch. `Op` enum count (49 incl. open_session, excl. the trailing
+`};` comma) is the quick cross-check. Genuine 1.0 gaps surfaced: repair mode
+(spec Repairs MUST-list, biggest), per-request wire deadlines, SCM spec
+section.
+
+**Tests**: No behaviour change — spec.md only. `zig build test` Debug exit 0,
+ReleaseSafe exit 0, `zig build run` demo OK.
+
+**Next-cycle candidates**: (a) repair-mode flow (certifier Problem → plan →
+authorised apply → re-certify, per the Repairs MUST-list) — the largest
+remaining 1.0 gap; (b) SCM subsystem spec section (src/scm/ shape: lex/parse/
+ir/map front half + load/interp runtime half); (c) milestone exit-criterion
+rewording to the protocol-versioning scheme; (d) prune script manifest-
+consistency sweep (stale `h/` entries whose `o/` dirs are gone — hit two
+cycles running).
+
 ### 2026-12-03 — cycle: protocol v12 — seq_append/seq_entries on the wire (commit pending)
 
 Done (option A — the item flagged three times running, including the
