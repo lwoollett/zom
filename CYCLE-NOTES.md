@@ -8,6 +8,50 @@ C) Build a small example project in examples/
 Read the dated entries below before starting — don't repeat, and check what
 the last cycle flagged for follow-up.
 
+## 2026-12-05 (cycle) — repair mode: spec Repairs MUST-list closed (1.0 gap #1)
+
+**What**: `src/diagnostics/repair.zig` — the operator-facing repair flow the
+conformance audit flagged as the largest remaining 1.0 gap. `planRepairs`
+(authority gate → typed `Action` union over DERIVED state only: edge
+inventory, collection membership, member-key index, owned-collection owner
+columns; `Refusal`s for authoritative-side damage — dangling targets, decode
+failures, layout/class mismatch, malformed + duplicate unique keys, ownership
+cycles) and `applyRepairs` (`backupTo` or explicit waiver; ONE `BEGIN
+IMMEDIATE..COMMIT` under the db mutex with the `durable_committed` errdefer
+pattern; `repair_plan`/`repair_apply`/`repair_*` audit events; fresh full
+`certify()` returned in `Outcome`). Multi-member dynamic references stay
+edge-authoritative and are never deleted by repair (mirrors the certifier's
+skip). `Database.planRepairs`/`applyRepairs` wrappers; types exported in
+root.zig. `tests/repair_test.zig`: five tests — authority rejection +
+audited waiver refusal, edge-insert repair with backup + reopen durability,
+membership rebuild, dangling-reference refusal surfacing in the re-run
+checks, and a two-damage transactional apply. Spec Repairs note rewritten to
+Implemented (library face; no wire op — deliberate, repairs are operator
+not client surface). Committed a737ba7.
+
+**Learned**: Zig 0.17 list: `ArrayList.toOwnedSlice(alloc)` (not `.items`)
+when a returned struct frees its slices — `.items` hands out a pointer the
+list still owns and `plan.deinit()` panics ("free of invalid memory").
+`std.Io.Dir.cwd().readFile(io, path, &buf)` / `.statFile(io, path, .{})`
+take `std.testing.io` — the old `std.fs.cwd()` face is gone. `columnBlob`
+slices die on the NEXT `step()` of the SAME statement (the certifier buffers
+`last_key`; the repair planner now copies the stored member-key before the
+staleness check steps again). The AGENTS.md `Ref`-alias shadow trap hit
+again in the new test file. Test-design: damage must be VISIBLE to the
+certifier's walk — a membership row pointing at a nonexistent collection
+serial is never scanned; corrupt the seeded serials (4 = set) instead. And
+event-log reads require `db.close()` FIRST (libc stdio flush).
+
+**Tests**: Full suite green Debug exit 0 AND ReleaseSafe exit 0, zero
+failed-command lines; `zig build run` demo OK.
+
+**Next-cycle candidates**: (a) repair-mode REMOTE face if Luke wants
+operator tooling over the wire (protocol op + server dispatch + client
+mirror — decide policy first: who may repair?); (b) SCM subsystem spec
+section (src/scm/ lex/parse/ir/map + load/interp); (c) milestone
+exit-criterion rewording to the protocol-versioning scheme; (d) prune
+script manifest-consistency sweep (stale `h/` entries — hit three cycles).
+
 ## 2026-12-05 (cycle) — spec-vs-implementation conformance pass toward 1.0 (item d, first tranche)
 
 **What**: Systematic audit of spec.md's normative claims against the shipped
