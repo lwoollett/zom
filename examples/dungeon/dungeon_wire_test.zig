@@ -228,6 +228,118 @@ test "wire: the quest log appends via seq ops, freezes entries, reads back in or
     try std.testing.expectEqual(entries[1].serial, entries2[1].serial);
 }
 
+// Two clients staging moves for the SAME hero from the same snapshot:
+// both begin before either commits, both splice a different target
+// room into the Player payload, and the second commit must lose with
+// a value conflict on the hero's row — never silently overwrite.
+test "wire: two clients race one hero's move — one commits, the loser gets a conflict, retry wins" {
+    var env = try Env.init(true);
+    defer env.deinit();
+    const c1 = try env.client();
+    defer c1.close();
+    const c2 = try env.client();
+    defer c2.close();
+
+    var arena1_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena1_state.deinit();
+    const arena1 = arena1_state.allocator();
+    var arena2_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena2_state.deinit();
+    const arena2 = arena2_state.allocator();
+
+    const j = try model.joinPlayer(c1, arena1, "ronan");
+    const serial = switch (j) {
+        .joined => |s| s,
+        else => return error.TestUnexpectedResult,
+    };
+    // Stage the race in the hall: it has two opposite exits (south to
+    // the gatehouse, east to the shrine).
+    _ = switch (try model.movePlayerWire(c1, arena1, serial, "north")) {
+        .moved => |s| s,
+        else => return error.TestUnexpectedResult,
+    };
+
+    const wireClass = model.wireClassId(model.Player);
+    const wireLayout = model.wireLayout(model.Player);
+    const roomProp = model.wirePropId(model.Player, "room");
+
+    // Both clients begin BEFORE either commits: both read the hero in
+    // the hall from the same snapshot.
+    const t1 = try c1.begin(.read_write);
+    const t2 = try c2.begin(.read_write);
+    const there1 = try stageMove(c1, t1, arena1, serial, "south", roomProp, wireClass, wireLayout);
+    const there2 = try stageMove(c2, t2, arena2, serial, "east", roomProp, wireClass, wireLayout);
+    try std.testing.expect(there1.old_room != there1.target);
+    try std.testing.expectEqual(there1.old_room, there2.old_room);
+
+    // First committer wins; the overlapping second commit must return
+    // a VALUE conflict on the hero's serial (not an error, not a
+    // silent overwrite).
+    switch (try t1.commit(null)) {
+        .committed => {},
+        .conflict => return error.TestUnexpectedResult,
+    }
+    const loser = switch (try t2.commit(null)) {
+        .committed => return error.TestUnexpectedResult,
+        .conflict => |cf| cf,
+    };
+    try std.testing.expectEqual(serial, loser.serial);
+    try std.testing.expect(loser.kind == .edition_mismatch or loser.kind == .reference_conflict);
+    try std.testing.expect(loser.found_edition > loser.expected_edition);
+
+    // Exactly one move landed: the hero is in the winner's room, and
+    // the loser's target was never applied.
+    {
+        const tx = try c1.begin(.read_only);
+        defer _ = tx.commit(null) catch {};
+        const ph = try model.playerBySerial(tx, arena1, serial);
+        try std.testing.expectEqual(there1.target, ph.room.?);
+        try std.testing.expect(ph.room.? != there2.target);
+    }
+
+    // The loser retries optimistically on a fresh snapshot: the hero
+    // now sits in the gatehouse, walking north reaches the hall again.
+    const retry = try model.movePlayerWire(c2, arena2, serial, "north");
+    const retried = switch (retry) {
+        .moved => |s| s,
+        .no_exit => return error.TestUnexpectedResult,
+        .conflict_exhausted => return error.TestUnexpectedResult,
+    };
+    try std.testing.expectEqual(there1.old_room, retried);
+}
+
+/// Read the hero + room + exit on a client's transaction and splice the
+/// target room ref into the Player payload (movePlayerWire's body,
+/// minus the commit — so two clients can stage against one snapshot).
+fn stageMove(
+    client: *zom.Client,
+    tx: zom.Client.RemoteTxn,
+    arena: std.mem.Allocator,
+    player_serial: u64,
+    dir: []const u8,
+    room_prop: u32,
+    class_id: u64,
+    layout: u32,
+) !struct { old_room: u64, target: u64 } {
+    const ph = try model.playerBySerial(tx, arena, player_serial);
+    const room_serial = ph.room orelse return error.TestUnexpectedResult;
+    const room = try model.roomBySerial(tx, arena, room_serial);
+    const target = (try tx.dictGet(room.exits, dir)) orelse return error.TestUnexpectedResult;
+
+    var buf: [24]u8 = undefined;
+    @memcpy(buf[0..16], client.database_id[0..16]);
+    std.mem.writeInt(u64, buf[16..24], target, .little);
+    const spliced = try zom.codec.replaceProperty(
+        arena,
+        (try tx.read(player_serial)).payload,
+        room_prop,
+        .reference,
+        buf[0..24],
+    );
+    try tx.update(player_serial, class_id, layout, spliced);
+    return .{ .old_room = room_serial, .target = target };
+}
+
 test "wire: the outbox pager records mutation events in order" {
     var env = try Env.init(true);
     defer env.deinit();
