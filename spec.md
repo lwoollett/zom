@@ -1890,7 +1890,18 @@ Ambiguous business data MUST NOT be “repaired” by guessing.
 > is NO repair-mode flow yet: no explicit-authority gate, no repair plan, no
 > derived-index rebuild command (the commit path's membership repair pass is an
 > internal apply-step, not the spec's operator-facing repair). Recorded as an
-> open gap toward 1.0, not a silent divergence.
+> [Implemented (2026-12-05 cycle, commit a737ba7)] The operator-facing
+> repair flow lives in `src/diagnostics/repair.zig`
+> (`Database.planRepairs` / `Database.applyRepairs`, exported through
+> `src/root.zig`): explicit-authority gate (MUST 1), typed repair plan
+> over derived state only (MUST 2-3), `backupTo` or explicit waiver
+> (MUST 4), one transactional apply on the writer (MUST 5), structured
+> `repair_*` audit events (MUST 6), and a fresh full certifier run
+> returned in the outcome (MUST 7). Authoritative-side damage (dangling
+> reference targets, decode failures, business keys, ownership cycles)
+> is REFUSED, never guessed. Remaining nuance: the plan is a library
+> face, not a remote/wire surface — an operator drives it from embedded
+> code; no protocol op exposes it.
 
 ## Security model
 
