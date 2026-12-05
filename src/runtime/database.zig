@@ -1072,6 +1072,30 @@ pub const Database = struct {
         return @import("../diagnostics/certifier.zig").certify(self, alloc);
     }
 
+    /// Operator-facing repair mode (spec "Repairs"): build the repair
+    /// plan from a certifier pass. Read-only; requires `opts.authorized`.
+    pub fn planRepairs(
+        self: *Database,
+        alloc: std.mem.Allocator,
+        opts: @import("../diagnostics/repair.zig").Options,
+    ) !@import("../diagnostics/repair.zig").Plan {
+        _ = self.certifier_scratch.reset(.retain_capacity);
+        return @import("../diagnostics/repair.zig").planRepairs(self, alloc, opts);
+    }
+
+    /// Operator-facing repair mode (spec "Repairs"): apply a plan with
+    /// backup-or-waiver, transactionally, then re-certify. Requires
+    /// `opts.authorized`. Caller owns the outcome (`outcome.deinit()`).
+    pub fn applyRepairs(
+        self: *Database,
+        alloc: std.mem.Allocator,
+        plan: *const @import("../diagnostics/repair.zig").Plan,
+        opts: @import("../diagnostics/repair.zig").Options,
+    ) !@import("../diagnostics/repair.zig").Outcome {
+        _ = self.certifier_scratch.reset(.retain_capacity);
+        return @import("../diagnostics/repair.zig").applyRepairs(self, alloc, plan, opts);
+    }
+
     /// Reachability analysis (spec "Garbage collection": the future
     /// reachability tool). READ-ONLY — reports unreachable-object
     /// candidates; never deletes. Caller owns the report and must call

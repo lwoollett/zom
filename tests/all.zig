@@ -30,4 +30,5 @@ comptime {
     _ = @import("scm_load_test.zig");
     _ = @import("scm_interp_test.zig");
     _ = @import("reachability_test.zig");
+    _ = @import("repair_test.zig");
 }
