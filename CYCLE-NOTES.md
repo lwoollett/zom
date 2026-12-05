@@ -8,6 +8,49 @@ C) Build a small example project in examples/
 Read the dated entries below before starting — don't repeat, and check what
 the last cycle flagged for follow-up.
 
+## 2026-12-05 (cycle) — conformance tranche 3: SCM spec section + milestone reconciliation (commit 389f27f, pushed)
+
+**What**: Item (d) continues. Three spec.md closures, zero behaviour change:
+(1) NEW "SCM subsystem (Jade `.scm` schema interpreter)" section — module
+decomposition (all ten src/scm/ files, pure-front-half vs runtime split),
+loader mapping rules (controller→Root, restrict+member-key dicts,
+cascade parent refs, auto-increment detection, deferred owned
+collections, relationship_id-0 PEER refs, the `jade.<Class>[.<field>]`
+hash32 id scheme), interpreter contract (host owns transactions — JADE
+begin/commit/rollback are depth-counted no-ops; loud failure outside the
+measured surface), and the two pinning test suites. Every claim
+verified against source before writing (hash scheme at load.zig:40/53,
+controller-ref drop in interp.zig header). (2) Milestone exit-criteria
+carry a reconciliation note: original wording kept as design text; the
+shipped gate is protocol_version (v13) + open_session negotiation, exit
+audited as the T-01..T-34 band + generative green + the reconciliation
+table current. (3) The Repairs note was GARBLED from the last cycle's
+edit — two overlapping reconciliation markers ("Partially implemented…
+Recorded as an [Implemented…") left stale "NO repair-mode flow exists"
+contradicting the implemented text three sentences later. Folded into
+one Implemented marker. The conformance-audit paragraph now lists
+exactly ONE unreconciled item: per-request wire deadlines.
+
+**Learned**: Doc-only cycles still need the verification pass — the
+garbled Repairs note was shipped green by the a737ba7 cycle because
+spec edits have no test oracle; a re-read of every note touched by the
+previous cycle's edit is the cheap substitute. Also: zig moved to
+`~/opt/zig-aarch64-linux-0.17.0/bin`→ wait, NO — the binary is at
+`~/opt/zig-aarch64-linux-0.17.0/zig` (no `bin/` subdir); the PATH the
+cycle notes have been using (`.../bin`) silently resolved zig from
+somewhere else or failed with 127. Use `PATH=$HOME/opt/zig-aarch64-linux-0.17.0:$PATH`.
+
+**Tests**: Full suite green Debug exit 0 AND ReleaseSafe exit 0, ZERO
+failed-command lines in either log; `zig build run` demo OK (7 commits,
+order/line output as expected). Prune script hardened in the same
+cycle (see infra note): manifest-consistency sweep added.
+
+**Next-cycle candidates**: (a) per-request wire deadlines — the LAST
+unreconciled conformance item (needs async dispatch; a real design
+decision, record it either way); (b) repair-mode REMOTE face (policy
+first: who may repair over the wire?); (c) verify the zig PATH note
+above and correct this entry if the toolchain moved again.
+
 ## 2026-12-05 (cycle) — repair mode: spec Repairs MUST-list closed (1.0 gap #1)
 
 **What**: `src/diagnostics/repair.zig` — the operator-facing repair flow the
