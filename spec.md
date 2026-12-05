@@ -38,7 +38,7 @@ inline note marks it; the notes below state what the implementation actually doe
 
 | Area | Spec said | Implementation status |
 |---|---|---|
-| Protocol envelope & operations | 13 abstract operations (`OpenSession` … `AllInstances`) | All 13 delivered; the wire carries 46 concrete ops at protocol v11 (v2 auto-ids/auto-increment, v3 class-extent scans, v4 blessed scalars + S4.4 in-place sequence ops, v5 durable outbox `emit_event` + keyed member-dictionary seeks + schema metadata, v6 `read_objects` carries the stored `class_id`, v7 full method descriptors + wire discovery, v8 per-descriptor hash pin + duplicate-id rejection, v9 `get_status` diagnostics, v10 dynamic membership ops on the wire, v11 `build_payload` — server-side canonical payload construction from (name, value) pairs, the wire face of `Transaction.buildRawPayload`; v12 `seq_append`/`seq_entries`; v13 the change batch carries `changed_extent_ids` — the spec's Change-stream MUST list is now written in full). "StageMutations" is realised as individual stage ops; "ReadCollectionRange" as the set/dict/mk entry + seek ops. |
+| Protocol envelope & operations | 13 abstract operations (`OpenSession` … `AllInstances`) | All 13 delivered; the wire carries 49 concrete ops at protocol v13 (v2 auto-ids/auto-increment, v3 class-extent scans, v4 blessed scalars + S4.4 in-place sequence ops, v5 durable outbox `emit_event` + keyed member-dictionary seeks + schema metadata, v6 `read_objects` carries the stored `class_id`, v7 full method descriptors + wire discovery, v8 per-descriptor hash pin + duplicate-id rejection, v9 `get_status` diagnostics, v10 dynamic membership ops on the wire, v11 `build_payload` — server-side canonical payload construction from (name, value) pairs, the wire face of `Transaction.buildRawPayload`; v12 `seq_append`/`seq_entries`; v13 the change batch carries `changed_extent_ids` — the spec's Change-stream MUST list is now written in full). "StageMutations" is realised as individual stage ops; "ReadCollectionRange" as the set/dict/mk entry + seek ops. Authentication precedes object access exactly as the envelope requires: `open_session` carries a 16-byte token checked against the authority's token; every subsequent request on that connection must echo the connection-bound session id (mismatch → `permission_denied`), plus db_id and incarnation cross-checks. |
 | Subscription targets (P2 SHOULD) | object, class, collection, named topic | All four implemented (`Subscription` union: `.all` / `.object` / `.class` / `.collection` / `.topic`); resync bypasses every filter by design. Embedded surface only — no wire subscribe-filter payload. |
 | Delivery rules | callbacks outside the coordinator, not inside the committing transaction | Pinned by test; the runtime's only invoked application code is the embedded notification callback. There is no client callback channel: the wire protocol has no operation that lets a method body invoke code on the calling client, so the re-entrancy SHOULD below is satisfied by construction. |
 | Server execution descriptor | six descriptor fields | All six exist. `transaction_mode` (`.read_only`/`.read_write`) and `resource_limits.max_input_bytes` are enforced in dispatch; `input_schema`/`output_schema`/`authorisation_policy` are descriptive labels only — no P2 schema or authorisation language exists. get_metadata advertises every descriptor with a hash pin so a changed-under-stable-id descriptor is detectable. |
@@ -48,11 +48,17 @@ inline note marks it; the notes below state what the implementation actually doe
 | Inspection API (P1 MUST) | eleven inspection points | `Database.inspect()` exposes ALL eleven points: authority state, epochs, object/collection/edge/outcome counts, per-open transaction begun/completed/discarded counters, snapshot position, object/collection access counts, commit-latency estimate + per-`ConflictKind` conflict histogram, notification backlog/subscribers, WAL checkpoint + freelist status, migration-shadow state; the wire `get_status` op (protocol v9) serves the same snapshot remotely. |
 | Resource controls | lifetime, read-set, staged-byte, cursor limits | `Limits` enforces max_duration_ms, max_reads, max_staged_objects, max_staged_bytes, max_iterators per transaction; the wire adds per-method `max_input_bytes` and a 1 MiB frame cap. `max_iterators` is the cursor-count limit: every materializing scan face (typed `setIter`/`dictIter`/`seqIter`/`mkIter`/`inverseOf`/`allInstances` and the Raw wire faces `setMembersRaw`/`seqMembersRaw`/`dictIterRaw`/`mkIterRaw`/`inverseOfRaw`) charges one shared per-transaction counter; point lookups (`mk_get`, `dict_get`, `set_contains`, reads) are covered by `max_reads` instead. The Raw dict faces enforce `max_key_len` at the stage/seek site (`KeyTooLong` → wire `invalid_argument`), so an oversized remote key can never commit and poison later scans. |
 
-Known divergences NOT yet reconciled: the acceptance-test band (T-01..T-34) is fully
-covered by `tests/`, but the milestone tables' exit-criterion wording predates the
-protocol versioning scheme; the SCM subsystem (Jade schema interpreter, `src/scm/`)
-and the S4 arc (compound/reference member keys, blessed scalar kinds) are documented
-in README rather than here.
+Conformance audit 2026-12-05: the acceptance-test band (T-01..T-34) was verified
+programmatically — every ID is referenced by at least one test in `tests/`, and
+the S4 arc now HAS spec sections (S4.2 compound/reference member keys, S4.3
+blessed scalar kinds, S4.4 in-place sequence operations) rather than living only
+in the README. Still NOT reconciled: (1) the milestone tables' exit-criterion
+wording predates the protocol versioning scheme; (2) the SCM subsystem (Jade
+`.scm` front half + schema interpreter, `src/scm/`) has test coverage
+(`scm_load_test`, `scm_interp_test`) but no spec section; (3) repair mode — the
+logical certifier is implemented read-only (`certify()` reports, never mutates)
+and no explicitly-authorised repair-plan flow exists (see the Repairs row
+above).
 
 ## Design boundaries
 
@@ -1613,6 +1619,16 @@ Remote transactions MUST have maximum lifetime, read-set size, staged-byte size,
 > cursor-count limit is `max_iterators`: every materializing scan face — the typed
 > iterators AND the Raw faces the wire uses — charges one shared per-transaction
 > counter (see "Implementation status").
+>
+> Deadlines and cancellation: there is no per-request wire deadline field. The
+> enforced equivalents are (a) the per-transaction `max_duration_ms` limit checked
+> at `commit` (overrun → `TransactionExpired`), (b) connection teardown — a
+> dropped connection aborts every transaction the connection owned and releases
+> its resources, and (c) `max_iterators`/`max_input_bytes`/frame-cap bounds that
+> stop unbounded work per request. A blocking single-thread-per-connection server
+> cannot cancel a request already in dispatch; adding wire-level deadlines would
+> require async dispatch and is recorded here as an explicit, known gap rather
+> than a silent divergence.
 
 ### Server execution
 
@@ -1864,6 +1880,17 @@ Repair mode MUST:
 Derived indexes may be rebuilt automatically.
 
 Ambiguous business data MUST NOT be “repaired” by guessing.
+
+> [Partially implemented (spec v0.2 reconciliation, audited 2026-12-05)] The
+> logical certifier (`Database.certify()`, `src/diagnostics/certifier.zig`)
+> implements the read-only DEFAULT: it checks decoding/class validity, reference
+> existence + class compatibility, edge↔payload agreement, membership
+> inventory, collection-key well-formedness, unique-dictionary constraints, and
+> ownership acyclicity — reporting structured `Problem`s, never mutating. There
+> is NO repair-mode flow yet: no explicit-authority gate, no repair plan, no
+> derived-index rebuild command (the commit path's membership repair pass is an
+> internal apply-step, not the spec's operator-facing repair). Recorded as an
+> open gap toward 1.0, not a silent divergence.
 
 ## Security model
 
