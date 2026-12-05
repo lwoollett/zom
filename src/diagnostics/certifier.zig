@@ -55,8 +55,10 @@ pub const Report = struct {
 };
 
 /// Edges implied by descriptor-backed dynamic reference properties
-/// (registry descriptors; independent of class registration).
-fn dynamicExpectedEdges(db: anytype, class_id: u64, payload: []const u8, alloc: std.mem.Allocator) ![]const registry_mod.Edge {
+/// (registry descriptors; independent of class registration). Shared
+/// with the repair planner, which reproduces the same payload-implied
+/// edge set the certifier checks against.
+pub fn dynamicExpectedEdges(db: anytype, class_id: u64, payload: []const u8, alloc: std.mem.Allocator) ![]const registry_mod.Edge {
     var out: std.ArrayList(registry_mod.Edge) = .empty;
     for (db.registry.dynamicPropertiesOf(class_id)) |desc| {
         if (desc.kind != .reference) continue;
