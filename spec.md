@@ -52,13 +52,13 @@ Conformance audit 2026-12-05: the acceptance-test band (T-01..T-34) was verified
 programmatically — every ID is referenced by at least one test in `tests/`, and
 the S4 arc now HAS spec sections (S4.2 compound/reference member keys, S4.3
 blessed scalar kinds, S4.4 in-place sequence operations) rather than living only
-in the README. Still NOT reconciled: (1) the milestone tables' exit-criterion
-wording predates the protocol versioning scheme; (2) the SCM subsystem (Jade
-`.scm` front half + schema interpreter, `src/scm/`) has test coverage
-(`scm_load_test`, `scm_interp_test`) but no spec section; (3) repair mode — the
-logical certifier is implemented read-only (`certify()` reports, never mutates)
-and no explicitly-authorised repair-plan flow exists (see the Repairs row
-above).
+in the README. Repair mode is Implemented as of commit a737ba7 (see the Repairs
+section). Also reconciled since the first audit: the SCM subsystem has a spec
+section (below "Dynamic properties"), and the milestone exit-criteria carry a
+reconciliation note mapping them onto the protocol-versioning scheme (both
+2026-12-05, tranche 3). Still NOT reconciled: (1) per-request wire deadlines
+("Deadlines and cancellation" — no per-request wire deadline; the enforced
+equivalents are listed in the Protocol envelope row).
 
 ## Design boundaries
 
@@ -1793,6 +1793,109 @@ tx.setDynamic(ref, property_id, value)
 
 Dynamic reference properties MUST obey the same lifetime and integrity rules as static references.
 
+## SCM subsystem (Jade `.scm` schema interpreter)
+
+zom embeds a JADE `.scm` schema front half and a runtime schema
+interpreter (`src/scm/`) so an existing JADE application's schema —
+class/attribute/reference/method declarations — can be loaded and its
+method bodies EXECUTED against descriptor-backed dynamic classes,
+without generating Zig structs. It is the runtime-facsimile track of
+the compatibility target stated in the Purpose section: behavioural
+concepts, never JADE database formats. This section describes the
+shipped shape; it is a subsystem description, not a new conformance
+surface — the runtime invariants (INV-01…INV-16) apply unchanged to
+every transaction the interpreter drives.
+
+### Module decomposition
+
+```text
+src/scm/
+  scm.zig    standalone module root (re-exported as zom.scm) — the
+             PURE front half imports no zom-runtime types
+  lex.zig    .scm schema tokenizer (corpus grammar; BOM-tolerant;
+             fails loud on unexpected characters)
+  parse.zig  recursive-descent parser → IR; unknown sections,
+             modifiers, or statement shapes are ERRORS with file:line,
+             never silent skips; typeSources method bodies are scanned
+             at character level (balanced braces, string/char-aware)
+  ir.zig     source-ordered IR (Schema/Class/Attr/Ref/Method …);
+             dumpable as canonical JSON for corpus-hash pinning;
+             mapping decisions live in map.zig, never here
+  map.zig    the JADE → zom mapping TABLE (attribute type table,
+             reference role analysis) as data; every mapping judgment
+             leaves a Decision record so a golden-diff report can
+             explain every divergence
+  jtok.zig   JADE method-body tokenizer — ONE tokenizer shared by the
+             converter's translator and the runtime interpreter, so a
+             statement the codegen accepts parses identically at
+             runtime
+  stmt.zig   token-stream statement parser (newlines insignificant;
+             closers TYPE-CHECKED against the block being closed — a
+             mismatched `end*` fails loudly with a line number)
+  load.zig   runtime loader: maps the parsed IR onto
+             `DynamicClassDesc` declarations for
+             `Database.registerDynamicClass`, mirroring the
+             converter's emitter (same role analysis, same dictionary
+             rules, same auto-increment detection)
+  interp.zig tree-walking method interpreter executing `.scm` method
+             bodies through the zom raw face
+  ddx.zig    `.ddx` form-definition (XML) parsing + HTML rendering —
+             layout only; behaviour stays in the .scm methods
+```
+
+### Loader mapping rules
+
+`load.zig` (entry `load`/`loadOptions` → `LoadResult`: registration-
+ordered classes, parents before children, synthetic Root first when a
+controller class is present, plus the decision log):
+
+- Controller class singleton → the schema Root;
+  `<controller>.firstInstance` resolves to it.
+- Keyed dictionaries owned by the controller → synthetic Root with
+  restrict + member-key relationships.
+- `explicitEmbeddedInverse` parent refs → cascade-owned relationships.
+- Owner-first compound keys / domain-owned single keys → member keys.
+- Auto-increment detection from `lastInstance.id + 1` markers in
+  create bodies (see "Auto-increment properties").
+- Owned collections (Array/DynaDictionary refs) are DEFERRED — the
+  ref is skipped and recorded, not registered (recorded divergence
+  from the converter's emitter).
+- PEER references (`explicitInverse` to domain classes) register as
+  descriptor-backed dynamic reference properties — relationship_id-0
+  edges the commit pipeline validates, slightly STRICTER than the
+  typed surface.
+
+Class and property ids are derived by the same `auto_id.hash32`
+scheme as the converter (`jade.<Class>` / `jade.<Class>.<field>`),
+so a converter-generated application and an interpreted one agree on
+ids.
+
+### Interpreter contract
+
+The interpreter executes method bodies against descriptor-defined
+classes through the raw transaction face; the HOST owns transactions —
+`beginTransaction`/`commit`/`rollback` inside JADE method bodies are
+depth-counted no-ops, never nested transaction control. Supported
+surface: vars/constants, assignment (incl. compound), if/elseif/else,
+while, foreach, switch/case, begin/end grouping, return, create/
+delete, field reads/writes (scalars + references), class statics
+(`firstInstance`/`lastInstance`), virtual method dispatch through the
+registered inheritance hierarchy, scalar natives, int/text/bool
+operators with `&` concatenation. Anything outside the measured
+surface fails LOUD with the construct named — never silently skipped
+(the one deliberate exception: controller-ref writes are dropped with
+a note, mirroring the loader). Every method body executes inside a
+host-provided zom transaction, so snapshots, validation, editions,
+and the certifier see interpreter writes exactly as if a native
+client had made them.
+
+### Testing
+
+`tests/scm_load_test.zig` (mapping/registration decisions) and
+`tests/scm_interp_test.zig` (method execution) pin the subsystem; the
+interpreter is also exercised by the full-suite generative and
+remote suites through the examples that drive it.
+
 ## Diagnostics and certification
 
 ### Inspection API
@@ -1881,16 +1984,13 @@ Derived indexes may be rebuilt automatically.
 
 Ambiguous business data MUST NOT be “repaired” by guessing.
 
-> [Partially implemented (spec v0.2 reconciliation, audited 2026-12-05)] The
+> [Implemented (spec v0.2 reconciliation, audited 2026-12-05)] The
 > logical certifier (`Database.certify()`, `src/diagnostics/certifier.zig`)
 > implements the read-only DEFAULT: it checks decoding/class validity, reference
 > existence + class compatibility, edge↔payload agreement, membership
 > inventory, collection-key well-formedness, unique-dictionary constraints, and
-> ownership acyclicity — reporting structured `Problem`s, never mutating. There
-> is NO repair-mode flow yet: no explicit-authority gate, no repair plan, no
-> derived-index rebuild command (the commit path's membership repair pass is an
-> internal apply-step, not the spec's operator-facing repair). Recorded as an
-> [Implemented (2026-12-05 cycle, commit a737ba7)] The operator-facing
+> ownership acyclicity — reporting structured `Problem`s, never mutating.
+> The operator-facing
 > repair flow lives in `src/diagnostics/repair.zig`
 > (`Database.planRepairs` / `Database.applyRepairs`, exported through
 > `src/root.zig`): explicit-authority gate (MUST 1), typed repair plan
@@ -2252,6 +2352,20 @@ Deliver:
 - Fault-injection harness.
 
 **Exit criterion:** T-01 through T-10, T-20 through T-22, and relevant recovery tests pass.
+
+> [Reconciled 2026-12-05 (conformance pass tranche 3)] All four milestones are
+> DELIVERED on this tree; the wording above predates the wire-protocol
+> versioning scheme and is kept as the original design text. The shipped
+> compatibility gate is the protocol version in
+> `src/transport/protocol.zig` (`protocol_version`, v13 as of this audit) plus
+> the schema-stability rules in "Metadata and schema registry": a release
+> pins ONE protocol version, cross-checked against the vendored SQLite
+> amalgamation version at every `Database.open`, and clients negotiate
+> through `open_session`. Milestone exit is now audited as: the acceptance
+> band T-01..T-34 referenced by tests in `tests/` (verified programmatically
+> in the conformance audit), the generative tester green on all seeds in
+> Debug AND ReleaseSafe, and the reconciliation table in "Implementation
+> status" current with the shipped protocol version.
 
 Do not begin distributed caching until this core is demonstrably correct.
 
