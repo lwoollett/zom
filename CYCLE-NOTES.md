@@ -3192,3 +3192,46 @@ unreconciled conformance item (async dispatch, large; decide do-it vs
 formal 1.1 descope); (b) repair-mode REMOTE face (policy first); (c)
 grep the README/docs for durationBudgetMs mentions to update if any
 exist (none found this cycle besides spec.md).
+
+## 2026-12-06 (later cycle) — protocol v15: per-request wire deadlines (conformance done)
+
+**What**: The last cycle's candidate (a) — and with it the LAST
+unreconciled spec divergence: the "Deadlines and cancellation" envelope
+requirement now has a real wire face. Request header carries
+`deadline_ms` (protocol v15, u64 varint, 0 = none, wall-clock ms).
+Server: (1) entry gate in `handleFrame` — an already-expired request is
+refused `request_expired` before session checks touch anything; (2)
+`poll_changes` long-poll ends with the empty batch when whichever of
+the client timeout and the wire deadline expires first; (3) the
+`execute_method` cooperative-bail bracket folds it in —
+`tx.method_deadline_ms` is MIN(descriptor max_duration_ms, wire
+deadline), so `durationBudgetMs()` inside a body sees all three
+budgets, and the post-hoc check refuses an over-wire-deadline result
+(`transaction_expired`) exactly as for the descriptor budget. Client
+face: `Client.deadline_ms` field (default 0) stamped into every
+`beginRequest`. Spec updated in three places (audit header: no
+remaining known gap; Protocol-envelope note; Resource-controls note +
+implementation-status rows through v15).
+
+**Learned**: (1) The sync-dispatch constraint shaped the design: a
+request already executing cannot be pre-empted mid-frame, so the
+deadline is enforced at the three points where work can actually wait
+or overrun (entry, long-poll, method bracket) rather than pretending
+cancellation. (2) Zig rejects doc comments on `test` blocks — AGAIN
+(this cycle lost a compile cycle to it a second time; the rule is now
+twice in CYCLE-NOTES). (3) Testing-allocator leak in a wire test:
+`encodeCustomer(std.testing.allocator, ...)` passed a caller-owned
+encode buffer into `tx.create` — per-client arena is the rule, also
+twice now.
+
+**Tests**: p2 filter run exit 0 first (28 tests). Full suite Debug exit
+0 (3 kill-writer-class ghost lines, each binary rerun standalone on its
+recorded seed: all exit 0) AND ReleaseSafe exit 0 (3 ghosts, all rerun
+exit 0). `zig build run` demo OK. Committed 8627fff.
+
+**Next-cycle candidates**: (a) 1.0 conformance is now CLEAN — the
+natural next work is the repair-mode REMOTE face (policy first, from
+the 2026-12-05 cycle's list); (b) README/docs sweep for protocol
+version mentions (the row in spec.md now says v15; README may lag);
+(c) prune-script manifest sweep remains open infra work (stale `h/`
+entries whose `o/` dirs are gone).
