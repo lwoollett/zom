@@ -58,6 +58,19 @@ pub const Method = struct {
     /// payload, enforced server-side before the body runs. The default
     /// matches the transport frame cap.
     max_input_bytes: u32 = protocol.max_frame_len,
+    /// resource_limits (descriptor field): largest produced output
+    /// payload, enforced server-side after the body runs (spec
+    /// "Resource controls": response size). Default matches the
+    /// transport frame cap — an output that would not fit a frame
+    /// cannot be half-sent.
+    max_output_bytes: u32 = protocol.max_frame_len,
+    /// resource_limits (descriptor field): maximum server-execution
+    /// time for the method body (spec "Resource controls": server-
+    /// execution time), enforced as a wall-clock bracket around `run`
+    /// — checked when the body RETURNS, so a hung body is bounded by
+    /// connection teardown, but an over-long body's result is refused
+    /// and the caller's transaction aborted as untrusted.
+    max_duration_ms: u64 = 60_000,
     input_schema: []const u8 = "",
     output_schema: []const u8 = "",
     authorisation_policy: []const u8 = "",
@@ -80,6 +93,8 @@ pub const Method = struct {
         h.update(std.mem.asBytes(&m.method_id));
         h.update(std.mem.asBytes(&@intFromEnum(m.transaction_mode)));
         h.update(std.mem.asBytes(&m.max_input_bytes));
+        h.update(std.mem.asBytes(&m.max_output_bytes));
+        h.update(std.mem.asBytes(&m.max_duration_ms));
         hashLabel(&h, m.input_schema);
         hashLabel(&h, m.output_schema);
         hashLabel(&h, m.authorisation_policy);

@@ -46,7 +46,7 @@ inline note marks it; the notes below state what the implementation actually doe
 | Conditional relationships (P3 MAY) | conditional inverse membership | Implemented: `relationship.condition` (property-equality, satisfying every "Initial conditions MUST" bullet), evaluated at commit apply, member-key indexing, restart rebuild, inverse reads, and certified both directions. |
 | Dynamic properties (P3 MAY) | runtime-added fields | Implemented beyond the MAY: `tx.getDynamic`/`tx.setDynamic` + wire ops, plus dynamic membership ops (`dynamicMemberAdd`/`Remove`) used by the Jade schema interpreter; dynamic ops are first-class mutation classes (counted in `has_writes`, digested, applied, version-bumped). Protocol v10 puts the membership ops on the wire (`dynamic_member_add`/`remove`/`members`); protocol v11 adds `build_payload` — `RemoteTxn.buildPayload` builds canonical payloads from (name, value) pairs server-side (the wire face of `Transaction.buildRawPayload`), so a remote transaction creates descriptor-class objects without hand-encoding bytes. |
 | Inspection API (P1 MUST) | eleven inspection points | `Database.inspect()` exposes ALL eleven points: authority state, epochs, object/collection/edge/outcome counts, per-open transaction begun/completed/discarded counters, snapshot position, object/collection access counts, commit-latency estimate + per-`ConflictKind` conflict histogram, notification backlog/subscribers, WAL checkpoint + freelist status, migration-shadow state; the wire `get_status` op (protocol v9) serves the same snapshot remotely. |
-| Resource controls | lifetime, read-set, staged-byte, cursor limits | `Limits` enforces max_duration_ms, max_reads, max_staged_objects, max_staged_bytes, max_iterators per transaction; the wire adds per-method `max_input_bytes` and a 1 MiB frame cap. `max_iterators` is the cursor-count limit: every materializing scan face (typed `setIter`/`dictIter`/`seqIter`/`mkIter`/`inverseOf`/`allInstances` and the Raw wire faces `setMembersRaw`/`seqMembersRaw`/`dictIterRaw`/`mkIterRaw`/`inverseOfRaw`) charges one shared per-transaction counter; point lookups (`mk_get`, `dict_get`, `set_contains`, reads) are covered by `max_reads` instead. The Raw dict faces enforce `max_key_len` at the stage/seek site (`KeyTooLong` → wire `invalid_argument`), so an oversized remote key can never commit and poison later scans. |
+| Resource controls | lifetime, read-set, staged-byte, cursor limits | `Limits` enforces max_duration_ms, max_reads, max_staged_objects, max_staged_bytes, max_cascade (the deletion planner's expansion budget), and max_iterators per transaction; the wire adds per-method `max_input_bytes` and a 1 MiB frame cap, plus protocol v14 per-method `max_output_bytes` and `max_duration_ms` on registered methods (response size and server-execution time — enforced in execute_method, hash-pinned, discoverable via get_metadata). `max_iterators` is the cursor-count limit: every materializing scan face (typed `setIter`/`dictIter`/`seqIter`/`mkIter`/`inverseOf`/`allInstances` and the Raw wire faces `setMembersRaw`/`seqMembersRaw`/`dictIterRaw`/`mkIterRaw`/`inverseOfRaw`) charges one shared per-transaction counter; point lookups (`mk_get`, `dict_get`, `set_contains`, reads) are covered by `max_reads` instead. The Raw dict faces enforce `max_key_len` at the stage/seek site (`KeyTooLong` → wire `invalid_argument`), so an oversized remote key can never commit and poison later scans. |
 
 Conformance audit 2026-12-05: the acceptance-test band (T-01..T-34) was verified
 programmatically — every ID is referenced by at least one test in `tests/`, and
@@ -54,9 +54,13 @@ the S4 arc now HAS spec sections (S4.2 compound/reference member keys, S4.3
 blessed scalar kinds, S4.4 in-place sequence operations) rather than living only
 in the README. Repair mode is Implemented as of commit a737ba7 (see the Repairs
 section). Also reconciled since the first audit: the SCM subsystem has a spec
-section (below "Dynamic properties"), and the milestone exit-criteria carry a
+section (below "Dynamic properties"), the milestone exit-criteria carry a
 reconciliation note mapping them onto the protocol-versioning scheme (both
-2026-12-05, tranche 3). Still NOT reconciled: (1) per-request wire deadlines
+2026-12-05, tranche 3), and the Resource-controls nine-point MUST list is
+implemented in full (2026-12-06, tranche 4: `Limits.max_cascade` replaces the
+hard-coded cascade constant; protocol v14 descriptor limits `max_output_bytes`
+and `max_duration_ms` close the response-size and server-execution-time rows).
+Still NOT reconciled: (1) per-request wire deadlines
 ("Deadlines and cancellation" — no per-request wire deadline; the enforced
 equivalents are listed in the Protocol envelope row).
 
@@ -1648,13 +1652,15 @@ resource_limits
 P2 MUST NOT accept arbitrary Zig code from clients.
 
 > [Implemented (spec v0.2 reconciliation)] All six descriptor fields exist.
-> `transaction_mode` and `resource_limits.max_input_bytes` are enforced;
-> the three schema/authz fields are descriptive labels (no P2 schema or
-> authorisation language exists). get_metadata advertises each descriptor
-> with a hash pin, so a descriptor that changes under a stable method id
-> is detectable by clients; duplicate method ids are rejected at
-> registration. No client callback channel exists — see "Transaction
-> placement" below.
+> `transaction_mode` and the `resource_limits` triple — `max_input_bytes`
+> (checked before the body runs), `max_output_bytes` and
+> `max_duration_ms` (checked when it returns; protocol v14) — are
+> enforced; the three schema/authz fields are descriptive labels (no P2
+> schema or authorisation language exists). get_metadata advertises each
+> descriptor with a hash pin over every field including the limits, so a
+> descriptor that changes under a stable method id is detectable by
+> clients; duplicate method ids are rejected at registration. No client
+> callback channel exists — see "Transaction placement" below.
 
 ### Transaction placement
 
@@ -2133,6 +2139,27 @@ Every transaction MUST have limits on:
 - Collection iterator count.
 - Response size.
 - Server-execution time.
+
+> [Implemented (spec v0.2 reconciliation, audited 2026-12-06)] All nine
+> limit classes exist. `Limits` bounds duration (`max_duration_ms`,
+> checked at commit), objects read (`max_reads`), objects staged
+> (`max_staged_objects`), encoded bytes (`max_staged_bytes`), cascade
+> size (`max_cascade`, the deletion-planner's expansion budget —
+> default 1000), and the collection iterator count (`max_iterators`,
+> one shared counter over every materializing scan face, typed and
+> Raw). Relationship propagation work shares the staged-object budget
+> (cascade expansions are staged deletions; see `planDeletions`).
+> Response size and server-execution time are REGISTERED-METHOD
+> descriptor limits (protocol v14): `resource_limits.max_output_bytes`
+> and `resource_limits.max_duration_ms`, enforced in `execute_method`,
+> covered by the descriptor hash pin, and carried to clients by
+> `get_metadata` discovery — an over-limit output or over-limit
+> execution time refuses the result and aborts the caller's
+> transaction (the body already ran, so its staged state is untrusted),
+> whereas the input limit is checked before the body and leaves the
+> transaction alive. Per-request WIRE deadlines remain the recorded
+> divergence (see "Protocol envelope": no async dispatch; connection
+> teardown bounds a hung body).
 
 Long-lived SQLite snapshots can prevent checkpoint completion and allow the WAL to grow, so snapshot lifetime MUST be bounded and observable.[SQLite WAL](https://www.sqlite.org//wal.html)
 

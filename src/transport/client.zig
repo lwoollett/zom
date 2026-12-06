@@ -1159,6 +1159,11 @@ pub const Client = struct {
         output_schema: []const u8,
         authorisation_policy: []const u8,
         descriptor_hash: u64,
+        /// Protocol v14 (spec "Resource controls"): server-execution
+        /// time and response-size limits — a client can budget its own
+        /// timeout and buffer from discovery alone.
+        max_duration_ms: u64,
+        max_output_bytes: u32,
     };
     pub const SchemaInfo = struct { classes: []ClassInfo, dynamic: []DynPropInfo, methods: []MethodInfo };
 
@@ -1267,6 +1272,9 @@ pub const Client = struct {
             m.authorisation_policy = try a.dupe(u8, try dec.bytes());
             // Protocol v8: the descriptor pin.
             m.descriptor_hash = try dec.u64v();
+            // Protocol v14: execution-time and response-size limits.
+            m.max_duration_ms = try dec.u64v();
+            m.max_output_bytes = try dec.u32v();
         }
         return .{ .classes = classes, .dynamic = dyn, .methods = methods };
     }

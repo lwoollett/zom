@@ -450,6 +450,21 @@ fn echoMethod(_: *zom.Transaction, input: []const u8, out_alloc: std.mem.Allocat
     return try out_alloc.dupe(u8, input);
 }
 
+/// Echo, then sleep for `input` (8-byte LE ms) — drives the server-
+/// execution-time descriptor limit past its bound. (No std.Thread.sleep
+/// on 0.17; libc usleep, the AGENTS-sanctioned stand-in.)
+extern "c" fn usleep(usec: c_uint) c_int;
+fn slowMethod(_: *zom.Transaction, input: []const u8, out_alloc: std.mem.Allocator) anyerror![]const u8 {
+    const ms: u64 = if (input.len >= 8) std.mem.readInt(u64, input[0..8], .little) else 0;
+    var remaining_us: u64 = ms * 1000;
+    while (remaining_us > 0) {
+        const chunk: c_uint = @intCast(@min(remaining_us, 50_000));
+        _ = usleep(chunk);
+        remaining_us -= chunk;
+    }
+    return try out_alloc.dupe(u8, "slow");
+}
+
 /// Appends the input length (8-byte LE) to the output — used to prove
 /// the body NEVER ran when the input-limit gate rejects.
 fn probeMethod(_: *zom.Transaction, input: []const u8, out_alloc: std.mem.Allocator) anyerror![]const u8 {
@@ -661,6 +676,92 @@ test "server execution: descriptor enforcement — pure method, staged-write abo
         try std.testing.expectEqual(@as(i64, 7), value.credit_limit);
         _ = try tx2.commit(null);
     }
+}
+
+// Protocol v14 (spec "Resource controls" — response size + server-
+// execution time): descriptor-tunable output and duration limits on
+// execute_method, enforced server-side, in the descriptor hash, and on
+// the wire. An over-limit output or duration aborts the CALLER's
+// transaction (untrusted staged state — the body already ran), unlike
+// the input limit which is checked BEFORE the body and leaves the
+// transaction alive.
+test "server execution: output and duration resource limits (protocol v14)" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+
+    var env = try Env.init();
+    defer env.deinit();
+    // method 40: tiny output budget — "hi" (2 bytes) fits, longer fails.
+    try env.server.registerMethod(.{ .method_id = 40, .transaction_mode = .read_only, .max_output_bytes = 4, .run = echoMethod });
+    // method 41: tiny duration budget — a 0 ms sleep fits, 200 ms fails.
+    try env.server.registerMethod(.{ .method_id = 41, .transaction_mode = .read_only, .max_duration_ms = 50, .run = slowMethod });
+    const c = try env.client();
+    defer c.close();
+
+    // Response size: within budget passes, over budget refuses and
+    // aborts the transaction.
+    {
+        const tx = try c.begin(.read_only);
+        const out = try tx.executeMethod(40, "hi");
+        try std.testing.expectEqualStrings("hi", out);
+        _ = try tx.commit(null);
+    }
+    {
+        const tx = try c.begin(.read_write);
+        try std.testing.expectError(error.ResourceLimitExceeded, tx.executeMethod(40, "way over budget"));
+        // The transaction is closed (aborted server-side).
+        try std.testing.expectError(error.TransactionClosed, tx.commit(null));
+        // Nothing durable landed.
+        const tx2 = try c.begin(.read_only);
+        const scan = try tx2.allInstances(class_id);
+        try std.testing.expectEqual(@as(usize, 0), scan.len);
+        _ = try tx2.commit(null);
+    }
+
+    // Server-execution time: a body that runs past max_duration_ms has
+    // its result refused and the transaction aborted (TransactionExpired).
+    {
+        var ms_buf: [8]u8 = undefined;
+        std.mem.writeInt(u64, &ms_buf, 0, .little);
+        const tx = try c.begin(.read_only);
+        const out = try tx.executeMethod(41, &ms_buf);
+        try std.testing.expectEqualStrings("slow", out);
+        _ = try tx.commit(null);
+    }
+    {
+        var ms_buf: [8]u8 = undefined;
+        std.mem.writeInt(u64, &ms_buf, 500, .little);
+        const tx = try c.begin(.read_write);
+        try std.testing.expectError(error.TransactionExpired, tx.executeMethod(41, &ms_buf));
+        try std.testing.expectError(error.TransactionClosed, tx.commit(null));
+    }
+
+    // Both limits ride the wire: discovery exposes them, and the pin
+    // covers them (changing max_output_bytes or max_duration_ms under a
+    // stable id moves the hash).
+    const info = try c.getSchema();
+    try std.testing.expectEqual(@as(usize, 2), info.methods.len);
+    const m40 = info.methods[0];
+    try std.testing.expectEqual(@as(u32, 4), m40.max_output_bytes);
+    try std.testing.expectEqual(zom.Method.descriptorHash(.{
+        .method_id = 40,
+        .transaction_mode = .read_only,
+        .max_output_bytes = 4,
+        .run = echoMethod,
+    }), m40.descriptor_hash);
+    const m41 = info.methods[1];
+    try std.testing.expectEqual(@as(u64, 50), m41.max_duration_ms);
+    try std.testing.expect(zom.Method.descriptorHash(.{
+        .method_id = 41,
+        .transaction_mode = .read_only,
+        .max_duration_ms = 50,
+        .run = slowMethod,
+    }) != zom.Method.descriptorHash(.{
+        .method_id = 41,
+        .transaction_mode = .read_only,
+        .max_duration_ms = 51,
+        .run = slowMethod,
+    }));
 }
 
 test "getSchema carries registered method descriptors (protocol v8)" {

@@ -8,6 +8,55 @@ C) Build a small example project in examples/
 Read the dated entries below before starting — don't repeat, and check what
 the last cycle flagged for follow-up.
 
+## 2026-12-06 (cycle) — conformance tranche 4: Resource-controls MUST list complete (protocol v14)
+
+**What**: The last code-side gap from the 1.0 audit — the spec
+"Resource controls" nine-point MUST list had two wholly missing classes
+(response size, server-execution time) and one hard-coded constant
+(cascade size). Closed all three: `Limits.max_cascade: u64 = 1000`
+(behaviour-identical default, replaces planDeletions' `const CASCADE_LIMIT =
+1000`); `Method.max_output_bytes: u32` + `Method.max_duration_ms: u64`
+descriptor fields, enforced in `execute_method` (duration bracketed with
+wallClockMillis around `m.run`, output checked after), both folded into
+`descriptorHash`, appended to the get_metadata descriptor encoding →
+protocol v14, mirrored in client `MethodInfo` (max_duration_ms +
+max_output_bytes read back at discovery). Enforcement semantics: input limit
+is checked BEFORE the body and leaves the transaction alive; output/duration
+limits are checked AFTER — the caller's transaction is ABORTED untrusted
+(body already ran), caller gets ResourceLimitExceeded/TransactionExpired and
+its next commit fails TransactionClosed. Tests: new p2 wire test covering
+within-budget pass, over-budget refuse+abort+empty-extent proof, duration
+pass/fail, wire round-trip of both fields, and hash-pin sensitivity to both
+(changing max_output_bytes or max_duration_ms under a stable id moves the
+pin). Spec: Resource-controls section got its Implemented reconciliation
+note; Server-execution note and status table row updated; conformance-audit
+paragraph now records tranche 4 — the only remaining unreconciled item is
+per-request wire deadlines (needs async dispatch, recorded divergence).
+
+**Learned**: The prune-vs-manifest trap mutated: after a 24h prune, zig
+deterministically re-derived a DELETED o/<hash> options.zig path but no
+manifest in h/ referenced it — `rm -rf .zig-cache/h` (regenerate all
+manifests) fixed it where the prune script's stale-manifest sweep did not.
+If the sweep alone doesn't clear a "unable to load options.zig", nuke h/ —
+manifests are pure derivations. Also: `std.Thread.yield() or {}` does not
+compile (yield returns bool, not error union — `or` is for error unions);
+libc `usleep` is the test-friendly sleep. And the zig binary lives at
+~/opt/zig-aarch64-linux-0.17.0/zig (no bin/ subdir — the skill's PATH
+export of .../bin silently no-ops; use the dir itself).
+
+**Tests**: Full suite Debug exit 0; ReleaseSafe run in-flight at entry
+writing — verify EXIT=0 in /tmp/zom_full_rs.log before trusting this
+entry's "green" claim. `zig build` clean.
+
+**Next-cycle candidates**: (a) wire deadlines — the ONLY remaining
+unreconciled conformance item, but it needs async dispatch (a large
+server rework; decide whether to do it or formally descope to 1.1);
+(b) method bodies should be able to CHECK their own remaining duration
+budget (`tx.deadlineMs()` or similar) so long bodies can bail early
+instead of being refused at completion; (c) dungeon README/model docs
+still mention the outbox for the quest log? (verify — the 2026-12-04
+entry says it was re-documented, but a grep pass is cheap).
+
 ## 2026-12-05 (cycle) — conformance tranche 3: SCM spec section + milestone reconciliation (commit 389f27f, pushed)
 
 **What**: Item (d) continues. Three spec.md closures, zero behaviour change:
