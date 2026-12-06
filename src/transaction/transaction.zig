@@ -279,6 +279,24 @@ pub const Transaction = struct {
         return self.arena_state.allocator();
     }
 
+    /// Remaining wall-clock duration budget (ms) before commit's expiry
+    /// check (spec "Resource controls": duration) fires and the commit
+    /// fails `TransactionExpired`. Saturates at 0 — never negative, so
+    /// a clock step backwards reads as the full budget, not a wrap.
+    /// Long method bodies (server execution) can poll this and bail
+    /// EARLY with a partial result: work started after the budget is
+    /// gone can never commit, so finishing it only delays the
+    /// inevitable `TransactionExpired` — returning a well-formed
+    /// partial keeps the transaction alive and the caller informed.
+    pub fn durationBudgetMs(self: *Transaction) u64 {
+        const age_ms: u64 = @intCast(@max(
+            @import("../diagnostics/events.zig").wallClockMillis() - self.begin_ms,
+            0,
+        ));
+        if (age_ms >= self.limits.max_duration_ms) return 0;
+        return self.limits.max_duration_ms - age_ms;
+    }
+
     fn requireActive(self: *Transaction) Error!void {
         if (self.state != .active) return error.TransactionClosed;
         if (self.read_conn == null) return error.TransactionClosed;
