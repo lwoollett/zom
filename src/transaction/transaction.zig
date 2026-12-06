@@ -84,6 +84,17 @@ pub const Transaction = struct {
     // Resource limits (spec.md "Resource controls"), copied at begin.
     limits: database.Limits = .{},
     begin_ms: i64 = 0,
+    /// Server-execution bracket (dispatch's `execute_method`): the
+    /// wall-clock ms the CURRENT method body may run (the descriptor's
+    /// `max_duration_ms`), with the time its caller already waited
+    /// before dispatch subtracted; null outside method execution. The
+    /// body's durationBudgetMs() reports the MIN of this and the
+    /// transaction-remaining budget — the enforcement check after the
+    /// body compares the same pair, so a body that honors its
+    /// durationBudgetMs() readings is never refused by the post-hoc
+    /// duration check (the cooperative-bail contract, spec "Resource
+    /// controls": server-execution time).
+    method_deadline_ms: ?i64 = null,
     staged_bytes: u64 = 0,
     iterators_opened: u64 = 0,
 
@@ -279,22 +290,29 @@ pub const Transaction = struct {
         return self.arena_state.allocator();
     }
 
-    /// Remaining wall-clock duration budget (ms) before commit's expiry
-    /// check (spec "Resource controls": duration) fires and the commit
-    /// fails `TransactionExpired`. Saturates at 0 — never negative, so
-    /// a clock step backwards reads as the full budget, not a wrap.
-    /// Long method bodies (server execution) can poll this and bail
-    /// EARLY with a partial result: work started after the budget is
-    /// gone can never commit, so finishing it only delays the
-    /// inevitable `TransactionExpired` — returning a well-formed
-    /// partial keeps the transaction alive and the caller informed.
+    /// Remaining wall-clock budget (ms) before a duration check fires:
+    /// the MIN of (a) the transaction's commit-expiry budget (spec
+    /// "Resource controls": duration — commit fails `TransactionExpired`)
+    /// and (b) the CURRENT method body's descriptor budget (spec
+    /// "Resource controls": server-execution time — the post-hoc
+    /// enforcement check refuses the body's output and aborts the
+    /// transaction) when a body is executing. (a) alone outside method
+    /// execution. Saturates at 0 — never negative, so a clock step
+    /// backwards reads as the full budget, not a wrap. Long bodies
+    /// (server execution) can poll this and bail EARLY with a partial
+    /// result: work started after the budget is gone can never commit,
+    /// and a body that finishes past its descriptor budget has its
+    /// output refused anyway — returning a well-formed partial keeps
+    /// the transaction alive and the caller informed.
     pub fn durationBudgetMs(self: *Transaction) u64 {
-        const age_ms: u64 = @intCast(@max(
-            @import("../diagnostics/events.zig").wallClockMillis() - self.begin_ms,
-            0,
-        ));
-        if (age_ms >= self.limits.max_duration_ms) return 0;
-        return self.limits.max_duration_ms - age_ms;
+        const now = @import("../diagnostics/events.zig").wallClockMillis();
+        const age_ms: u64 = @intCast(@max(now - self.begin_ms, 0));
+        var budget: u64 = if (age_ms >= self.limits.max_duration_ms) 0 else self.limits.max_duration_ms - age_ms;
+        if (self.method_deadline_ms) |deadline| {
+            const bracked_ms: u64 = @intCast(@max(deadline - now, 0));
+            if (bracked_ms < budget) budget = bracked_ms;
+        }
+        return budget;
     }
 
     fn requireActive(self: *Transaction) Error!void {

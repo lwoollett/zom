@@ -1263,3 +1263,106 @@ test "subscription targets: topic bytes survive queue overflow (ownership)" {
     // owned bytes (leak-checked by the testing allocator).
     db.notifications.enqueue(.{ .kind = .topic_event, .commit_sequence = 2, .topic = "undelivered.topic" });
 }
+
+// ---------------------------------------------------------------------------
+// durationBudgetMs: cooperative early-bail from a method body
+// ---------------------------------------------------------------------------
+
+/// A method body that honors its remaining duration budget: it chunks
+/// its work (one "row" per 10ms sleep) and bails with a partial result
+/// once the budget is too small to continue — instead of running to
+/// completion and having its output REFUSED by the post-hoc duration
+/// check (transaction aborted, TransactionClosed on the caller's next
+/// op). Returns "full:<n>" or "partial:<n>" where n is 8-byte LE rows
+/// processed. The body receives the CALLER's server-side transaction;
+/// its `durationBudgetMs()` observations are recorded in atomics for
+/// the test to assert on.
+var budget_probe_budget: std.atomic.Value(u64) = std.atomic.Value(u64).init(0);
+
+fn budgetAwareMethod(tx: *zom.Transaction, input: []const u8, out_alloc: std.mem.Allocator) anyerror![]const u8 {
+    const total_rows: u64 = if (input.len >= 8) std.mem.readInt(u64, input[0..8], .little) else 0;
+    var done: u64 = 0;
+    var budget = tx.durationBudgetMs();
+    budget_probe_budget.store(budget, .monotonic);
+    while (done < total_rows) {
+        // One row costs ~10ms; bail before starting a row that would
+        // push the body past the descriptor's max_duration_ms. The
+        // margin (40ms) absorbs scheduler jitter: on a loaded pi a
+        // usleep(10ms) can overshoot several times its target, and a
+        // tight threshold lets one overshoot land past the budget —
+        // the post-hoc check then refuses the output anyway, which is
+        // exactly what this body exists to avoid.
+        if (budget < 40) break;
+        _ = usleep(10_000);
+        done += 1;
+        budget = tx.durationBudgetMs();
+        budget_probe_budget.store(budget, .monotonic);
+    }
+    const tag: []const u8 = if (done == total_rows) "full:" else "partial:";
+    var n_buf: [8]u8 = undefined;
+    std.mem.writeInt(u64, &n_buf, done, .little);
+    const out = try out_alloc.alloc(u8, tag.len + 8);
+    @memcpy(out[0..tag.len], tag);
+    @memcpy(out[tag.len..][0..8], &n_buf);
+    return out;
+}
+
+test "durationBudgetMs: method body bails early and the transaction stays alive (protocol v14)" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+
+    var env = try Env.init();
+    defer env.deinit();
+    // 200ms descriptor budget: 20 rows of 10ms fit; 40 rows (400ms of
+    // work) force the budget-aware body to bail partway.
+    try env.server.registerMethod(.{ .method_id = 42, .transaction_mode = .read_only, .max_duration_ms = 200, .run = budgetAwareMethod });
+    const c = try env.client();
+    defer c.close();
+
+    budget_probe_budget.store(0, .monotonic);
+
+    // 40 rows of ~10ms (400ms) against a 200ms budget: the body cannot
+    // finish, observes the shrinking budget, and returns a PARTIAL
+    // result with the transaction still active.
+    {
+        var rows_buf: [8]u8 = undefined;
+        std.mem.writeInt(u64, &rows_buf, 40, .little);
+        const tx = try c.begin(.read_only);
+        const out = try tx.executeMethod(42, &rows_buf);
+        try std.testing.expect(out.len >= 13);
+        try std.testing.expectEqualStrings("partial:", out[0..8]);
+        const done = std.mem.readInt(u64, out[8..16], .little);
+        // The bail path engaged: strictly fewer than requested, but
+        // non-trivial (the body ran; scheduling jitter must not reduce
+        // it to a no-op) and the body's LAST budget observation sat
+        // inside the 200ms descriptor budget.
+        try std.testing.expect(done > 0 and done < 40);
+        // Last budget observation sat inside the 200ms descriptor
+        // budget (0 is legal: one jittery sleep can overshoot the
+        // budget exactly; the bail then fired with the observation
+        // itself, which is still the contract working).
+        const observed_budget = budget_probe_budget.load(.monotonic);
+        try std.testing.expect(observed_budget <= 200);
+        // THE point of durationBudgetMs: the transaction SURVIVES the
+        // early bail — unlike the post-hoc enforcement path, which
+        // aborts it. Subsequent ops on the same transaction succeed,
+        // and the commit goes through.
+        const scan = try tx.allInstances(class_id);
+        try std.testing.expectEqual(@as(usize, 0), scan.len);
+        _ = try tx.commit(null);
+    }
+
+    // Small workload (5 rows, 50ms): the same body completes fully and
+    // the budget observation happened at least once with room to spare.
+    {
+        budget_probe_budget.store(0, .monotonic);
+        var rows_buf: [8]u8 = undefined;
+        std.mem.writeInt(u64, &rows_buf, 5, .little);
+        const tx = try c.begin(.read_only);
+        const out = try tx.executeMethod(42, &rows_buf);
+        try std.testing.expectEqualStrings("full:", out[0..5]);
+        try std.testing.expectEqual(@as(u64, 5), std.mem.readInt(u64, out[5..13], .little));
+        try std.testing.expect(budget_probe_budget.load(.monotonic) > 0);
+        _ = try tx.commit(null);
+    }
+}

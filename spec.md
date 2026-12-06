@@ -2158,9 +2158,12 @@ Every transaction MUST have limits on:
 > transaction (the body already ran, so its staged state is untrusted),
 > whereas the input limit is checked before the body and leaves the
 > transaction alive. A body that wants to finish INSIDE its budget
-> polls `tx.durationBudgetMs()` (the remaining ms before commit's
-> expiry check) and bails early with a partial result — work started
-> past the budget can never commit anyway. Per-request WIRE deadlines
+> polls `tx.durationBudgetMs()` — the MIN of the remaining commit-
+> expiry budget and, during `execute_method`, the current method
+> descriptor's `max_duration_ms` bracket (installed by dispatch around
+> `run`) — and bails early with a partial result: work started past
+> the budget can never commit anyway, and a body that honors its
+> readings is never refused by the post-hoc duration check. Per-request WIRE deadlines
 > remain the recorded divergence (see "Protocol envelope": no async
 > dispatch; connection teardown bounds a hung body).
 
