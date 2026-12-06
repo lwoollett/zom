@@ -69,7 +69,22 @@ const std = @import("std");
 /// time and response size MUST-limits, now descriptor-tunable and
 /// hash-pinned). Appended to the END of each descriptor entry so a
 /// v13 client's fixed-order read of the first fields still lands.
-pub const protocol_version: u32 = 14;
+/// v15: every request header carries `deadline_ms` (0 = none; wall-
+/// clock milliseconds, spec "Remote access and execution — Deadlines
+/// and cancellation"). The server checks it at dispatch entry — a
+/// request that arrived already past its deadline is refused
+/// `request_expired` without touching a transaction — and folds it
+/// into the two places unbounded work could otherwise hide: the
+/// `poll_changes` long-poll loop (the poll returns the empty batch as
+/// soon as the deadline passes, whichever comes first) and the
+/// `execute_method` cooperative-bail bracket (the body's
+/// `durationBudgetMs()` also sees the wire deadline, so a budget-aware
+/// body finishes inside BOTH budgets). Dispatch remains synchronous:
+/// a request already executing cannot be interrupted mid-frame; the
+/// deadline bounds the wait in the two blocking spots and the entry
+/// gate refuses stale work up front. `Client.deadline_ms` (default 0)
+/// stamps every outgoing request.
+pub const protocol_version: u32 = 15;
 pub const max_frame_len: u32 = 1 << 20;
 
 pub const Op = enum(u16) {
@@ -456,6 +471,10 @@ pub const RequestHeader = struct {
     session_id: [16]u8,
     request_id: u64,
     op: Op,
+    /// Wall-clock deadline for this request, in milliseconds (same
+    /// epoch as `wallClockMillis`); 0 = no deadline. Checked by the
+    /// server at dispatch entry (spec "Deadlines and cancellation").
+    deadline_ms: u64 = 0,
 };
 
 pub const ResponseHeader = struct {
@@ -474,6 +493,7 @@ pub fn encodeRequestHeader(
     try enc.id16(alloc, h.session_id);
     try enc.u64v(alloc, h.request_id);
     try enc.u16v(alloc, @backingInt(h.op));
+    try enc.u64v(alloc, h.deadline_ms);
 }
 
 pub fn decodeRequestHeader(dec: *Decoder) error{ProtocolMismatch}!struct { header: RequestHeader, version: u32 } {
@@ -485,6 +505,7 @@ pub fn decodeRequestHeader(dec: *Decoder) error{ProtocolMismatch}!struct { heade
         .session_id = try dec.id16(),
         .request_id = try dec.u64v(),
         .op = try enumFromIntChecked(Op, try dec.u16v()),
+        .deadline_ms = try dec.u64v(),
     }, .version = version };
 }
 

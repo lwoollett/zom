@@ -38,7 +38,7 @@ inline note marks it; the notes below state what the implementation actually doe
 
 | Area | Spec said | Implementation status |
 |---|---|---|
-| Protocol envelope & operations | 13 abstract operations (`OpenSession` … `AllInstances`) | All 13 delivered; the wire carries 49 concrete ops at protocol v13 (v2 auto-ids/auto-increment, v3 class-extent scans, v4 blessed scalars + S4.4 in-place sequence ops, v5 durable outbox `emit_event` + keyed member-dictionary seeks + schema metadata, v6 `read_objects` carries the stored `class_id`, v7 full method descriptors + wire discovery, v8 per-descriptor hash pin + duplicate-id rejection, v9 `get_status` diagnostics, v10 dynamic membership ops on the wire, v11 `build_payload` — server-side canonical payload construction from (name, value) pairs, the wire face of `Transaction.buildRawPayload`; v12 `seq_append`/`seq_entries`; v13 the change batch carries `changed_extent_ids` — the spec's Change-stream MUST list is now written in full). "StageMutations" is realised as individual stage ops; "ReadCollectionRange" as the set/dict/mk entry + seek ops. Authentication precedes object access exactly as the envelope requires: `open_session` carries a 16-byte token checked against the authority's token; every subsequent request on that connection must echo the connection-bound session id (mismatch → `permission_denied`), plus db_id and incarnation cross-checks. |
+| Protocol envelope & operations | 13 abstract operations (`OpenSession` … `AllInstances`) | All 13 delivered; the wire carries 49 concrete ops at protocol v15 (v2 auto-ids/auto-increment, v3 class-extent scans, v4 blessed scalars + S4.4 in-place sequence ops, v5 durable outbox `emit_event` + keyed member-dictionary seeks + schema metadata, v6 `read_objects` carries the stored `class_id`, v7 full method descriptors + wire discovery, v8 per-descriptor hash pin + duplicate-id rejection, v9 `get_status` diagnostics, v10 dynamic membership ops on the wire, v11 `build_payload` — server-side canonical payload construction from (name, value) pairs, the wire face of `Transaction.buildRawPayload`; v12 `seq_append`/`seq_entries`; v13 the change batch carries `changed_extent_ids` — the spec's Change-stream MUST list is now written in full; v14 method descriptors carry `max_output_bytes`/`max_duration_ms`; v15 the request header carries `deadline_ms` — the spec's "Deadlines and cancellation" envelope requirement). "StageMutations" is realised as individual stage ops; "ReadCollectionRange" as the set/dict/mk entry + seek ops. Authentication precedes object access exactly as the envelope requires: `open_session` carries a 16-byte token checked against the authority's token; every subsequent request on that connection must echo the connection-bound session id (mismatch → `permission_denied`), plus db_id and incarnation cross-checks. |
 | Subscription targets (P2 SHOULD) | object, class, collection, named topic | All four implemented (`Subscription` union: `.all` / `.object` / `.class` / `.collection` / `.topic`); resync bypasses every filter by design. Embedded surface only — no wire subscribe-filter payload. |
 | Delivery rules | callbacks outside the coordinator, not inside the committing transaction | Pinned by test; the runtime's only invoked application code is the embedded notification callback. There is no client callback channel: the wire protocol has no operation that lets a method body invoke code on the calling client, so the re-entrancy SHOULD below is satisfied by construction. |
 | Server execution descriptor | six descriptor fields | All six exist. `transaction_mode` (`.read_only`/`.read_write`) and `resource_limits.max_input_bytes` are enforced in dispatch; `input_schema`/`output_schema`/`authorisation_policy` are descriptive labels only — no P2 schema or authorisation language exists. get_metadata advertises every descriptor with a hash pin so a changed-under-stable-id descriptor is detectable. |
@@ -46,7 +46,7 @@ inline note marks it; the notes below state what the implementation actually doe
 | Conditional relationships (P3 MAY) | conditional inverse membership | Implemented: `relationship.condition` (property-equality, satisfying every "Initial conditions MUST" bullet), evaluated at commit apply, member-key indexing, restart rebuild, inverse reads, and certified both directions. |
 | Dynamic properties (P3 MAY) | runtime-added fields | Implemented beyond the MAY: `tx.getDynamic`/`tx.setDynamic` + wire ops, plus dynamic membership ops (`dynamicMemberAdd`/`Remove`) used by the Jade schema interpreter; dynamic ops are first-class mutation classes (counted in `has_writes`, digested, applied, version-bumped). Protocol v10 puts the membership ops on the wire (`dynamic_member_add`/`remove`/`members`); protocol v11 adds `build_payload` — `RemoteTxn.buildPayload` builds canonical payloads from (name, value) pairs server-side (the wire face of `Transaction.buildRawPayload`), so a remote transaction creates descriptor-class objects without hand-encoding bytes. |
 | Inspection API (P1 MUST) | eleven inspection points | `Database.inspect()` exposes ALL eleven points: authority state, epochs, object/collection/edge/outcome counts, per-open transaction begun/completed/discarded counters, snapshot position, object/collection access counts, commit-latency estimate + per-`ConflictKind` conflict histogram, notification backlog/subscribers, WAL checkpoint + freelist status, migration-shadow state; the wire `get_status` op (protocol v9) serves the same snapshot remotely. |
-| Resource controls | lifetime, read-set, staged-byte, cursor limits | `Limits` enforces max_duration_ms, max_reads, max_staged_objects, max_staged_bytes, max_cascade (the deletion planner's expansion budget), and max_iterators per transaction; the wire adds per-method `max_input_bytes` and a 1 MiB frame cap, plus protocol v14 per-method `max_output_bytes` and `max_duration_ms` on registered methods (response size and server-execution time — enforced in execute_method, hash-pinned, discoverable via get_metadata). `max_iterators` is the cursor-count limit: every materializing scan face (typed `setIter`/`dictIter`/`seqIter`/`mkIter`/`inverseOf`/`allInstances` and the Raw wire faces `setMembersRaw`/`seqMembersRaw`/`dictIterRaw`/`mkIterRaw`/`inverseOfRaw`) charges one shared per-transaction counter; point lookups (`mk_get`, `dict_get`, `set_contains`, reads) are covered by `max_reads` instead. The Raw dict faces enforce `max_key_len` at the stage/seek site (`KeyTooLong` → wire `invalid_argument`), so an oversized remote key can never commit and poison later scans. |
+| Resource controls | lifetime, read-set, staged-byte, cursor limits | `Limits` enforces max_duration_ms, max_reads, max_staged_objects, max_staged_bytes, max_cascade (the deletion planner's expansion budget), and max_iterators per transaction; the wire adds per-method `max_input_bytes` and a 1 MiB frame cap, plus protocol v14 per-method `max_output_bytes` and `max_duration_ms` on registered methods (response size and server-execution time — enforced in execute_method, hash-pinned, discoverable via get_metadata), and protocol v15 per-request `deadline_ms` in the request header (refused at dispatch entry when already expired; bounds the poll_changes long-poll and the execute_method bracket — the "Deadlines and cancellation" envelope requirement). `max_iterators` is the cursor-count limit: every materializing scan face (typed `setIter`/`dictIter`/`seqIter`/`mkIter`/`inverseOf`/`allInstances` and the Raw wire faces `setMembersRaw`/`seqMembersRaw`/`dictIterRaw`/`mkIterRaw`/`inverseOfRaw`) charges one shared per-transaction counter; point lookups (`mk_get`, `dict_get`, `set_contains`, reads) are covered by `max_reads` instead. The Raw dict faces enforce `max_key_len` at the stage/seek site (`KeyTooLong` → wire `invalid_argument`), so an oversized remote key can never commit and poison later scans. |
 
 Conformance audit 2026-12-05: the acceptance-test band (T-01..T-34) was verified
 programmatically — every ID is referenced by at least one test in `tests/`, and
@@ -60,9 +60,9 @@ reconciliation note mapping them onto the protocol-versioning scheme (both
 implemented in full (2026-12-06, tranche 4: `Limits.max_cascade` replaces the
 hard-coded cascade constant; protocol v14 descriptor limits `max_output_bytes`
 and `max_duration_ms` close the response-size and server-execution-time rows).
-Still NOT reconciled: (1) per-request wire deadlines
-("Deadlines and cancellation" — no per-request wire deadline; the enforced
-equivalents are listed in the Protocol envelope row).
+The last divergence — per-request wire deadlines — closed with protocol v15
+(`deadline_ms` in the request header: dispatch-entry refusal, long-poll bound,
+method-bracket fold; see the Protocol-envelope row).
 
 ## Design boundaries
 
@@ -1624,15 +1624,21 @@ Remote transactions MUST have maximum lifetime, read-set size, staged-byte size,
 > iterators AND the Raw faces the wire uses — charges one shared per-transaction
 > counter (see "Implementation status").
 >
-> Deadlines and cancellation: there is no per-request wire deadline field. The
-> enforced equivalents are (a) the per-transaction `max_duration_ms` limit checked
-> at `commit` (overrun → `TransactionExpired`), (b) connection teardown — a
-> dropped connection aborts every transaction the connection owned and releases
-> its resources, and (c) `max_iterators`/`max_input_bytes`/frame-cap bounds that
-> stop unbounded work per request. A blocking single-thread-per-connection server
-> cannot cancel a request already in dispatch; adding wire-level deadlines would
-> require async dispatch and is recorded here as an explicit, known gap rather
-> than a silent divergence.
+> Deadlines and cancellation: protocol v15 puts a per-request `deadline_ms` field
+> in the request header (0 = none; wall-clock milliseconds). The server refuses a
+> request that arrives already past its deadline at dispatch entry
+> (`request_expired`, before any transaction is touched); inside dispatch the
+> deadline additionally bounds the two blocking spots — the `poll_changes`
+> long-poll wait (the poll returns the empty batch when whichever of the client
+> timeout and the wire deadline expires first) and the `execute_method`
+> cooperative-bail bracket (a body's `durationBudgetMs()` reads the MIN of the
+> transaction budget, the descriptor bracket, and the wire deadline, so a
+> budget-aware body also finishes inside the caller's deadline; an overrun body
+> is refused `transaction_expired` as before). Dispatch remains synchronous: a
+> request already executing cannot be interrupted mid-frame — the deadline bounds
+> the waits above, and connection teardown aborts every transaction the
+> connection owned. True pre-emption of in-flight dispatch would require async
+> dispatch and remains out of scope.
 
 ### Server execution
 
@@ -2163,9 +2169,14 @@ Every transaction MUST have limits on:
 > descriptor's `max_duration_ms` bracket (installed by dispatch around
 > `run`) — and bails early with a partial result: work started past
 > the budget can never commit anyway, and a body that honors its
-> readings is never refused by the post-hoc duration check. Per-request WIRE deadlines
-> remain the recorded divergence (see "Protocol envelope": no async
-> dispatch; connection teardown bounds a hung body).
+> readings is never refused by the post-hoc duration check. Per-request WIRE
+> deadlines are protocol v15: every request header carries `deadline_ms`
+> (0 = none) — the server refuses an already-expired request at dispatch
+> entry, bounds the `poll_changes` long-poll wait and the execute_method
+> bracket with it, and `Client.deadline_ms` stamps it onto every outgoing
+> request (see "Remote access and execution — Deadlines and cancellation";
+> in-flight frames are still not pre-empted — synchronous dispatch,
+> teardown remains the hung-body bound).
 
 Long-lived SQLite snapshots can prevent checkpoint completion and allow the WAL to grow, so snapshot lifetime MUST be bounded and observable.[SQLite WAL](https://www.sqlite.org//wal.html)
 

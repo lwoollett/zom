@@ -406,7 +406,14 @@ pub fn dispatch(state: *Server.ConnState, hdr: protocol.RequestHeader, dec: *pro
             // subscription cursor, the client timeout elapses, or the max
             // batch count is reached. Duplicate delivery is harmless.
             const timeout_ms = try dec.u32v();
-            const deadline = @import("../diagnostics/events.zig").wallClockMillis() + @as(i64, timeout_ms);
+            var deadline = @import("../diagnostics/events.zig").wallClockMillis() + @as(i64, timeout_ms);
+            // Wire deadline (protocol v15) also bounds the long-poll:
+            // whichever expires first ends the wait with the empty
+            // batch, exactly as a client timeout would.
+            if (hdr.deadline_ms != 0) {
+                const wire_dl: i64 = @intCast(hdr.deadline_ms);
+                if (wire_dl < deadline) deadline = wire_dl;
+            }
             while (true) {
                 const cursor = state.change_cursor orelse return error.PermissionDenied;
                 const batches = try state.server.db.getChanges(a, cursor, 256);
@@ -598,13 +605,23 @@ pub fn dispatch(state: *Server.ConnState, hdr: protocol.RequestHeader, dec: *pro
             // anything the caller already waited before dispatch), so a
             // budget-aware body finishes INSIDE the bound the
             // post-hoc check enforces instead of being refused after
-            // the fact. Cleared as soon as `run` returns.
-            tx.method_deadline_ms = run_start_ms + @as(i64, @intCast(m.max_duration_ms));
+            // the fact. Cleared as soon as `run` returns. The request's
+            // wire deadline (protocol v15) tightens the bracket when it
+            // expires first, so a body honoring its budget readings
+            // also finishes inside the caller's deadline.
+            var method_deadline = run_start_ms + @as(i64, @intCast(m.max_duration_ms));
+            if (hdr.deadline_ms != 0) {
+                const wire_dl: i64 = @intCast(hdr.deadline_ms);
+                if (wire_dl < method_deadline) method_deadline = wire_dl;
+            }
+            tx.method_deadline_ms = method_deadline;
             const out = try m.run(tx, input, a);
             tx.method_deadline_ms = null;
             const ran_ms: u64 = @intCast(@max(@import("../diagnostics/events.zig").wallClockMillis() - run_start_ms, 0));
-            if (ran_ms > m.max_duration_ms) {
-                state.server.db.event_log.log("method_reject", "op=execute_method method={d} reason=duration ran_ms={d} max={d}", .{ method_id, ran_ms, m.max_duration_ms });
+            const ran_over_wire = hdr.deadline_ms != 0 and
+                @import("../diagnostics/events.zig").wallClockMillis() >= @as(i64, @intCast(hdr.deadline_ms));
+            if (ran_ms > m.max_duration_ms or ran_over_wire) {
+                state.server.db.event_log.log("method_reject", "op=execute_method method={d} reason=duration ran_ms={d} max={d} wire_deadline={d}", .{ method_id, ran_ms, m.max_duration_ms, hdr.deadline_ms });
                 tx.abort();
                 return error.TransactionExpired;
             }

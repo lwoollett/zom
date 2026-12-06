@@ -320,6 +320,22 @@ fn handleFrame(state: *Server.ConnState, body: []const u8) ![]u8 {
     var enc = protocol.Encoder.init();
     var status: protocol.ErrorCode = .ok;
 
+    // Deadlines and cancellation (spec "Remote access and execution"):
+    // a request that arrived already past its wire deadline is refused
+    // without touching any transaction. A request still inside its
+    // deadline when dispatch starts is NOT pre-empted mid-frame — the
+    // dispatch loop is synchronous; the deadline additionally bounds
+    // the two blocking spots (poll_changes' long-poll wait and the
+    // execute_method bracket), and connection teardown remains the
+    // bound on a hung body.
+    if (hdr.deadline_ms != 0) {
+        const now_ms = @import("../diagnostics/events.zig").wallClockMillis();
+        if (now_ms >= @as(i64, @intCast(hdr.deadline_ms))) {
+            state.server.db.event_log.log("request_expired", "op={d} request_id={d} deadline_ms={d} now_ms={d}", .{ @backingInt(hdr.op), hdr.request_id, hdr.deadline_ms, now_ms });
+            return errorResponse(a, hdr.request_id, .request_expired);
+        }
+    }
+
     // Connection-bound session check (open_session itself excepted).
     if (hdr.op != .open_session) {
         const sid = state.session_id orelse {
