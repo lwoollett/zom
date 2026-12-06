@@ -593,7 +593,15 @@ pub fn dispatch(state: *Server.ConnState, hdr: protocol.RequestHeader, dec: *pro
             // never receives a result the descriptor promised not to
             // take this long to produce.
             const run_start_ms = @import("../diagnostics/events.zig").wallClockMillis();
+            // Cooperative-bail bracket: the body's durationBudgetMs()
+            // reports the descriptor budget from inside `run` (minus
+            // anything the caller already waited before dispatch), so a
+            // budget-aware body finishes INSIDE the bound the
+            // post-hoc check enforces instead of being refused after
+            // the fact. Cleared as soon as `run` returns.
+            tx.method_deadline_ms = run_start_ms + @as(i64, @intCast(m.max_duration_ms));
             const out = try m.run(tx, input, a);
+            tx.method_deadline_ms = null;
             const ran_ms: u64 = @intCast(@max(@import("../diagnostics/events.zig").wallClockMillis() - run_start_ms, 0));
             if (ran_ms > m.max_duration_ms) {
                 state.server.db.event_log.log("method_reject", "op=execute_method method={d} reason=duration ran_ms={d} max={d}", .{ method_id, ran_ms, m.max_duration_ms });

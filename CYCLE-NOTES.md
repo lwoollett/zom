@@ -3148,3 +3148,47 @@ manifest-consistency sweep (drop stale `h/` entries whose `o/` dirs are
 gone) — two cycles have now hit it; (c) optionally pin the conflict's
 exact kind once the server's per-field validation order is stable (the
 test currently accepts either edition_mismatch or reference_conflict).
+
+## 2026-12-06 (cycle) — durationBudgetMs fixed: method descriptor bracket (behavioral test caught a real API gap)
+
+**What**: The last cycle's follow-up candidate (b): a p2 wire test exercising
+`durationBudgetMs` from a registered method body (bail-early partial result).
+The test FAILED — not flake: `durationBudgetMs()` reported the TRANSACTION's
+commit budget (`limits.max_duration_ms`, 60s default), but wire methods are
+enforced against the METHOD DESCRIPTOR's `max_duration_ms` (protocol v14).
+A body polling the API never saw the descriptor budget, never bailed, ran
+past 200ms, and its output was refused TransactionExpired — the cooperative-
+bail contract was silently void for exactly the case it was built for.
+
+Runtime fix (no protocol change — internal plumbing, no version bump):
+`Transaction.method_deadline_ms: ?i64`; dispatch's `execute_method` installs
+`run_start_ms + m.max_duration_ms` around `run` (cleared on return);
+`durationBudgetMs()` now reports the MIN of transaction-remaining and
+bracket-remaining. A body that honors its readings can no longer be refused
+by the post-hoc duration check. Spec "Resource controls" note updated to
+the min() semantics. New p2 test: budget-aware body chunks work in 10ms
+rows against a 200ms descriptor budget — 40-row workload bails partial
+(with the last budget observation inside the budget), transaction SURVIVES
+(subsequent scan + commit succeed), 5-row workload completes full.
+
+**Learned**: (1) An API's typed-suite green proves nothing about its
+contract — this gap shipped green because the v14 cycle never drove the
+API from a body; behavioral tests of new APIs belong in the same cycle
+that adds them. (2) pi scheduler jitter: a body must leave ~4x margin —
+the test's bail threshold is 40ms for a 10ms row (a 15ms threshold let
+one overshoot land past the budget on this pi; a C usleep probe showed
+usleep itself is accurate, worst 11ms — the jitter is between body
+iterations under test-runner load). (3) The wait clamp (~180s) applies
+to process_manage too; poll repeatedly for the ~9-min RS suite.
+
+**Tests**: Full suite Debug exit 0 (3 kill-writer-class ghost lines, all
+rerun standalone on seed 0x1238edee: 283/283, 7/7, 2/2). ReleaseSafe
+exit 0 (3 ghost lines, rerun standalone on seed 0xf62ad2be: 283/283,
+7/7, 2/2). Filter run `zig build test -Dtest-filter=p2_notifications`
+exit 0. `zig build run` demo OK (embedded demo output as expected).
+
+**Next-cycle candidates**: (a) per-request wire deadlines — the last
+unreconciled conformance item (async dispatch, large; decide do-it vs
+formal 1.1 descope); (b) repair-mode REMOTE face (policy first); (c)
+grep the README/docs for durationBudgetMs mentions to update if any
+exist (none found this cycle besides spec.md).
