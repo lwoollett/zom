@@ -1366,3 +1366,100 @@ test "durationBudgetMs: method body bails early and the transaction stays alive 
         _ = try tx.commit(null);
     }
 }
+
+// ---------------------------------------------------------------------------
+// Wire deadlines (protocol v15): request header carries deadline_ms
+// ---------------------------------------------------------------------------
+
+// Entry gate: a request whose header deadline is already in the past
+// is refused `request_expired` at dispatch entry, without touching
+// any transaction. `Client.deadline_ms` stamps every outgoing
+// request, so pointing it into the past and issuing any op must come
+// back as the mapped error, and the session must stay usable after
+// the deadline is cleared (the refusal is per-request, not
+// per-connection).
+test "wire deadline: expired request refused at dispatch entry (protocol v15)" {
+    var env = try Env.init();
+    defer env.deinit();
+    const c = try env.client();
+    defer c.close();
+
+    // Deadline in the future: everything works normally.
+    c.deadline_ms = @intCast(zom.wallClockMillis() + 60_000);
+    {
+        const tx = try c.begin(.read_only);
+        const scan = try tx.allInstances(class_id);
+        try std.testing.expectEqual(@as(usize, 0), scan.len);
+        _ = try tx.commit(null);
+    }
+
+    // Deadline in the past: the very next request is refused.
+    c.deadline_ms = @intCast(@max(zom.wallClockMillis() - 1, 0));
+    try std.testing.expectError(error.RequestExpired, c.getSchema());
+
+    // Clear the deadline: the session is untouched and usable again.
+    c.deadline_ms = 0;
+    {
+        var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena_state.deinit();
+        const tx = try c.begin(.read_write);
+        _ = try tx.create(class_id, layout, try encodeCustomer(arena_state.allocator(), "after-deadline", 5));
+        _ = try expectCommittedSeq(try tx.commit(null));
+    }
+}
+
+// The long-poll wait is bounded by the request's wire deadline: a
+// poll_changes with a 10s client timeout but a 300ms header deadline
+// returns the empty batch at ~300ms, not at 10s.
+test "wire deadline: bounds the poll_changes long-poll wait (protocol v15)" {
+    var env = try Env.init();
+    defer env.deinit();
+    const c = try env.client();
+    defer c.close();
+
+    _ = try c.subscribeChanges();
+    // No changes will arrive; the only thing that can end the wait is
+    // the deadline (client timeout 10s >> 300ms deadline).
+    c.deadline_ms = @intCast(zom.wallClockMillis() + 300);
+    const t0 = zom.wallClockMillis();
+    const batches = try c.pollChanges(10_000);
+    const waited = zom.wallClockMillis() - t0;
+    c.deadline_ms = 0;
+    try std.testing.expectEqual(@as(usize, 0), batches.items.len);
+    // The deadline ended the poll well before the client timeout.
+    try std.testing.expect(waited < 5_000);
+    // And the deadline actually did the work (not an instant return).
+    try std.testing.expect(waited >= 250);
+}
+
+// The execute_method bracket folds the wire deadline in: a
+// budget-aware body against a HUGE descriptor budget but a TIGHT
+// wire deadline still bails early (its durationBudgetMs readings
+// include the wire deadline), and the transaction survives.
+test "wire deadline: tightens the method duration bracket (protocol v15)" {
+    var env = try Env.init();
+    defer env.deinit();
+    // Descriptor budget 10s — never the binding constraint here.
+    try env.server.registerMethod(.{ .method_id = 43, .transaction_mode = .read_only, .max_duration_ms = 10_000, .run = budgetAwareMethod });
+    const c = try env.client();
+    defer c.close();
+
+    budget_probe_budget.store(0, .monotonic);
+    // 40 rows of ~10ms (400ms) against a 300ms wire deadline: the
+    // body must observe the wire budget through durationBudgetMs and
+    // bail partial instead of overrunning into the post-hoc refusal.
+    c.deadline_ms = @intCast(zom.wallClockMillis() + 300);
+    var rows_buf: [8]u8 = undefined;
+    std.mem.writeInt(u64, &rows_buf, 40, .little);
+    const tx = try c.begin(.read_only);
+    const out = try tx.executeMethod(43, &rows_buf);
+    c.deadline_ms = 0;
+    try std.testing.expectEqualStrings("partial:", out[0..8]);
+    const done = std.mem.readInt(u64, out[8..16], .little);
+    try std.testing.expect(done > 0 and done < 40);
+    // The first budget observation already saw the wire deadline
+    // (min of 10_000 and ~300), which is THE bracket-fold assertion.
+    try std.testing.expect(budget_probe_budget.load(.monotonic) <= 300);
+    // Transaction survived the cooperative bail.
+    _ = try tx.commit(null);
+}

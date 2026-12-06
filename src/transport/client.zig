@@ -112,6 +112,13 @@ pub const Client = struct {
         cache_misses: u64 = 0,
         cache_evictions: u64 = 0,
     } = .{},
+    /// Wire deadline (protocol v15) stamped into every outgoing
+    /// request header: wall-clock milliseconds, 0 = none (default).
+    /// Callers set it per session (e.g. `now + budget`); a request
+    /// arriving at the server already past the deadline is refused
+    /// `request_expired` at dispatch entry, and inside dispatch it
+    /// bounds the long-poll wait and the method-duration bracket.
+    deadline_ms: u64 = 0,
 
     /// Connect and open an authenticated session.
     pub fn connect(alloc: std.mem.Allocator, host: []const u8, port: u16, token: [16]u8) !*Client {
@@ -138,6 +145,7 @@ pub const Client = struct {
             .session_id = @splat(0),
             .request_id = 0,
             .op = .open_session,
+            .deadline_ms = 0,
         });
         try enc.id16(a, token);
         const reply = try self.roundTrip(enc.buf.items);
@@ -286,6 +294,7 @@ pub const Client = struct {
             .session_id = self.session_id,
             .request_id = self.next_request_id,
             .op = op,
+            .deadline_ms = self.deadline_ms,
         });
     }
 
