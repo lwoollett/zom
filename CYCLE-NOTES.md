@@ -8,6 +8,43 @@ C) Build a small example project in examples/
 Read the dated entries below before starting — don't repeat, and check what
 the last cycle flagged for follow-up.
 
+## 2026-12-06 (cycle) — tx.durationBudgetMs: early-bail for long method bodies (v14 follow-on)
+
+**What**: The tractable follow-on the last cycle flagged: `Transaction.durationBudgetMs()`
+(saturating u64) reports the remaining wall-clock ms before commit's
+`TransactionExpired` check fires. Server-execution bodies (and any long
+body) can poll it and return a partial result instead of running to
+completion and being refused — work started past the budget can never
+commit anyway. Saturates at 0 so a backwards clock step reads as the
+full budget, not a wrap; reads the same `begin_ms`/`limits` pair commit
+checks, so the two cannot disagree. Spec's Resource-controls note now
+mentions the cooperative-bail path. No protocol change (pure embedded +
+method-body API; nothing new on the wire, so no version bump).
+
+**Learned**: The recurring "failed command ... test --listen=-" line is
+pre-existing noise in this environment, NOT a failure — verified by
+stash + rerun (same line on the untouched baseline) and by running the
+cached test binary directly: `All 282 tests passed`, exit 0, in both
+Debug and ReleaseSafe. Also: `zig build` alone does not rebuild
+`zig-out/bin/zom-kill-writer` when only src/ changes without test
+involvement — `zig build install` refreshes all install artifacts; the
+kill-writer SIGKILL test invokes the binary via ZOM_KILL_WRITER path, so
+a stale binary there is a phantom-failure hazard.
+
+**Tests**: Full suite green Debug AND ReleaseSafe — direct cached-binary
+runs confirm `All 282 tests passed`, exit 0 both modes; `zig build run`
+demo OK. Committed e31ce99 (code) and pushed; spec note rides the
+cycle-notes commit.
+
+**Next-cycle candidates**: (a) wire deadlines — the only remaining
+unreconciled conformance item, needs async dispatch (large server
+rework; decide do-it vs formal 1.1 descope); (b) a p2 test that
+actually EXERCISES durationBudgetMs from a registered method body
+(bail-early partial result over the wire) — the API is typed-suite
+green but has no behavioral test yet; (c) prune script: consider a
+post-prune `zig build install` smoke so a stale zom-kill-writer can't
+ghost the durability suite.
+
 ## 2026-12-06 (cycle) — conformance tranche 4: Resource-controls MUST list complete (protocol v14)
 
 **What**: The last code-side gap from the 1.0 audit — the spec

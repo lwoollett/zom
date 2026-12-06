@@ -2157,9 +2157,12 @@ Every transaction MUST have limits on:
 > execution time refuses the result and aborts the caller's
 > transaction (the body already ran, so its staged state is untrusted),
 > whereas the input limit is checked before the body and leaves the
-> transaction alive. Per-request WIRE deadlines remain the recorded
-> divergence (see "Protocol envelope": no async dispatch; connection
-> teardown bounds a hung body).
+> transaction alive. A body that wants to finish INSIDE its budget
+> polls `tx.durationBudgetMs()` (the remaining ms before commit's
+> expiry check) and bails early with a partial result — work started
+> past the budget can never commit anyway. Per-request WIRE deadlines
+> remain the recorded divergence (see "Protocol envelope": no async
+> dispatch; connection teardown bounds a hung body).
 
 Long-lived SQLite snapshots can prevent checkpoint completion and allow the WAL to grow, so snapshot lifetime MUST be bounded and observable.[SQLite WAL](https://www.sqlite.org//wal.html)
 
