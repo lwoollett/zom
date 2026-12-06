@@ -81,6 +81,10 @@ pub fn dispatch(state: *Server.ConnState, hdr: protocol.RequestHeader, dec: *pro
                     // that pinned the surface detects a descriptor changed
                     // under a stable method_id.
                     try enc.u64v(a, server_mod.Method.descriptorHash(m));
+                    // Protocol v14: server-execution-time and response-
+                    // size limits (spec "Resource controls" MUST-list).
+                    try enc.u64v(a, m.max_duration_ms);
+                    try enc.u32v(a, m.max_output_bytes);
                 }
             }
         },
@@ -580,7 +584,27 @@ pub fn dispatch(state: *Server.ConnState, hdr: protocol.RequestHeader, dec: *pro
                 state.server.db.event_log.log("method_reject", "op=execute_method method={d} reason=input_limit len={d} max={d}", .{ method_id, input.len, m.max_input_bytes });
                 return error.ResourceLimitExceeded;
             }
+            // resource_limits (descriptor field): server-execution time
+            // (spec "Resource controls"), bracketed wall-clock. Checked
+            // when the body returns — the enforced bound on a HUNG body
+            // remains connection teardown (recorded spec divergence:
+            // no per-request wire deadline) — but an over-long body's
+            // output is refused and the transaction aborted: the caller
+            // never receives a result the descriptor promised not to
+            // take this long to produce.
+            const run_start_ms = @import("../diagnostics/events.zig").wallClockMillis();
             const out = try m.run(tx, input, a);
+            const ran_ms: u64 = @intCast(@max(@import("../diagnostics/events.zig").wallClockMillis() - run_start_ms, 0));
+            if (ran_ms > m.max_duration_ms) {
+                state.server.db.event_log.log("method_reject", "op=execute_method method={d} reason=duration ran_ms={d} max={d}", .{ method_id, ran_ms, m.max_duration_ms });
+                tx.abort();
+                return error.TransactionExpired;
+            }
+            if (out.len > m.max_output_bytes) {
+                state.server.db.event_log.log("method_reject", "op=execute_method method={d} reason=output_limit len={d} max={d}", .{ method_id, out.len, m.max_output_bytes });
+                tx.abort();
+                return error.ResourceLimitExceeded;
+            }
             if (m.transaction_mode == .read_only and tx.hasStagedWrites()) {
                 // A declared-pure method staged writes into the caller's
                 // transaction: abort the whole transaction — its staged

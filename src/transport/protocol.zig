@@ -64,7 +64,12 @@ const std = @import("std");
 /// does not invalidate cached PAYLOADS — editions still gate those)
 /// but remote consumers can now see WHICH classes gained/lost members,
 /// including subclass walks, without decoding payloads.
-pub const protocol_version: u32 = 13;
+/// v14: registered method descriptors carry `max_duration_ms` and
+/// `max_output_bytes` (spec "Resource controls" — server-execution
+/// time and response size MUST-limits, now descriptor-tunable and
+/// hash-pinned). Appended to the END of each descriptor entry so a
+/// v13 client's fixed-order read of the first fields still lands.
+pub const protocol_version: u32 = 14;
 pub const max_frame_len: u32 = 1 << 20;
 
 pub const Op = enum(u16) {

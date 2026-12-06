@@ -34,7 +34,9 @@ const requireMutable = staging.requireMutable;
 const readMetaU64 = staging.readMetaU64;
 pub fn planDeletions(tx: *Transaction) Error!void {
     const a = tx.arena();
-    const CASCADE_LIMIT: usize = 1000;
+    // Spec "Resource controls": cascade size is a per-transaction
+    // limit (`Limits.max_cascade`), not a compile-time constant.
+    const CASCADE_LIMIT: u64 = tx.limits.max_cascade;
 
     var queue: std.ArrayList(u64) = .empty;
     var it = tx.deleted.iterator();

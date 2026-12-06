@@ -80,6 +80,12 @@ pub const Limits = struct {
     max_staged_objects: u64 = 10_000,
     /// Maximum total encoded bytes staged in the overlay.
     max_staged_bytes: u64 = 16 << 20,
+    /// Maximum cascade expansion size at commit (spec "Resource
+    /// controls": cascade size). A deletion whose cascade would stage
+    /// more than this many additional object deletions fails with
+    /// `CascadeLimitExceeded`. Default matches the pre-0.2 hard-coded
+    /// constant (1000) — behaviour-identical, now operator-tunable.
+    max_cascade: u64 = 1_000,
     /// Maximum server-side cursors opened by one transaction (spec
     /// "Resource controls": collection iterator count; "Remote
     /// transactions": cursor count). Every materializing membership /
