@@ -334,7 +334,7 @@ const result = try tx.read(serial);                   // + readBatch with editio
 try tx.commit(.{ .client_id = id, .request_id = rid, .request_seq = seq });
 ```
 
-- Token-authenticated TCP, protocol version 13 (wire handshake gates
+- Token-authenticated TCP, protocol version 16 (wire handshake gates
   compatibility, not the zom version string). v10 put the dynamic
   MEMBERSHIP ops on the wire (spec "Dynamic properties"):
   `tx.dynamicMemberAdd/Remove(serial, property_id, member)` stage the
@@ -362,7 +362,17 @@ try tx.commit(.{ .client_id = id, .request_id = rid, .request_seq = seq });
   tokens the commit bumped (instance class AND every walked ancestor).
   `client.getChanges(since)` returns the raw replay (arena-owned); the
   field is advisory for cache purposes (an extent change alone never
-  invalidates cached payloads — editions gate those).
+  invalidates cached payloads — editions gate those). v14 added
+  per-method `max_output_bytes`/`max_duration_ms` descriptor limits;
+  v15 added per-request `deadline_ms` (deadlines and cancellation).
+  v16 puts the operator REPAIR flow on the wire
+  (`client.repairPlan()` dry run, `client.repairApply(waiver)`): the
+  plan is regenerated SERVER-side from its own certifier pass (a
+  client-submitted plan is never accepted), the backup lands on a
+  server-derived path, and both ops are gated by
+  `Server.allow_remote_repair` which defaults CLOSED — a remote
+  session gets repair powers only when the operator opens the gate
+  (permission_denied otherwise).
 - The client caches reads and validates them by edition certificate
   inside the server's transaction snapshot — stale caches never serve
   authoritative values. Every read (`read`, `readBatch`) carries the

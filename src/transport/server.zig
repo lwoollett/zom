@@ -124,6 +124,17 @@ pub const Server = struct {
     /// Open server sessions (session_id -> owning connection). Guarded.
     sessions: std.AutoHashMapUnmanaged([16]u8, void) = .empty,
 
+    /// Remote repair gate (protocol v16, spec "Repairs"): BOTH wire ops
+    /// (`repair_plan`/`repair_apply`) refuse `permission_denied` while
+    /// this is false — the DEFAULT. The runtime-level `authorized` flag
+    /// inside repair `Options` is the embedded-flow's explicit-authority
+    /// gate; a remote session getting repair powers just because a
+    /// flag in a wire payload said so would defeat the trust boundary
+    /// (spec "Security model": client-provided claims MUST NOT be
+    /// trusted). Operators flip this after start, e.g. from an
+    /// authenticated admin path.
+    allow_remote_repair: bool = false,
+
     /// Connection state; `pub` for dispatch.zig (package-internal).
     pub const ConnState = struct {
         server: *Server,

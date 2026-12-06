@@ -84,7 +84,23 @@ const std = @import("std");
 /// deadline bounds the wait in the two blocking spots and the entry
 /// gate refuses stale work up front. `Client.deadline_ms` (default 0)
 /// stamps every outgoing request.
-pub const protocol_version: u32 = 15;
+/// v16: repair mode crosses the wire (spec "Repairs" — until now the
+/// operator flow was library-only: `Database.planRepairs`/`applyRepairs`
+/// from embedded code, no protocol op exposed it). Two ops, NO
+/// transaction context (like get_status/thaw): `repair_plan` is the
+/// dry-run inspection (actions + refusals from a certifier pass),
+/// `repair_apply` regenerates the plan SERVER-side and applies it with
+/// backup-or-waiver plus the fresh full re-certification. The plan is
+/// NEVER accepted back from the client — a client-submitted action list
+/// would be exactly the "client-provided deltas MUST NOT be trusted"
+/// hazard, so apply always replans. Both ops are additionally gated by
+/// a server-side switch that defaults CLOSED (`Server.allowRemoteRepair`)
+/// — the explicit-authority `authorized` flag alone is not a remote
+/// grant. The backup destination is server-derived (`<db>.repair.bak`),
+/// never client-supplied: a remote caller must not aim filesystem
+/// writes. Wire error mapping: unauthorized → `permission_denied`,
+/// missing waiver → `invalid_argument`.
+pub const protocol_version: u32 = 16;
 pub const max_frame_len: u32 = 1 << 20;
 
 pub const Op = enum(u16) {
@@ -153,6 +169,14 @@ pub const Op = enum(u16) {
     /// client could not grow a sequence or read its order at all.
     seq_append = 48,
     seq_entries = 49,
+    /// Operator repair flow over the wire (protocol v16; spec
+    /// "Repairs"). No transaction context; the server-side
+    /// `allow_remote_repair` switch gates BOTH ops (default closed).
+    /// repair_plan: dry-run (actions + refusals). repair_apply:
+    /// replan-then-apply server-side with backup-or-waiver, then a
+    /// fresh full certifier run rides back in the reply.
+    repair_plan = 50,
+    repair_apply = 51,
 };
 
 /// Stable error categories (spec.md "Error model"). Values never change.
@@ -333,6 +357,144 @@ pub fn conflictCode(kind: anytype) ConflictKindCode {
         if (std.mem.eql(u8, fname, name)) return @fromBackingInt(@intCast(fvalue));
     }
     return .edition_mismatch;
+}
+
+// ---- repair wire layout (protocol v16) ------------------------------------
+//
+// ONE shared layout for the three repair record shapes so the server
+// encoder and the client decoder cannot diverge (the v6 field-order
+// lesson, applied to the Repairs wire face):
+//
+// PROBLEM-shaped record (plan refusal, re-certification problem):
+//   u16 kind code (ProblemKind declaration order — pinned by the
+//   protocol-version handshake, exactly like ConflictKindCode),
+//   u64 serial, bytes detail.
+//
+// ACTION record: u8 tag, then the tag's fields:
+//   1 rebuild_membership      u64 collection_serial
+//   2 rebuild_member_key      u32 relationship_id, u64 member_serial
+//   3 insert_edge             u64 from, u32 property_id, u32 relationship_id, u64 to
+//   4 delete_edge             (same four fields)
+//   5 clear_collection_owner  u64 collection_serial
+//   6 set_collection_owner    u64 collection_serial, u64 owner_serial, u32 property_id
+
+pub fn encodeProblemRecord(
+    enc: *Encoder,
+    alloc: std.mem.Allocator,
+    kind: anytype,
+    serial: u64,
+    detail: []const u8,
+) !void {
+    try enc.u16v(alloc, @intCast(@intFromEnum(kind)));
+    try enc.u64v(alloc, serial);
+    try enc.bytes(alloc, detail);
+}
+
+/// Decode one PROBLEM-shaped record (repair refusal / re-certification
+/// problem) back into the runtime's `CertProblem` shape. Codes follow
+/// `ProblemKind` declaration order (the server encodes @intFromEnum);
+/// an out-of-range code is ProtocolMismatch — decoders never fabricate.
+pub fn decodeProblemRecord(dec: *Decoder) !@import("../diagnostics/certifier.zig").Problem {
+    const CertProblemKind = @import("../diagnostics/certifier.zig").ProblemKind;
+    const code = try dec.u16v();
+    const max = @backingInt(CertProblemKind.owned_collection_mismatch);
+    if (code > max) return error.ProtocolMismatch;
+    return .{
+        .kind = @enumFromInt(code),
+        .serial = try dec.u64v(),
+        .detail = try dec.bytes(),
+    };
+}
+
+pub fn encodeRepairActionRecord(
+    enc: *Encoder,
+    alloc: std.mem.Allocator,
+    action: anytype,
+) !void {
+    switch (action) {
+        .rebuild_membership => |cs| {
+            try enc.u8v(alloc, 1);
+            try enc.u64v(alloc, cs);
+        },
+        .rebuild_member_key => |r| {
+            try enc.u8v(alloc, 2);
+            try enc.u32v(alloc, r.relationship_id);
+            try enc.u64v(alloc, r.member_serial);
+        },
+        .insert_edge => |e| {
+            try enc.u8v(alloc, 3);
+            try enc.u64v(alloc, e.from_serial);
+            try enc.u32v(alloc, e.property_id);
+            try enc.u32v(alloc, e.relationship_id);
+            try enc.u64v(alloc, e.to_serial);
+        },
+        .delete_edge => |e| {
+            try enc.u8v(alloc, 4);
+            try enc.u64v(alloc, e.from_serial);
+            try enc.u32v(alloc, e.property_id);
+            try enc.u32v(alloc, e.relationship_id);
+            try enc.u64v(alloc, e.to_serial);
+        },
+        .clear_collection_owner => |cs| {
+            try enc.u8v(alloc, 5);
+            try enc.u64v(alloc, cs);
+        },
+        .set_collection_owner => |r| {
+            try enc.u8v(alloc, 6);
+            try enc.u64v(alloc, r.collection_serial);
+            try enc.u64v(alloc, r.owner_serial);
+            try enc.u32v(alloc, r.property_id);
+        },
+    }
+}
+
+pub const RepairActionTag = enum(u8) {
+    rebuild_membership = 1,
+    rebuild_member_key = 2,
+    insert_edge = 3,
+    delete_edge = 4,
+    clear_collection_owner = 5,
+    set_collection_owner = 6,
+};
+
+/// Decode one ACTION record into `RepairAction` (the runtime's own type —
+/// the client links the same diagnostics module the server planned from,
+/// so the struct shape is shared by construction). Unknown tags are
+/// ProtocolMismatch: wire decoders never fabricate.
+pub fn decodeRepairActionRecord(dec: *Decoder) !@import("../diagnostics/repair.zig").Action {
+    const tag_raw = try dec.u8v();
+    // std.meta.intToEnum is gone in 0.17 — range-check then @enumFromInt.
+    if (tag_raw < @backingInt(RepairActionTag.rebuild_membership) or
+        tag_raw > @backingInt(RepairActionTag.set_collection_owner))
+    {
+        return error.ProtocolMismatch;
+    }
+    const tag: RepairActionTag = @enumFromInt(tag_raw);
+    switch (tag) {
+        .rebuild_membership => return .{ .rebuild_membership = try dec.u64v() },
+        .rebuild_member_key => return .{ .rebuild_member_key = .{
+            .relationship_id = try dec.u32v(),
+            .member_serial = try dec.u64v(),
+        } },
+        .insert_edge => return .{ .insert_edge = .{
+            .from_serial = try dec.u64v(),
+            .property_id = try dec.u32v(),
+            .relationship_id = try dec.u32v(),
+            .to_serial = try dec.u64v(),
+        } },
+        .delete_edge => return .{ .delete_edge = .{
+            .from_serial = try dec.u64v(),
+            .property_id = try dec.u32v(),
+            .relationship_id = try dec.u32v(),
+            .to_serial = try dec.u64v(),
+        } },
+        .clear_collection_owner => return .{ .clear_collection_owner = try dec.u64v() },
+        .set_collection_owner => return .{ .set_collection_owner = .{
+            .collection_serial = try dec.u64v(),
+            .owner_serial = try dec.u64v(),
+            .property_id = try dec.u32v(),
+        } },
+    }
 }
 
 pub fn conflictKindFromCode(code: ConflictKindCode) @import("../transaction/transaction.zig").ConflictKind {
