@@ -3235,3 +3235,51 @@ the 2026-12-05 cycle's list); (b) README/docs sweep for protocol
 version mentions (the row in spec.md now says v15; README may lag);
 (c) prune-script manifest sweep remains open infra work (stale `h/`
 entries whose `o/` dirs are gone).
+
+## 2026-12-06 (latest cycle) — protocol v16: repair mode crosses the wire
+
+**What**: The flagged next-cycle candidate (a) — the repair-mode REMOTE
+face, the one remaining "library-only" note in spec.md. Two new ops:
+`repair_plan` (50, dry run: actions + refusals from the server's
+certifier pass) and `repair_apply` (51, the plan REGENERATED
+server-side — the client sends only the waiver bit; the backup lands
+on the server-derived `<db>.repair.bak`; the fresh full
+re-certification rides back). Both are gated by
+`Server.allow_remote_repair`, default CLOSED → `permission_denied`:
+the trust boundary is the operator's server-side grant, not a
+client-supplied flag, and a client-submitted action list is never
+accepted (Security model MUST NOT trust). Shared ACTION/PROBLEM wire
+record layout in protocol.zig (one encoder/decoder pair — the v6
+field-order lesson). Client face: `repairPlan()`/`repairApply(waiver)`
+decode into the runtime's OWN RepairAction/Refusal types. Tests:
+`tests/remote_repair_test.zig` (gate-closed refusals; end-to-end seed
+→ raw-SQL derived-edge damage → dry-run shows insert_edge → apply
+with server backup → wire read of the repaired edge). Spec: Repairs
+note, audit-header row (51 concrete ops at v16), Resource-controls
+note, milestone note; README version row v16 (fills the v14–v16 gap).
+
+**Learned**: (1) The prompt's work queue was stale — items (a)
+(generative changed_extent_ids, baf3059), (b) (two-client move
+conflict, in dungeon_wire_test "wire: two clients race one hero's
+move"), and (c) (dungeon quest log on seq ops, logEventWire/
+readQuestLogWire) were ALL already landed by earlier cycles; check
+the tree before re-doing queued work. (2) `std.meta.intToEnum` is
+gone in 0.17 — range-check then `@enumFromInt` (protocol.zig's action
+tag decode). (3) `std.testing.tmpDir()` must bind to `var`, not
+`const` — `cleanup()` takes `*TmpDir`. (4) CommitResult is a value on
+the RemoteTxn face too: `_ = try tx.commit(null)` even for read-only
+transactions.
+
+**Tests**: Filter runs `remote_repair` (2/2) and `repair` (7/7 incl.
+the new suite) exit 0. Full suite Debug exit 0 (3 kill-writer-class
+ghost lines, each binary rerun standalone on seed 0x55a3b28f: exit 0)
+AND ReleaseSafe exit 0 (3 ghosts, rerun on seed 0x8b9df9fa: exit 0).
+`zig build run` demo OK. Committed 64d103a.
+
+**Next-cycle candidates**: (a) 1.0 is clean again — candidate: a
+`zom-repair` CLI subcommand (serve/desk precedent) driving the wire
+ops so operators repair without writing Zig; (b) optional
+`repair_apply` dry-run flag (plan+apply in one round trip is two ops
+today; a replay-proof might want the plan echoed with the outcome);
+(c) prune-script manifest sweep (`h/` entries whose `o/` dirs are
+gone) remains open infra work.
