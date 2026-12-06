@@ -371,7 +371,9 @@ try tx.commit(.{ .client_id = id, .request_id = rid, .request_seq = seq });
   client-submitted plan is never accepted), the backup lands on a
   server-derived path, and both ops are gated by
   `Server.allow_remote_repair` which defaults CLOSED — a remote
-  session gets repair powers only when the operator opens the gate
+  session gets repair powers only when the operator opens the gate.
+  Operators drive the same flow without writing Zig via the
+  **`zom-repair`** CLI (`plan` dry run, `apply [--no-backup]`):
   (permission_denied otherwise).
 - The client caches reads and validates them by edition certificate
   inside the server's transaction snapshot — stale caches never serve

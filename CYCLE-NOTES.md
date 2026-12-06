@@ -3283,3 +3283,27 @@ ops so operators repair without writing Zig; (b) optional
 today; a replay-proof might want the plan echoed with the outcome);
 (c) prune-script manifest sweep (`h/` entries whose `o/` dirs are
 gone) remains open infra work.
+
+## 2026-12-05 (Hermes ad-hoc) — 1.0 pre-tag trio: repair CLI, docs sweep, prune manifest
+
+1. **zom-repair CLI** (src/repair_cli.zig, installed as zom-repair):
+   operators drive the v16 wire repair face without writing Zig —
+   `plan` (dry run: actions + refusals printed) and `apply
+   [--no-backup]` (server-regenerated plan; the waiver bit is the only
+   client input, per the security model). Registered in build.zig and
+   installed into zig-out/bin. CLI smoke: usage + connect-error paths;
+   end-to-end repair is pinned by remote_repair_test driving the same
+   client faces.
+
+2. **README protocol sweep**: the wire-protocol section now names the
+   v16 operator repair flow AND the zom-repair CLI (the docs said
+   "library-only" before the CLI existed). spec.md conformance row
+   already listed all 51 concrete ops at v16.
+
+3. **Prune manifest sweep**: the prune script now also removes h/
+   cache-manifest entries whose matching o/ dir is gone (previously
+   the manifest grew monotonically). Currently 0 orphans (hash dirs
+   are 1:1 with o/), so the sweep is future-proofing — it becomes
+   load-bearing once the 24h o/ prune starts deleting dirs.
+
+Verified: zig build test Debug AND ReleaseSafe exit 0.

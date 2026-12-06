@@ -75,6 +75,15 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .imports = &.{.{ .name = "zom", .module = mod }},
     });
+    const repair_cli_mod = b.createModule(.{
+        .root_source_file = b.path("src/repair_cli.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{.{ .name = "zom", .module = mod }},
+    });
+    const repair_cli_exe = b.addExecutable(.{ .name = "zom-repair", .root_module = repair_cli_mod });
+    const repair_cli_install = b.addInstallArtifact(repair_cli_exe, .{});
+    b.getInstallStep().dependOn(&repair_cli_install.step);
     const embed_bench_exe = b.addExecutable(.{ .name = "zom-bench-embedding", .root_module = embed_bench_mod });
     const embed_bench_step = b.step("bench-embedding", "Run the embedding-workload benchmark (stream vs get vs load)");
     const embed_bench_run = b.addRunArtifact(embed_bench_exe);
