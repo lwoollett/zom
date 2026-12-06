@@ -38,7 +38,7 @@ inline note marks it; the notes below state what the implementation actually doe
 
 | Area | Spec said | Implementation status |
 |---|---|---|
-| Protocol envelope & operations | 13 abstract operations (`OpenSession` … `AllInstances`) | All 13 delivered; the wire carries 49 concrete ops at protocol v15 (v2 auto-ids/auto-increment, v3 class-extent scans, v4 blessed scalars + S4.4 in-place sequence ops, v5 durable outbox `emit_event` + keyed member-dictionary seeks + schema metadata, v6 `read_objects` carries the stored `class_id`, v7 full method descriptors + wire discovery, v8 per-descriptor hash pin + duplicate-id rejection, v9 `get_status` diagnostics, v10 dynamic membership ops on the wire, v11 `build_payload` — server-side canonical payload construction from (name, value) pairs, the wire face of `Transaction.buildRawPayload`; v12 `seq_append`/`seq_entries`; v13 the change batch carries `changed_extent_ids` — the spec's Change-stream MUST list is now written in full; v14 method descriptors carry `max_output_bytes`/`max_duration_ms`; v15 the request header carries `deadline_ms` — the spec's "Deadlines and cancellation" envelope requirement). "StageMutations" is realised as individual stage ops; "ReadCollectionRange" as the set/dict/mk entry + seek ops. Authentication precedes object access exactly as the envelope requires: `open_session` carries a 16-byte token checked against the authority's token; every subsequent request on that connection must echo the connection-bound session id (mismatch → `permission_denied`), plus db_id and incarnation cross-checks. |
+| Protocol envelope & operations | 13 abstract operations (`OpenSession` … `AllInstances`) | All 13 delivered; the wire carries 51 concrete ops at protocol v16 (v2 auto-ids/auto-increment, v3 class-extent scans, v4 blessed scalars + S4.4 in-place sequence ops, v5 durable outbox `emit_event` + keyed member-dictionary seeks + schema metadata, v6 `read_objects` carries the stored `class_id`, v7 full method descriptors + wire discovery, v8 per-descriptor hash pin + duplicate-id rejection, v9 `get_status` diagnostics, v10 dynamic membership ops on the wire, v11 `build_payload` — server-side canonical payload construction from (name, value) pairs, the wire face of `Transaction.buildRawPayload`; v12 `seq_append`/`seq_entries`; v13 the change batch carries `changed_extent_ids` — the spec's Change-stream MUST list is now written in full; v14 method descriptors carry `max_output_bytes`/`max_duration_ms`; v15 the request header carries `deadline_ms` — the spec's "Deadlines and cancellation" envelope requirement; v16 `repair_plan`/`repair_apply` — the Repairs operator flow crosses the wire, server-replanned and gate-gated). "StageMutations" is realised as individual stage ops; "ReadCollectionRange" as the set/dict/mk entry + seek ops. Authentication precedes object access exactly as the envelope requires: `open_session` carries a 16-byte token checked against the authority's token; every subsequent request on that connection must echo the connection-bound session id (mismatch → `permission_denied`), plus db_id and incarnation cross-checks. |
 | Subscription targets (P2 SHOULD) | object, class, collection, named topic | All four implemented (`Subscription` union: `.all` / `.object` / `.class` / `.collection` / `.topic`); resync bypasses every filter by design. Embedded surface only — no wire subscribe-filter payload. |
 | Delivery rules | callbacks outside the coordinator, not inside the committing transaction | Pinned by test; the runtime's only invoked application code is the embedded notification callback. There is no client callback channel: the wire protocol has no operation that lets a method body invoke code on the calling client, so the re-entrancy SHOULD below is satisfied by construction. |
 | Server execution descriptor | six descriptor fields | All six exist. `transaction_mode` (`.read_only`/`.read_write`) and `resource_limits.max_input_bytes` are enforced in dispatch; `input_schema`/`output_schema`/`authorisation_policy` are descriptive labels only — no P2 schema or authorisation language exists. get_metadata advertises every descriptor with a hash pin so a changed-under-stable-id descriptor is detectable. |
@@ -62,7 +62,10 @@ hard-coded cascade constant; protocol v14 descriptor limits `max_output_bytes`
 and `max_duration_ms` close the response-size and server-execution-time rows).
 The last divergence — per-request wire deadlines — closed with protocol v15
 (`deadline_ms` in the request header: dispatch-entry refusal, long-poll bound,
-method-bracket fold; see the Protocol-envelope row).
+method-bracket fold; see the Protocol-envelope row). The Repairs section's
+remaining nuance — a library-only operator flow — closed with protocol v16
+(`repair_plan`/`repair_apply`, server-replan + server-side gate; see the
+Repairs note).
 
 ## Design boundaries
 
@@ -2011,9 +2014,18 @@ Ambiguous business data MUST NOT be “repaired” by guessing.
 > `repair_*` audit events (MUST 6), and a fresh full certifier run
 > returned in the outcome (MUST 7). Authoritative-side damage (dangling
 > reference targets, decode failures, business keys, ownership cycles)
-> is REFUSED, never guessed. Remaining nuance: the plan is a library
-> face, not a remote/wire surface — an operator drives it from embedded
-> code; no protocol op exposes it.
+> is REFUSED, never guessed. Remote surface (protocol v16): the flow
+> now also crosses the wire — `repair_plan` (dry run: actions +
+> refusals) and `repair_apply` (the plan is REGENERATED server-side;
+> the client sends only the backup decision, the backup lands on the
+> server-derived `<db>.repair.bak` path, and the fresh full
+> re-certification rides back in the reply). Both wire ops are gated
+> by a server-side switch that defaults CLOSED
+> (`Server.allow_remote_repair` → `permission_denied`): the trust
+> boundary is the operator's server-side grant, never a
+> client-supplied flag (spec "Security model"). A client-submitted
+> action list is never accepted — the same MUST NOT trust rule that
+> governs inverse deltas and permission claims.
 
 ## Security model
 
@@ -2401,7 +2413,7 @@ Deliver:
 > DELIVERED on this tree; the wording above predates the wire-protocol
 > versioning scheme and is kept as the original design text. The shipped
 > compatibility gate is the protocol version in
-> `src/transport/protocol.zig` (`protocol_version`, v13 as of this audit) plus
+> `src/transport/protocol.zig` (`protocol_version`, v16 as of this audit) plus
 > the schema-stability rules in "Metadata and schema registry": a release
 > pins ONE protocol version, cross-checked against the vendored SQLite
 > amalgamation version at every `Database.open`, and clients negotiate

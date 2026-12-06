@@ -569,6 +569,48 @@ pub fn dispatch(state: *Server.ConnState, hdr: protocol.RequestHeader, dec: *pro
             try enc.u64v(a, base);
             try enc.u32v(a, count);
         },
+        .repair_plan => {
+            // Protocol v16 (spec "Repairs"): the wire face of the
+            // operator dry-run. Same gate + trust rules as
+            // repair_apply, minus the write: plan, encode, done.
+            const body = try readRepairRequest(dec);
+            try gateRemoteRepair(state);
+            const plan = try state.server.db.planRepairs(a, .{ .authorized = true });
+            var plan_owned = plan;
+            defer plan_owned.deinit();
+            try encodeRepairPlanReply(enc, a, &plan_owned, body.waiver_hint);
+            state.server.db.event_log.log("repair_plan_wire", "actions={d} refusals={d}", .{ plan.actions.len, plan.refusals.len });
+        },
+        .repair_apply => {
+            // Protocol v16 (spec "Repairs"): the wire face of the
+            // operator flow. The client sends ONLY the backup
+            // decision (waiver bit); the PLAN IS REGENERATED
+            // SERVER-SIDE — a client-submitted action list would be
+            // exactly the "client-provided deltas MUST NOT be
+            // trusted" hazard (spec "Security model"). The backup
+            // destination is server-derived from the database path
+            // (`<db>.repair.bak`): a remote caller must never aim
+            // filesystem writes. applyRepairs runs backup-or-waiver
+            // (MUST 4), one transactional apply (MUST 5), audit
+            // entries (MUST 6), and returns the fresh full
+            // re-certification (MUST 7) in the reply.
+            const body = try readRepairRequest(dec);
+            try gateRemoteRepair(state);
+            const backup_path = try std.fmt.allocPrint(a, "{s}.repair.bak", .{state.server.db.path});
+            const plan = try state.server.db.planRepairs(a, .{ .authorized = true });
+            var plan_owned = plan;
+            defer plan_owned.deinit();
+            var outcome = try state.server.db.applyRepairs(a, &plan_owned, .{
+                .authorized = true,
+                .backup_path = if (body.waiver_hint) null else backup_path,
+                .waiver = body.waiver_hint,
+            });
+            defer outcome.deinit();
+            try enc.u64v(a, plan.actions.len); // actions applied
+            try enc.u8v(a, if (body.waiver_hint) 1 else 0);
+            try encodeProblemRecords(enc, a, outcome.report.problems);
+            state.server.db.event_log.log("repair_apply_wire", "actions={d} problems={d} waiver={}", .{ plan.actions.len, outcome.report.problems.len, body.waiver_hint });
+        },
         .execute_method => {
             // Registered server execution: a pre-registered operation with
             // an id and input payload — no arbitrary code from clients.
@@ -801,3 +843,69 @@ pub fn encodeCommitResult(enc: *protocol.Encoder, a: std.mem.Allocator, result: 
 pub fn txnFor(state: *Server.ConnState, txn_id: u64) !*Transaction {
     return state.txns.get(txn_id) orelse error.TransactionClosed;
 }
+
+// ---- repair wire face (protocol v16) ----------------------------------------
+
+/// The only client-supplied input to either repair op: the backup
+/// decision. Nothing else about the plan travels INBOUND.
+const RepairRequestBody = struct {
+    /// true = `waiver` (no backup); false = server-managed backup
+    /// before apply. Ignored by repair_plan (dry run, no writes).
+    waiver_hint: bool,
+};
+
+fn readRepairRequest(dec: *protocol.Decoder) !RepairRequestBody {
+    const waiver_raw = try dec.u8v();
+    if (waiver_raw > 1) return error.ProtocolMismatch;
+    return .{ .waiver_hint = waiver_raw == 1 };
+}
+
+/// Remote-repair gate: the server-side switch, default closed. The
+/// `authorized` option inside the repair flow is the EMBEDDED flow's
+/// explicit-authority gate; a remote session must additionally be
+/// operating against a server whose operator has opened the door.
+/// Audit both the grant and the refusal (event_log stays the trail).
+fn gateRemoteRepair(state: *Server.ConnState) !void {
+    if (!state.server.allow_remote_repair) {
+        state.server.db.event_log.log(
+            "repair_rejected",
+            "reason=remote_gate_closed op={d}",
+            .{@backingInt(protocol.Op.repair_plan)},
+        );
+        return error.PermissionDenied;
+    }
+}
+
+fn encodeProblemRecords(
+    enc: *protocol.Encoder,
+    a: std.mem.Allocator,
+    problems: []const @import("../diagnostics/certifier.zig").Problem,
+) !void {
+    try enc.u32v(a, @intCast(problems.len));
+    for (problems) |p| {
+        try protocol.encodeProblemRecord(enc, a, p.kind, p.serial, p.detail);
+    }
+}
+
+/// Shared reply layout for repair_plan (dry run) — and the plan
+/// summary portion the client decodes symmetrically from repair_apply's
+/// replanned action count. Layout: action count, ACTION records,
+/// refusal count, PROBLEM records (refusals are problem-shaped).
+fn encodeRepairPlanReply(
+    enc: *protocol.Encoder,
+    a: std.mem.Allocator,
+    plan: *const repair_mod.Plan,
+    waiver_hint: bool,
+) !void {
+    try enc.u8v(a, if (waiver_hint) 1 else 0);
+    try enc.u32v(a, @intCast(plan.actions.len));
+    for (plan.actions) |action| {
+        try protocol.encodeRepairActionRecord(enc, a, action);
+    }
+    try enc.u32v(a, @intCast(plan.refusals.len));
+    for (plan.refusals) |r| {
+        try protocol.encodeProblemRecord(enc, a, r.kind, r.serial, r.detail);
+    }
+}
+
+const repair_mod = @import("../diagnostics/repair.zig");

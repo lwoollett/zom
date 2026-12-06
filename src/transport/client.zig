@@ -14,6 +14,41 @@ const protocol = @import("protocol.zig");
 const transaction_mod = @import("../transaction/transaction.zig");
 const changes_mod = @import("client_changes.zig");
 const server_mod = @import("server.zig");
+const repair = @import("../diagnostics/repair.zig");
+const certifier = @import("../diagnostics/certifier.zig");
+
+/// Decode a COUNT-prefixed ACTION record list (repair_plan reply).
+fn decodeRepairActions(
+    a: std.mem.Allocator,
+    dec: *protocol.Decoder,
+) ![]repair.Action {
+    const count = try dec.u32v();
+    // Bounded like read_objects' batch cap: a count beyond what the
+    // frame could hold is corruption, not allocation pressure.
+    if (count > 4096) return error.ProtocolMismatch;
+    const actions = try a.alloc(repair.Action, count);
+    for (actions) |*act| act.* = try protocol.decodeRepairActionRecord(dec);
+    return actions;
+}
+
+/// Decode a COUNT-prefixed PROBLEM record list (repair refusals, and
+/// repair_apply's leftover re-certification problems) into `T`
+/// (repair.Refusal / certifier.Problem share the kind/serial/detail
+/// shape). Arena-owned.
+fn decodeProblemList(
+    comptime T: type,
+    a: std.mem.Allocator,
+    dec: *protocol.Decoder,
+) ![]T {
+    const count = try dec.u32v();
+    if (count > 65536) return error.ProtocolMismatch;
+    const out = try a.alloc(T, count);
+    for (out) |*p| {
+        const rec = try protocol.decodeProblemRecord(dec);
+        p.* = .{ .kind = rec.kind, .serial = rec.serial, .detail = rec.detail };
+    }
+    return out;
+}
 
 pub const Error = anyerror;
 
@@ -1091,6 +1126,66 @@ pub const Client = struct {
         var enc = protocol.Encoder.init();
         try enc.u64v(a, serial);
         _ = try self.request(.thaw_object, enc.buf.items);
+    }
+
+    // ---- repair over the wire (protocol v16, spec "Repairs") ------------
+
+    /// One planned repair action as the runtime's own `RepairAction`
+    /// (the client links the same diagnostics module the server
+    /// planned from — no second struct shape to drift).
+    pub const RemoteRepairAction = repair.Action;
+
+    /// The dry-run result: what the server WOULD do, and what it
+    /// refuses to touch (authoritative-side damage is reported, never
+    /// repaired). All slices are arena-owned (client arena).
+    pub const RepairPlanInfo = struct {
+        actions: []repair.Action,
+        refusals: []repair.Refusal,
+    };
+
+    /// Operator dry-run over the wire: ask the authority for its
+    /// repair plan (actions + refusals) without touching anything.
+    /// Requires the server's remote-repair gate to be open
+    /// (permission_denied otherwise).
+    pub fn repairPlan(self: *Client) !RepairPlanInfo {
+        const a = self.arena_state.allocator();
+        var enc = protocol.Encoder.init();
+        try enc.u8v(a, 0); // waiver bit unused on the dry run
+        const body = try self.request(.repair_plan, enc.buf.items);
+        var dec = protocol.Decoder.init(body);
+        _ = try dec.u8v(); // echoed waiver bit
+        const actions = try decodeRepairActions(a, &dec);
+        const refusals = try decodeProblemList(repair.Refusal, a, &dec);
+        return .{ .actions = actions, .refusals = refusals };
+    }
+
+    /// The apply result: how many actions the SERVER-REGENERATED plan
+    /// applied, and the fresh full re-certification's leftover
+    /// problems (exactly the refused, authoritative-side issues).
+    pub const RepairApplyOutcome = struct {
+        applied: usize,
+        waiver_used: bool,
+        problems: []repair.Refusal,
+    };
+
+    /// Operator apply over the wire. The client sends ONLY the backup
+    /// decision: `waiver = false` (default) makes the SERVER back up
+    /// to its own derived path (`<db>.repair.bak`) first; `waiver =
+    /// true` records the operator's explicit no-backup waiver. The
+    /// plan is NEVER accepted from the client — the server regenerates
+    /// it from its own certifier pass, so a stale or lying client
+    /// plan cannot write. Requires the remote-repair gate open
+    /// (permission_denied otherwise).
+    pub fn repairApply(self: *Client, waiver: bool) !RepairApplyOutcome {
+        const a = self.arena_state.allocator();
+        var enc = protocol.Encoder.init();
+        try enc.u8v(a, @intFromBool(waiver));
+        const body = try self.request(.repair_apply, enc.buf.items);
+        var dec = protocol.Decoder.init(body);
+        const applied = try dec.u64v();
+        const waiver_used = (try dec.u8v()) != 0;
+        const problems = try decodeProblemList(repair.Refusal, a, &dec);
+        return .{ .applied = @intCast(applied), .waiver_used = waiver_used, .problems = problems };
     }
 
     /// Reserve `count` consecutive serials; returns the base.
