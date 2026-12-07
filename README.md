@@ -334,8 +334,9 @@ const result = try tx.read(serial);                   // + readBatch with editio
 try tx.commit(.{ .client_id = id, .request_id = rid, .request_seq = seq });
 ```
 
-- Token-authenticated TCP, protocol version 16 (wire handshake gates
-  compatibility, not the zom version string). v10 put the dynamic
+- Token-authenticated TCP, protocol version 17 (wire handshake gates
+  compatibility, not the zom version string — the per-version history is
+  indexed in [CHANGELOG.md](CHANGELOG.md)). v10 put the dynamic
   MEMBERSHIP ops on the wire (spec "Dynamic properties"):
   `tx.dynamicMemberAdd/Remove(serial, property_id, member)` stage the
   ordered op log and `tx.dynamicMemberMembers(serial, property_id)`
@@ -557,4 +558,5 @@ examples/       auction-house (remote/durability), jukebox (collections), museum
 ```
 
 The semantic version lives in `src/root.zig` (`zom.version`); wire
-compatibility is gated separately by `zom.protocol.protocol_version`.
+compatibility is gated separately by `zom.protocol.protocol_version` —
+the per-version history is indexed in [CHANGELOG.md](CHANGELOG.md).
