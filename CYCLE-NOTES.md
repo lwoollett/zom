@@ -8,6 +8,47 @@ C) Build a small example project in examples/
 Read the dated entries below before starting — don't repeat, and check what
 the last cycle flagged for follow-up.
 
+## 2026-12-07 (cycle) — protocol v17: repair_apply echoes the plan (replay-proof)
+
+**What**: The last open next-cycle candidate from the 2026-12-05 trio:
+`repair_apply`'s reply carried only an action COUNT, so an auditing
+operator could not see WHAT was applied without a second round trip
+(whose repair_plan is a fresh certifier pass — not proof of what the
+apply itself took). v17 echoes the server-regenerated plan's ACTION
+records in the apply reply, reusing the v16 shared record layout end
+to end: `dispatch.repair_apply` encodes them via the same
+`encodeRepairActionRecord`; `Client.repairApply` decodes them into
+`RepairApplyOutcome.actions` (the runtime's own `repair.Action`);
+`zom-repair apply` prints each applied action as `+ <line>`, matching
+`plan`'s output. No new ops, no inbound change — the waiver bit is
+still the only client input and the plan still originates entirely
+server-side. remote_repair_test now asserts the echoed count equals
+the applied actions AND that the same insert_edge(relationship 92)
+action the dry run showed rides back. spec.md protocol row → v17
+(still 51 concrete ops) + conformance-audit note; README wire section;
+protocol.zig changelog.
+
+**Learned**: (1) The prior prune run's h/-manifest sweep raced an
+in-flight build and left a manifest whose o/ dir was missing its
+generated `options.zig` — symptom: `zig build` failing FileNotFound on
+a path that doesn't exist; fix: delete BOTH the h/ and o/ entries (or
+the whole `.zig-cache` when in doubt; cold rebuild ~10 min on the Pi).
+(2) zig is at `/home/luke/opt/zig-aarch64-linux-0.17.0/zig` — the
+`bin/` subdir in the house-rule PATH snippet does not exist; export
+PATH with the toolchain ROOT.
+
+**Tests**: Full suite Debug exit 0 AND ReleaseSafe exit 0 (each with
+the kill-writer listen-mode runner completing; raw binary rerun
+standalone also exit 0). remote_repair filter 2/2. `zig build run`
+demo OK. Committed 78df414.
+
+**Next-cycle candidates**: (a) 1.0 is again clean — candidates: a
+CHANGELOG.md consolidating the v2–v17 wire history for consumers;
+`zom-repair plan --json` for scripting the dry run; (b) the README
+quick-start could show the repair CLI's apply output; (c) prune-script
+manifest sweep already landed — consider a lock or retry so the sweep
+cannot race an in-flight build again (the failure mode above).
+
 ## 2026-12-06 (cycle) — tx.durationBudgetMs: early-bail for long method bodies (v14 follow-on)
 
 **What**: The tractable follow-on the last cycle flagged: `Transaction.durationBudgetMs()`
