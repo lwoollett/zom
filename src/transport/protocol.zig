@@ -100,7 +100,12 @@ const std = @import("std");
 /// never client-supplied: a remote caller must not aim filesystem
 /// writes. Wire error mapping: unauthorized → `permission_denied`,
 /// missing waiver → `invalid_argument`.
-pub const protocol_version: u32 = 16;
+/// v17: `repair_apply`'s reply ECHOES the server-regenerated plan's
+/// ACTION records (same shared layout as repair_plan's reply) before
+/// the problem list — the operator sees WHAT was applied, not just a
+/// count. No new ops, no inbound change: the plan still originates
+/// entirely server-side.
+pub const protocol_version: u32 = 17;
 pub const max_frame_len: u32 = 1 << 20;
 
 pub const Op = enum(u16) {
@@ -174,7 +179,10 @@ pub const Op = enum(u16) {
     /// `allow_remote_repair` switch gates BOTH ops (default closed).
     /// repair_plan: dry-run (actions + refusals). repair_apply:
     /// replan-then-apply server-side with backup-or-waiver, then a
-    /// fresh full certifier run rides back in the reply.
+    /// fresh full certifier run rides back in the reply (v17: the
+    /// reply also ECHOES the server-regenerated plan's ACTION
+    /// records — a replay-proof shows WHAT was applied, not just
+    /// how many).
     repair_plan = 50,
     repair_apply = 51,
 };

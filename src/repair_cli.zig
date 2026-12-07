@@ -150,6 +150,10 @@ pub fn main(init: std.process.Init) !void {
             if (outcome.waiver_used) " [NO-BACKUP WAIVER]" else " [backup written]",
             outcome.problems.len,
         });
+        for (outcome.actions) |action| {
+            const line = try fmtAction(arena, action);
+            try out.print("  + {s}\n", .{line});
+        }
         for (outcome.problems) |r| {
             const line = try fmtRefusal(arena, r);
             try out.print("  ! {s}\n", .{line});

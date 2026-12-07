@@ -606,8 +606,16 @@ pub fn dispatch(state: *Server.ConnState, hdr: protocol.RequestHeader, dec: *pro
                 .waiver = body.waiver_hint,
             });
             defer outcome.deinit();
-            try enc.u64v(a, plan.actions.len); // actions applied
+            // Protocol v17: echo the server-regenerated plan's ACTION
+            // records (same shared layout as repair_plan's reply) so the
+            // reply is a replay-proof: WHAT was applied, not just how
+            // many. The plan still originates entirely server-side.
             try enc.u8v(a, if (body.waiver_hint) 1 else 0);
+            try enc.u64v(a, plan.actions.len); // actions applied
+            try enc.u32v(a, @intCast(plan.actions.len));
+            for (plan.actions) |action| {
+                try protocol.encodeRepairActionRecord(enc, a, action);
+            }
             try encodeProblemRecords(enc, a, outcome.report.problems);
             state.server.db.event_log.log("repair_apply_wire", "actions={d} problems={d} waiver={}", .{ plan.actions.len, outcome.report.problems.len, body.waiver_hint });
         },
