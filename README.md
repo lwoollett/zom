@@ -378,7 +378,14 @@ try tx.commit(.{ .client_id = id, .request_id = rid, .request_seq = seq });
   v17 makes the apply reply a replay-proof: the server-regenerated
   plan's ACTION records ride back in `RepairApplyOutcome.actions` —
   WHAT was applied, not just a count (the CLI prints them).
-  (permission_denied otherwise).
+  v18 adds trace correlation (spec "Diagnostics — Trace
+  correlation"): set `client.trace_id` to a non-zero id and every
+  outgoing request header carries it; the server logs a
+  `wire_request` event per traced request and a `wire_commit` event
+  at commit (trace, durable sequence, outcome kind) — the sequence
+  in `<db>.events.log` joins an application method's wire calls to
+  the commit result the caller saw. Untraced traffic (trace_id 0,
+  the default) logs neither event.
 - The client caches reads and validates them by edition certificate
   inside the server's transaction snapshot — stale caches never serve
   authoritative values. Every read (`read`, `readBatch`) carries the

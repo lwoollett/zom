@@ -367,6 +367,21 @@ fn handleFrame(state: *Server.ConnState, body: []const u8) ![]u8 {
         status = protocol.codeFor(err);
     };
 
+    // Trace correlation (protocol v18, spec "Diagnostics — Trace
+    // correlation"): a traced request (client-chosen non-zero
+    // trace_id) leaves one event naming the trace, op, and request id
+    // — the join keys a developer uses to connect an application
+    // method to its wire calls and, at `wire_commit`, the durable
+    // commit sequence. Untraced traffic (0) logs nothing: the event
+    // log stays quiet for the default session.
+    if (hdr.trace_id != 0) {
+        state.server.db.event_log.log(
+            "wire_request",
+            "trace={d} op={d} request_id={d} status={d}",
+            .{ hdr.trace_id, @backingInt(hdr.op), hdr.request_id, @backingInt(status) },
+        );
+    }
+
     // Full response = header + body; assemble in one allocation.
     var out = protocol.Encoder.init();
     try protocol.encodeResponseHeader(&out, a, .{ .status = status, .request_id = hdr.request_id });

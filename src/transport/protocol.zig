@@ -105,7 +105,18 @@ const std = @import("std");
 /// the problem list — the operator sees WHAT was applied, not just a
 /// count. No new ops, no inbound change: the plan still originates
 /// entirely server-side.
-pub const protocol_version: u32 = 17;
+/// v18: the request header carries `trace_id` (spec "Diagnostics —
+/// Trace correlation": each operation SHOULD carry a trace id so a
+/// developer can connect an application method to its object reads,
+/// collection accesses, remote calls, and commit result). 0 = none;
+/// the CLIENT owns the id and stamps every request of a traced span,
+/// exactly like deadline_ms. The server appends a `wire_request`
+/// event (trace, op, request_id) to <db>.events.log for every traced
+/// request, and `commit_transaction` appends `wire_commit` (trace,
+/// sequence, outcome kind) — the commit's durable sequence is the
+/// join key back to the reply the caller saw. Both are additive
+/// diagnostics: untraced traffic (trace_id 0) logs nothing new.
+pub const protocol_version: u32 = 18;
 pub const max_frame_len: u32 = 1 << 20;
 
 pub const Op = enum(u16) {
@@ -645,6 +656,12 @@ pub const RequestHeader = struct {
     /// epoch as `wallClockMillis`); 0 = no deadline. Checked by the
     /// server at dispatch entry (spec "Deadlines and cancellation").
     deadline_ms: u64 = 0,
+    /// Client-chosen trace id (protocol v18, spec "Trace
+    /// correlation"); 0 = untraced. Non-zero traces append a
+    /// `wire_request` event to the server's event log so an
+    /// application method's wire calls join to their reads and the
+    /// commit result (`wire_commit`) by the trace id.
+    trace_id: u64 = 0,
 };
 
 pub const ResponseHeader = struct {
@@ -664,6 +681,7 @@ pub fn encodeRequestHeader(
     try enc.u64v(alloc, h.request_id);
     try enc.u16v(alloc, @backingInt(h.op));
     try enc.u64v(alloc, h.deadline_ms);
+    try enc.u64v(alloc, h.trace_id);
 }
 
 pub fn decodeRequestHeader(dec: *Decoder) error{ProtocolMismatch}!struct { header: RequestHeader, version: u32 } {
@@ -676,6 +694,7 @@ pub fn decodeRequestHeader(dec: *Decoder) error{ProtocolMismatch}!struct { heade
         .request_id = try dec.u64v(),
         .op = try enumFromIntChecked(Op, try dec.u16v()),
         .deadline_ms = try dec.u64v(),
+        .trace_id = try dec.u64v(),
     }, .version = version };
 }
 

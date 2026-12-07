@@ -35,6 +35,8 @@
 //!                  schema_migrate_collections_owner
 //!   reachability:  reachability_scan (the spec "Garbage collection"
 //!                  future-tool; tests/reachability_test.zig)
+//!   trace correlation (protocol v18, tests/trace_correlation_test.zig):
+//!                  wire_request, wire_commit
 
 const std = @import("std");
 const zom = @import("zom");

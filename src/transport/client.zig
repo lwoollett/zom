@@ -154,6 +154,11 @@ pub const Client = struct {
     /// `request_expired` at dispatch entry, and inside dispatch it
     /// bounds the long-poll wait and the method-duration bracket.
     deadline_ms: u64 = 0,
+    /// Client-chosen trace id (protocol v18) stamped into every
+    /// outgoing request header: 0 = untraced (default). Non-zero
+    /// makes the server append a `wire_request` event per request and
+    /// a `wire_commit` event at commit (spec "Trace correlation").
+    trace_id: u64 = 0,
 
     /// Connect and open an authenticated session.
     pub fn connect(alloc: std.mem.Allocator, host: []const u8, port: u16, token: [16]u8) !*Client {
@@ -181,6 +186,7 @@ pub const Client = struct {
             .request_id = 0,
             .op = .open_session,
             .deadline_ms = 0,
+            .trace_id = self.trace_id,
         });
         try enc.id16(a, token);
         const reply = try self.roundTrip(enc.buf.items);
@@ -330,6 +336,7 @@ pub const Client = struct {
             .request_id = self.next_request_id,
             .op = op,
             .deadline_ms = self.deadline_ms,
+            .trace_id = self.trace_id,
         });
     }
 
