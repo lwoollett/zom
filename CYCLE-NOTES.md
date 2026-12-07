@@ -8,6 +8,49 @@ C) Build a small example project in examples/
 Read the dated entries below before starting — don't repeat, and check what
 the last cycle flagged for follow-up.
 
+## 2026-12-07 (later cycle) — CHANGELOG.md + prune-script lock (the flagged trio)
+
+**What**: (1) **CHANGELOG.md** — the last cycle's candidate (a): the
+v2–v17 wire history consolidated into one index table (per version:
+date, commit, one-line what) plus the semantic-version table
+(0.1.0–0.7.0, from the release commits). Each protocol row cites its
+landing commit; the header states the compatibility rule (handshake
+gates, not the semver string) and points at protocol.zig's changelog
+comment for detail. README now references it twice: the wire section's
+"protocol version 16" line (stale since 78df414 landed v17 — fixed to
+17) and the Repository-layout footer. (2) **Prune-script lock**
+(candidate c): the h/-manifest sweep raced an in-flight build last
+cycle (pruned a manifest whose generated options.zig the build still
+needed). The script now takes an exclusive non-blocking flock on
+`.zig-cache/.prune.lock` for the whole sweep — a second prune (or
+build-aware caller) skips with exit 2 — AND a grace check: an h/
+manifest newer than the newest o/ dir is never swept (a fresh manifest
+can legitimately precede its o/ dir's creation for a moment).
+Smoke-tested: exit 0 quiet when nothing to prune; exit 2 with the skip
+line when the lock is held.
+
+**Learned**: (1) The three "stale" work-queue items ((a) generative
+changed_extent_ids assertion, (b) two-client concurrent move conflict
+test, (c) quest log on v12 seq ops) were ALL already landed — commits
+baf3059, the dungeon_wire_test race test, 2d661ff. Check `git log`
+BEFORE trusting any work-queue list carried in a prompt. (2) zig
+0.17.0's toolchain root has no bin/ subdir; the PATH export in the
+house rules must point at the root (twice in CYCLE-NOTES now, still
+catching it). (3) The zig build test listen-mode runner exceeding the
+600s foreground cap gets promoted to a tracked background process —
+wait on it with process_manage rather than re-running.
+
+**Tests**: Full suite Debug exit 0 AND ReleaseSafe exit 0. `zig build
+run` demo OK (committed at sequence 14, expected output). Prune-script
+smoke: quiet run exit 0 + lock file created; lock-held run exits 2 with
+the skip message. Docs-only + script change — no runtime code touched.
+
+**Next-cycle candidates**: (a) `zom-repair plan --json` for scripting
+the dry run; (b) README quick-start could show the repair CLI's apply
+output; (c) consider tagging 1.0 — the conformance audit is clean
+through v17, the suite is green in Debug+ReleaseSafe, and the last
+divergence closed at v15; the tag needs Luke's say-so.
+
 ## 2026-12-07 (cycle) — protocol v17: repair_apply echoes the plan (replay-proof)
 
 **What**: The last open next-cycle candidate from the 2026-12-05 trio:
