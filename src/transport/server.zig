@@ -148,6 +148,116 @@ pub const Server = struct {
         change_cursor: ?u64 = null,
         next_txn_id: u64 = 1,
         arena_state: std.heap.ArenaAllocator,
+
+        // ---- Notification subscription (protocol v19; spec "Notifications
+        // and events — Subscription targets") ----
+        // The wire face of the embedded notification queue: this
+        // connection's callback stages matching hints into a bounded
+        // buffer that `poll_notifications` drains. Best-effort by contract:
+        // overflow drops the OLDEST hint and latches `notif_resync` (the
+        // subscriber must resynchronise), never blocks the committer.
+        /// Identity for `notifications.unsubscribe` (teardown removes it).
+        notif_subscribed: bool = false,
+        notif_mutex: Mutex = .{},
+        notif_staged: std.ArrayListUnmanaged(StagedNotif) = .empty,
+        /// Sticky until delivered: the staged buffer overflowed since the
+        /// last poll (mirrors the queue's per-dispatch resync latch).
+        notif_resync: bool = false,
+        /// Stable bytes for the subscribed `.topic` target (the queue
+        /// stores the slice, not a copy). Freed on replace/teardown.
+        notif_topic: []u8 = &.{},
+        /// Fixed capacity (bounded, spec "Queue capacity is bounded").
+        pub const notif_capacity = 256;
+
+        pub const StagedNotif = struct {
+            kind: @import("../events/notifications.zig").Kind,
+            serial: u64 = 0,
+            commit_sequence: u64 = 0,
+            class_id: u64 = 0,
+            /// Connection-alloc-owned copy; freed on stage-overflow and
+            /// drain.
+            topic: []u8 = &.{},
+        };
+
+        /// The queue-side callback: runs on the COMMITTING connection's
+        /// thread (dispatch outside the writer coordinator). Only the
+        /// bounded stage happens here — no wire IO, no client locks.
+        pub fn notifCallback(ctx: *anyopaque, n: @import("../events/notifications.zig").Notification) void {
+            const self: *ConnState = @ptrCast(@alignCast(ctx));
+            self.notif_mutex.lock();
+            defer self.notif_mutex.unlock();
+            var topic: []u8 = &.{};
+            if (n.topic.len > 0) {
+                topic = self.alloc.dupe(u8, n.topic) catch &.{};
+            }
+            if (self.notif_staged.items.len >= notif_capacity) {
+                // Overflow: drop the OLDEST staged hint, latch resync.
+                const oldest = &self.notif_staged.items[0];
+                if (oldest.topic.len > 0) self.alloc.free(oldest.topic);
+                _ = self.notif_staged.orderedRemove(0);
+                self.notif_resync = true;
+            }
+            self.notif_staged.append(self.alloc, .{
+                .kind = n.kind,
+                .serial = n.serial,
+                .commit_sequence = n.commit_sequence,
+                .class_id = n.class_id,
+                .topic = topic,
+            }) catch {
+                // OOM degrades to a resync hint (best-effort contract),
+                // never a dropped wake-up with no indication.
+                if (topic.len > 0) self.alloc.free(topic);
+                self.notif_resync = true;
+            };
+        }
+
+        /// Replace (or remove) this connection's subscription target.
+        /// `target.topic` bytes are COPIED into connection-owned storage
+        /// (the queue stores the slice, not a copy).
+        pub fn notifSubscribe(self: *ConnState, target: @import("../events/notifications.zig").Subscription) !void {
+            // Replace the stable topic bytes first, then swap the queue
+            // registration: a .topic slice must outlive the subscription.
+            var new_topic: []u8 = &.{};
+            if (target == .topic) {
+                new_topic = try self.alloc.dupe(u8, target.topic);
+            }
+            self.server.db.notifications.unsubscribe(@ptrCast(self));
+            if (self.notif_topic.len > 0) self.alloc.free(self.notif_topic);
+            self.notif_topic = new_topic;
+            const final_target: @import("../events/notifications.zig").Subscription = if (target == .topic)
+                .{ .topic = self.notif_topic }
+            else
+                target;
+            self.server.db.notifications.subscribe(.{
+                .ctx = @ptrCast(self),
+                .callback = notifCallback,
+                .target = final_target,
+            }) catch |err| {
+                // Registration failed: leave the connection UNsubscribed
+                // (no half state) but keep the owned topic bytes — they
+                // stay valid for the next notifSubscribe/teardown.
+                self.notif_subscribed = false;
+                return err;
+            };
+            self.notif_subscribed = true;
+        }
+
+        /// Teardown: remove the queue registration and free every staged /
+        /// stable byte. Safe to call for a connection that never
+        /// subscribed.
+        pub fn notifTeardown(self: *ConnState) void {
+            self.server.db.notifications.unsubscribe(@ptrCast(self));
+            self.notif_mutex.lock();
+            defer self.notif_mutex.unlock();
+            for (self.notif_staged.items) |s| {
+                if (s.topic.len > 0) self.alloc.free(s.topic);
+            }
+            self.notif_staged.deinit(self.alloc);
+            self.notif_staged = .empty;
+            if (self.notif_topic.len > 0) self.alloc.free(self.notif_topic);
+            self.notif_topic = &.{};
+            self.notif_subscribed = false;
+        }
     };
 
     /// Start the authority on an OS-chosen loopback port; returns once the
@@ -272,6 +382,11 @@ pub const Server = struct {
                 state.alloc.destroy(e.value_ptr.*);
             }
             state.txns.deinit(state.arena_state.allocator());
+            // Notification subscription (protocol v19): disconnecting
+            // removes the queue registration and staged hints (spec:
+            // subscriptions die with the connection; no cross-connection
+            // callbacks into dead state).
+            state.notifTeardown();
             if (state.session_id) |sid| {
                 srv.mutex.lock();
                 _ = srv.sessions.remove(sid);

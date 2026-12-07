@@ -116,7 +116,22 @@ const std = @import("std");
 /// sequence, outcome kind) — the commit's durable sequence is the
 /// join key back to the reply the caller saw. Both are additive
 /// diagnostics: untraced traffic (trace_id 0) logs nothing new.
-pub const protocol_version: u32 = 18;
+/// v19: `subscribe_notifications` + `poll_notifications` — the
+/// BEST-EFFORT notification facility (spec "Notifications and events
+/// — Subscription targets") crosses the wire with its target filter.
+/// Until now a remote consumer could only watch the DURABLE change
+/// stream (subscribe_changes/poll_changes), which is deliberately
+/// unfiltered — coherency replay must never drop batches. The
+/// notification queue is a different mechanism (wake-up hints, not a
+/// message queue), so its server-side `Subscription` union (.all /
+/// .object / .class / .collection / .topic) now travels as a tagged
+/// payload: subscribe carries the target, poll long-polls the
+/// connection's staged hints (bounded buffer; overflow degrades to a
+/// `resync` indication, never a hang or a lie). The subscription is
+/// per-connection: teardown removes it, re-subscribing replaces the
+/// target. This is NOT a wire filter on the change stream — that
+/// would silently break gap detection (INV-08).
+pub const protocol_version: u32 = 19;
 pub const max_frame_len: u32 = 1 << 20;
 
 pub const Op = enum(u16) {
@@ -196,6 +211,22 @@ pub const Op = enum(u16) {
     /// how many).
     repair_plan = 50,
     repair_apply = 51,
+    /// Best-effort notification subscription (protocol v19; spec
+    /// "Notifications and events — Subscription targets"). The
+    /// request carries the wire-encoded `Subscription` target; the
+    /// connection's callback stages matching notifications into a
+    /// per-connection buffer that `poll_notifications` drains.
+    /// Teardown unsubscribes; re-subscribe replaces the target. This
+    /// filters the NOTIFICATION facility only — the durable change
+    /// stream (subscribe_changes/poll_changes) stays unfiltered.
+    subscribe_notifications = 52,
+    /// Long-poll the connection's staged notifications (protocol
+    /// v19): blocks until at least one hint (or a resync
+    /// indication) is staged, the timeout elapses, or the wire
+    /// deadline passes — whichever comes first. Duplicate delivery
+    /// is permitted; the buffer is bounded and overflow degrades to
+    /// resync, exactly like the embedded queue.
+    poll_notifications = 53,
 };
 
 /// Stable error categories (spec.md "Error model"). Values never change.
@@ -669,6 +700,57 @@ pub const ResponseHeader = struct {
     request_id: u64,
 };
 
+// ---- Notification subscription target (protocol v19) ----------------------
+//
+// Wire encoding of the embedded `Subscription` union (spec "Subscription
+// targets"): tag u8 + payload. `.topic` carries the topic bytes
+// length-prefixed. Unknown tags reject (never fabricate a target).
+
+pub const subscription_all: u8 = 0;
+pub const subscription_object: u8 = 1;
+pub const subscription_class: u8 = 2;
+pub const subscription_collection: u8 = 3;
+pub const subscription_topic: u8 = 4;
+
+pub fn encodeSubscriptionTarget(
+    enc: *Encoder,
+    alloc: std.mem.Allocator,
+    target: @import("../events/notifications.zig").Subscription,
+) !void {
+    switch (target) {
+        .all => try enc.u8v(alloc, subscription_all),
+        .object => |s| {
+            try enc.u8v(alloc, subscription_object);
+            try enc.u64v(alloc, s);
+        },
+        .class => |c| {
+            try enc.u8v(alloc, subscription_class);
+            try enc.u64v(alloc, c);
+        },
+        .collection => |s| {
+            try enc.u8v(alloc, subscription_collection);
+            try enc.u64v(alloc, s);
+        },
+        .topic => |t| {
+            try enc.u8v(alloc, subscription_topic);
+            try enc.bytes(alloc, t);
+        },
+    }
+}
+
+pub fn decodeSubscriptionTarget(dec: *Decoder) error{ProtocolMismatch}!@import("../events/notifications.zig").Subscription {
+    const tag = try dec.u8v();
+    return switch (tag) {
+        subscription_all => .all,
+        subscription_object => .{ .object = try dec.u64v() },
+        subscription_class => .{ .class = try dec.u64v() },
+        subscription_collection => .{ .collection = try dec.u64v() },
+        // Borrowed: the request-body bytes die with the frame; the server
+        // copies into connection-owned storage in notifSubscribe.
+        subscription_topic => .{ .topic = try dec.bytes() },
+        else => error.ProtocolMismatch,
+    };
+}
 pub fn encodeRequestHeader(
     enc: *Encoder,
     alloc: std.mem.Allocator,

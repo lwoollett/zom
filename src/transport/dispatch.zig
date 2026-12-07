@@ -418,6 +418,77 @@ pub fn dispatch(state: *Server.ConnState, hdr: protocol.RequestHeader, dec: *pro
             state.server.mutex.unlock();
             try enc.u64v(a, state.change_cursor.?);
         },
+        .subscribe_notifications => {
+            // Protocol v19: subscribe this CONNECTION to the best-effort
+            // notification facility with the wire-carried target (spec
+            // "Subscription targets"). The durable change stream is NOT
+            // touched — it stays unfiltered by design (INV-08 gap
+            // detection requires every batch).
+            const target = try protocol.decodeSubscriptionTarget(dec);
+            try state.notifSubscribe(target);
+        },
+        .poll_notifications => {
+            // Protocol v19: long-poll the connection's staged hints until
+            // one is available, the timeout elapses, or the wire deadline
+            // passes. Duplicate delivery is permitted; the staged buffer
+            // is bounded and overflow delivers a `resync` indication
+            // instead of the dropped hints (best-effort contract — same
+            // shape as the embedded queue's per-dispatch resync).
+            const timeout_ms = try dec.u32v();
+            var deadline = @import("../diagnostics/events.zig").wallClockMillis() + @as(i64, timeout_ms);
+            if (hdr.deadline_ms != 0) {
+                const wire_dl: i64 = @intCast(hdr.deadline_ms);
+                if (wire_dl < deadline) deadline = wire_dl;
+            }
+            if (!state.notif_subscribed) return error.PermissionDenied;
+            // Encode reply body OUTSIDE the staged lock: under the lock,
+            // take a snapshot (resync latch + hint batch + counts), then
+            // drain.
+            var snap_n: usize = 0;
+            var staged_buf: [Server.ConnState.notif_capacity]Server.ConnState.StagedNotif = undefined;
+            while (true) {
+                state.notif_mutex.lock();
+                if (state.notif_resync or state.notif_staged.items.len > 0) {
+                    var i: usize = 0;
+                    if (state.notif_resync) {
+                        staged_buf[0] = .{ .kind = .resync };
+                        i = 1;
+                        snap_n = 1;
+                        state.notif_resync = false;
+                    }
+                    // Take everything staged (the wire client drains all;
+                    // duplicate delivery is permitted but pointless here).
+                    for (state.notif_staged.items) |s| {
+                        if (i >= staged_buf.len) break;
+                        staged_buf[i] = s;
+                        i += 1;
+                    }
+                    snap_n = i;
+                    state.notif_staged.clearRetainingCapacity();
+                    state.notif_mutex.unlock();
+                    try enc.u32v(a, @intCast(snap_n));
+                    for (staged_buf[0..snap_n]) |s| {
+                        try enc.u8v(a, @backingInt(s.kind));
+                        try enc.u64v(a, s.serial);
+                        try enc.u64v(a, s.commit_sequence);
+                        try enc.u64v(a, s.class_id);
+                        try enc.bytes(a, s.topic);
+                    }
+                    // Freed by the caller's drain below, not here.
+                    for (staged_buf[0..snap_n]) |s| {
+                        if (s.topic.len > 0) state.alloc.free(s.topic);
+                    }
+                    return;
+                }
+                state.notif_mutex.unlock();
+                const now = @import("../diagnostics/events.zig").wallClockMillis();
+                if (now >= deadline) {
+                    try enc.u32v(a, 0);
+                    return;
+                }
+                sleepMs(5);
+            }
+        },
         .poll_changes => {
             // Long-poll: block server-side until batches exist past the
             // subscription cursor, the client timeout elapses, or the max

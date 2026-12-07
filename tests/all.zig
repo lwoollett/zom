@@ -33,4 +33,5 @@ comptime {
     _ = @import("repair_test.zig");
     _ = @import("remote_repair_test.zig");
     _ = @import("trace_correlation_test.zig");
+    _ = @import("wire_notifications_test.zig");
 }
