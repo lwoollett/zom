@@ -244,6 +244,23 @@ pub fn dispatch(state: *Server.ConnState, hdr: protocol.RequestHeader, dec: *pro
             }
             const result = try tx.commit();
             _ = state.txns.remove(txn_id);
+            // Trace correlation (protocol v18): the traced commit's
+            // durable sequence (or conflict value) is the join key
+            // back to the reply the caller sees — logged BEFORE the
+            // reply is encoded so a crash in between still leaves the
+            // trail. Untraced commits log nothing.
+            if (hdr.trace_id != 0) switch (result) {
+                .committed => |c| state.server.db.event_log.log(
+                    "wire_commit",
+                    "trace={d} seq={d} outcome=committed",
+                    .{ hdr.trace_id, c.commit_sequence },
+                ),
+                .conflict => |c| state.server.db.event_log.log(
+                    "wire_commit",
+                    "trace={d} outcome=conflict kind={d} serial={d}",
+                    .{ hdr.trace_id, @backingInt(c.kind), c.serial },
+                ),
+            };
             // Encode the reply BEFORE freeing the transaction: conflict
             // values carry transaction-arena slices (duplicate_key's key
             // bytes are dupe'd into tx.arena()), so deinit-then-encode
