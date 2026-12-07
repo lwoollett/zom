@@ -3391,3 +3391,43 @@ gone) remains open infra work.
    load-bearing once the 24h o/ prune starts deleting dirs.
 
 Verified: zig build test Debug AND ReleaseSafe exit 0.
+
+## 2026-12-07 (improvement cycle) — protocol v18: trace correlation
+
+**What**: The prompt's work queue (a–d) was stale AGAIN — every item
+and the previous cycle's three candidates were already landed
+(verified in the tree: generative extents baf3059, two-client move
+conflict, seq-ops quest log, v15/v16/v17 conformance, repair CLI,
+plan echo, manifest sweep). Instead of forcing a redundant commit, a
+full spec sweep for unreconciled SHOULD/MUST text found one: spec
+"Diagnostics — Trace correlation" (each operation SHOULD carry a
+trace id) had NO implementation and NO reconciliation note. Protocol
+v18 closes it: `trace_id` in the request header (append-only — op
+byte stays at offset 44), `Client.trace_id` stamps every outgoing
+request (same per-session pattern as `deadline_ms`), the server logs
+`wire_request` per traced request and `wire_commit` at commit — the
+durable sequence is the join key back to the caller-visible reply.
+Committed 7b1c7df (+b05e098 changelog hash pin), pushed.
+
+**Learned**: (1) The fuzz test's truncation-at-every-boundary loop
+made the append-only header change safe to verify cheaply — header
+fields added at the END never break fixed-offset readers. (2) The
+event log is libc-stdio buffered: a test reading `<db>.events.log`
+MUST stop the server and close the db FIRST (fclose flushes) — the
+probe binary proved events were written while the test saw none.
+(3) Wire tests calling `allInstances` on raw class ids need
+`db.registerClass` SERVER-side (extent scans walk
+registry.descendantsOf); creating objects alone is not enough.
+(4) Building a one-off probe against src/ modules via CLI is
+painful (module graph + sqlite object); faster to copy the test
+harness pattern and let `zig build test -Dtest-filter=...` compile
+it — the probe detour cost ~30 min.
+
+**Next-cycle candidates**: (a) the subscription-filter row is now
+the only "embedded surface only" P2 SHOULD left ("no wire
+subscribe-filter payload") — a v19 `subscribe_changes` body carrying
+the Subscription union would close it; (b) trace_id on RemoteTxn
+method calls could thread through execute_method's
+`method_reject`/`method_*` events for method-level joins; (c) 1.0
+tag itself — spec reconciliation is now fully green; decide the tag
+with Luke.
