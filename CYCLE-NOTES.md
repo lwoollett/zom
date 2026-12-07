@@ -3431,3 +3431,41 @@ method calls could thread through execute_method's
 `method_reject`/`method_*` events for method-level joins; (c) 1.0
 tag itself — spec reconciliation is now fully green; decide the tag
 with Luke.
+
+## 2026-12-07 (improvement cycle) — protocol v19: wire notification subscription
+
+**What**: The prompt's work queue (a–d) was stale for the third cycle
+running (verified: generative extents assertion, two-client move
+conflict test, seq-ops quest log, and the conformance pass are all in
+the tree). Took the previous cycle's candidate (a): the subscription-
+filter wire surface, the last "embedded surface only" P2 SHOULD.
+Protocol v19 adds `subscribe_notifications`/`poll_notifications`
+(ops 52/53): the connection registers with the db notification queue
+carrying the full `Subscription` union (.all/.object/.class/.collection/
+.topic, tagged wire encoding, unknown tags reject), and a per-connection
+staging buffer (bounded 256, drop-oldest + resync latch on overflow)
+feeds the long-poll. Teardown unsubscribes with the connection. The
+durable change stream is deliberately NOT filtered — INV-08 gap
+detection requires every batch. Committed d0b28df, pushed.
+
+**Learned**: (1) RemoteTxn.create takes CANONICAL payload bytes —
+hand-rolling a wire encoder (u32+bytes+u64v) silently produced a
+payload the certifier rejected (CorruptionDetected on commit);
+use `zom.codec.encode(T, ...)` in tests. (2) `dec` in dispatch is
+already a `*Decoder` — `&dec` double-addresses (const-qualifier
+discard error). (3) Client-arena ownership rule applies to test
+assertions too: a `WireNotificationList` must be deinited with the
+CLIENT's arena allocator, not std.testing.allocator (SafeAllocator
+free-of-invalid-memory panic). (4) The zig install layout changed:
+binary is now directly at ~/opt/zig-aarch64-linux-0.17.0/zig with a
+symlink at ~/opt/bin/zig — the old bin/ subdir path is gone; use
+PATH=~/opt/bin:$PATH. (5) The bash-tool 420s cap kills foreground
+ReleaseSafe test runs (~8 min here); launch with background=true and
+poll via process_manage.
+
+**Next-cycle candidates**: (a) trace_id on RemoteTxn method calls
+threading through execute_method's events for method-level joins;
+(b) 1.0 tag — spec reconciliation is now fully green with zero
+remaining "embedded surface only" rows; decide with Luke; (c) the
+prompt's work queue should be refreshed against the tree each cycle
+(it has been stale three cycles running).

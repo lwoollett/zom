@@ -32,7 +32,7 @@ for consumers deciding when a client/server pair is compatible.
 | v16 | 2026-12-06 | 64d103a | `repair_plan`/`repair_apply` — the operator repair flow crosses the wire: plan regenerated server-side, gated by `Server.allow_remote_repair` (default CLOSED), backup path server-derived. |
 | v17 | 2026-12-07 | 78df414 | `repair_apply`'s reply echoes the regenerated plan's ACTION records — the apply is a replay-proof (WHAT was applied, not just a count). |
 | v18 | 2026-12-07 | 7b1c7df | Request header carries `trace_id` (spec Trace correlation) — `wire_request`/`wire_commit` events join an application method's wire calls to its durable commit sequence in `<db>.events.log`. |
-| v19 | 2026-12-07 | (this commit) | `subscribe_notifications` + `poll_notifications` — the best-effort notification facility (spec Subscription targets) crosses the wire with its target union (.all/.object/.class/.collection/.topic); overflow degrades to `resync`; the durable change stream stays unfiltered. |
+| v19 | 2026-12-07 | d0b28df | `subscribe_notifications` + `poll_notifications` — the best-effort notification facility (spec Subscription targets) crosses the wire with its target union (.all/.object/.class/.collection/.topic); overflow degrades to `resync`; the durable change stream stays unfiltered. |
 
 All concrete ops at v19 deliver the spec's 13 abstract operations.
 
