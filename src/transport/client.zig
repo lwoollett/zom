@@ -1160,11 +1160,14 @@ pub const Client = struct {
     }
 
     /// The apply result: how many actions the SERVER-REGENERATED plan
-    /// applied, and the fresh full re-certification's leftover
-    /// problems (exactly the refused, authoritative-side issues).
+    /// applied, the plan itself echoed back (protocol v17 — a
+    /// replay-proof: WHAT was applied, not just how many), and the
+    /// fresh full re-certification's leftover problems (exactly the
+    /// refused, authoritative-side issues).
     pub const RepairApplyOutcome = struct {
         applied: usize,
         waiver_used: bool,
+        actions: []repair.Action,
         problems: []repair.Refusal,
     };
 
@@ -1182,10 +1185,12 @@ pub const Client = struct {
         try enc.u8v(a, @intFromBool(waiver));
         const body = try self.request(.repair_apply, enc.buf.items);
         var dec = protocol.Decoder.init(body);
-        const applied = try dec.u64v();
         const waiver_used = (try dec.u8v()) != 0;
+        const applied = try dec.u64v();
+        // Protocol v17: the echoed plan (shared ACTION-record layout).
+        const actions = try decodeRepairActions(a, &dec);
         const problems = try decodeProblemList(repair.Refusal, a, &dec);
-        return .{ .applied = @intCast(applied), .waiver_used = waiver_used, .problems = problems };
+        return .{ .applied = @intCast(applied), .waiver_used = waiver_used, .actions = actions, .problems = problems };
     }
 
     /// Reserve `count` consecutive serials; returns the base.

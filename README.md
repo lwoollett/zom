@@ -373,7 +373,10 @@ try tx.commit(.{ .client_id = id, .request_id = rid, .request_seq = seq });
   `Server.allow_remote_repair` which defaults CLOSED — a remote
   session gets repair powers only when the operator opens the gate.
   Operators drive the same flow without writing Zig via the
-  **`zom-repair`** CLI (`plan` dry run, `apply [--no-backup]`):
+  **`zom-repair`** CLI (`plan` dry run, `apply [--no-backup]`).
+  v17 makes the apply reply a replay-proof: the server-regenerated
+  plan's ACTION records ride back in `RepairApplyOutcome.actions` —
+  WHAT was applied, not just a count (the CLI prints them).
   (permission_denied otherwise).
 - The client caches reads and validates them by edition certificate
   inside the server's transaction snapshot — stale caches never serve

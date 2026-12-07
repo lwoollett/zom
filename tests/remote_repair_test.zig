@@ -134,6 +134,20 @@ test "remote repair end-to-end: gate opens, plan, apply, recertify green" {
     const outcome = try c.repairApply(false);
     try std.testing.expect(outcome.applied >= 1);
     try std.testing.expect(!outcome.waiver_used);
+    // Protocol v17: the reply ECHOES the server-regenerated plan —
+    // the replay-proof must name the same edge action the dry run
+    // showed (and the echoed count must match the applied count).
+    try std.testing.expectEqual(plan.actions.len, outcome.actions.len);
+    var saw_echoed_edge_action = false;
+    for (outcome.actions) |act| {
+        switch (act) {
+            .insert_edge => |e| {
+                if (e.relationship_id == 92) saw_echoed_edge_action = true;
+            },
+            else => {},
+        }
+    }
+    try std.testing.expect(saw_echoed_edge_action);
     // MUST 7: the re-run certification rides back — green.
     try std.testing.expectEqual(@as(usize, 0), outcome.problems.len);
 
