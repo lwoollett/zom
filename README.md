@@ -386,6 +386,16 @@ try tx.commit(.{ .client_id = id, .request_id = rid, .request_seq = seq });
   in `<db>.events.log` joins an application method's wire calls to
   the commit result the caller saw. Untraced traffic (trace_id 0,
   the default) logs neither event.
+  v19 puts the best-effort NOTIFICATION facility (spec
+  "Notifications and events — Subscription targets") on the wire:
+  `client.subscribeNotifications(.all/.object/.class/.collection/
+  .topic)` registers the connection's target and
+  `client.pollNotifications(ms)` long-polls its staged hints.
+  Overflow degrades to a `resync` indication (the consumer must
+  resynchronise), duplicates are permitted, and the subscription
+  dies with the connection. The DURABLE change stream
+  (`subscribeChanges`/`pollChanges`) is a separate mechanism and
+  stays unfiltered — coherency replay must see every batch.
 - The client caches reads and validates them by edition certificate
   inside the server's transaction snapshot — stale caches never serve
   authoritative values. Every read (`read`, `readBatch`) carries the

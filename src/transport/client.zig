@@ -13,6 +13,7 @@ const net = @import("net.zig");
 const protocol = @import("protocol.zig");
 const transaction_mod = @import("../transaction/transaction.zig");
 const changes_mod = @import("client_changes.zig");
+const notifs_mod = @import("client_notifications.zig");
 const server_mod = @import("server.zig");
 const repair = @import("../diagnostics/repair.zig");
 const certifier = @import("../diagnostics/certifier.zig");
@@ -1504,6 +1505,29 @@ pub const Client = struct {
     /// timeout elapses; prunes the client cache from the delivered batches.
     pub fn pollChanges(self: *Client, timeout_ms: u32) !ChangeBatchList {
         return changes_mod.pollChanges(self, timeout_ms);
+    }
+
+    // ---- Best-effort notifications (protocol v19; spec "Subscription
+    // targets") ---- Wake-up hints over the wire; a DIFFERENT mechanism
+    // from the durable change stream above.
+
+    pub const WireNotification = notifs_mod.WireNotification;
+    pub const WireNotificationList = notifs_mod.WireNotificationList;
+
+    /// Subscribe this connection to the notification facility with
+    /// `target` (`.all`/`.object`/`.class`/`.collection`/`.topic`).
+    /// Re-subscribing replaces the target; closing the client
+    /// unsubscribes (the server tears the subscription down with the
+    /// connection).
+    pub fn subscribeNotifications(self: *Client, target: @import("../events/notifications.zig").Subscription) !void {
+        return notifs_mod.subscribeNotifications(self, target);
+    }
+
+    /// Long-poll this connection's staged notifications (ms). Returns the
+    /// delivered batch; `.resync` marks an overflow indication — the
+    /// consumer must resynchronise. Duplicates are permitted by contract.
+    pub fn pollNotifications(self: *Client, timeout_ms: u32) !WireNotificationList {
+        return notifs_mod.pollNotifications(self, timeout_ms);
     }
 
     pub const ChangeBatchList = changes_mod.ChangeBatchList;
