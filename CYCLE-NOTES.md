@@ -3487,21 +3487,32 @@ keyed by INPUT hash while the o/ dir they name is a DIFFERENT
 (output) hash recorded inside them. 131 manifests survived whose
 referenced o/ dirs the 24h age prune had deleted; zig trusts the
 manifest and hard-fails. (The 12-07 "fix" — flock + grace window —
-addressed a race, not this.) Fixed the script: sweep now greps every
-manifest (LC_ALL=C grep -a, manifests are binary) for
-`.zig-cache/o/<32-hex>` refs and drops any naming a missing local
-o/ dir; global-cache refs (~/.cache/zig) are excluded by the anchor.
-First draft had a bug: plain grep on binary manifests printed
-"binary file matches" instead of matches, sweeping ALL manifests —
-caught immediately by re-running the build (which rebuilt clean),
-re-fixed with `grep -a`. Verified: Debug test green, ReleaseSafe
-green, `zig build run` green, all from the fresh rebuild; script
-re-run safe (idempotent, second pass prunes nothing).
+addressed a race, not this.) Fixed the script: the sweep extracts
+every `o/<32-hex>` reference from each manifest (LC_ALL=C grep -a —
+manifests are binary, and the byte before "o/" is a binary length
+prefix, so do NOT anchor on ".zig-cache/") and drops any manifest
+naming an o/ dir missing from BOTH the local and the global cache.
+Two further script bugs were found and fixed while verifying:
+(a) plain grep on binary manifests prints "binary file matches" and
+yields no refs, sweeping ALL manifests — caught by re-running the
+build; (b) the existence check used $CACHE/o/$ref when $ref already
+contains "o/", testing .zig-cache/o/o/<hash> — always false, so every
+referenced manifest was swept and each cycle paid a full rebuild
+(5m20s vs 0.2s incremental — caught by timing the build). Final
+script is proven three ways: prunes nothing on a healthy cache,
+removes a synthetic manifest referencing a missing o/ dir, and
+Debug + ReleaseSafe + zig build run are green with incrementality
+intact.
 
 **Learned**: zig's h/ manifest is a promise about OTHER hashes, not
 itself — any cache hygiene that treats manifest name = artifact name
-will poison builds eventually. And grep without -a on binary files
-is a silent no-op trap: it "succeeds" while matching nothing useful.
+will poison builds eventually. Grep without -a on binary files is a
+silent no-op trap: it "succeeds" while matching nothing useful. And
+always verify a prune script by timing the build after it — a wrong
+existence check that sweeps valid manifests doesn't fail any test,
+it just quietly makes every cycle a full rebuild. (Also noted: the
+2026-12-04 cycle hit this same FileNotFound mode and patched
+symptoms; the input-hash/output-hash split is the actual root cause.)
 
 **Next-cycle candidates**: (a) 1.0 tag decision with Luke (conformance
 fully green since v19); (b) refresh the cron prompt's work queue
