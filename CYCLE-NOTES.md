@@ -3554,3 +3554,37 @@ work queue — it has been stale four cycles running; (c) if more
 diagnostic polish is wanted, txn_id/request_id already ride
 method_run's context implicitly via the adjacent wire_request line
 (no gap to close found).
+
+## 2026-12-08 (improvement cycle) — bench workload resurrected: shared_collection_inserts was dead since INSERT-ONLY
+
+**What**: Ran the full gate battery before touching the (stale-for-five-cycles)
+work queue and caught a real one: `zig build bench` prints
+`shared_collection_inserts: DuplicateKey`. The contention interleave in
+benchSharedCollectionInserts dictPut's fresh members onto keys 1 and 2 —
+live since the warmup loop — with differently-serialled members. The
+INSERT-ONLY uniqueness decision (2026-12-03) made that a stage-time
+DuplicateKey, so all 50 contention iterations have aborted on the first
+statement in every bench run since; the printed `conflict_rate=0/50`
+was the loop dying, not a P3 result. Bench sits outside `zig build
+test`, so nothing gated ever noticed. Fixed in 8ad3599: the interleave
+walks distinct live key pairs per iteration and re-keys via the
+documented explicit path (dictRemove then dictPut), and both commits
+now count into the conflict counter (A's error was swallowed before).
+Measured outcome on disjoint fine-grained entry reads: 0/50 conflicts —
+the P3 expectation, now actually demonstrated. Debug + ReleaseSafe
+green, `zig build run` unchanged, bench re-run clean.
+
+**Learned**: "the gate is green" ≠ "every workload runs" — workloads
+that self-report via `catch |e| print(@errorName(e))` need their output
+lines READ every cycle, the way a test's exit code is checked every
+cycle. A dead benchmark loop is worse than no benchmark: it published
+a confident conflict_rate=0 for a month. Also: Zig's
+`while (c) : (iters += 1)` runs the continue-expression on `continue`,
+so any "did the loop complete?" guard comparing iters afterwards is
+dead — the call-site's `catch |e|` printing was the actual safety net.
+
+**Next-cycle candidates**: (a) 1.0 tag decision with Luke (conformance
+green since v19, diagnostics joinable end to end); (b) refresh the
+cron prompt's work queue — stale five cycles running now; (c) audit
+the remaining bench workloads' output lines for other silently-dead
+loops (the same `catch |e|` pattern could be hiding more).
