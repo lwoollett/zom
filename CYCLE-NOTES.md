@@ -3588,3 +3588,38 @@ green since v19, diagnostics joinable end to end); (b) refresh the
 cron prompt's work queue — stale five cycles running now; (c) audit
 the remaining bench workloads' output lines for other silently-dead
 loops (the same `catch |e|` pattern could be hiding more).
+
+## 2026-12-08 (improvement cycle) — conformance tranche 5: queue drained, tree declared conformance-complete at v19 (0.8.0)
+
+**What**: The stale five-cycle work queue is now genuinely empty: (a)
+generative changed_extent_ids==bump-walk landed baf3059, (b) the
+two-client move race is pinned in dungeon_wire_test.zig "wire: two
+clients race one hero's move", (c) the dungeon quest log rides
+protocol v12 seq_append/seq_entries (logEventWire/readQuestLogWire).
+So this cycle ran item (d) as a verification pass: re-audited the
+acceptance band programmatically (T-01..T-34: 34/34 referenced),
+ran `zig build bench` and READ every workload line (all 12 live —
+closes last cycle's candidate (c); shared_collection_inserts reports
+conflict_rate=0/50 for real now), confirmed ReleaseSafe+Debug green,
+and refreshed the stale reconciliation record: spec.md's milestone
+note said "v16 as of this audit" while the protocol sits at v19 —
+fixed, plus a new tranche-5 re-audit paragraph in Implementation
+status declaring no remaining embedded-only divergences and scoping
+replication/CDC OUT of 1.0. Bumped the semantic version 0.7.0→0.8.0
+(conformance-complete) with CHANGELOG and README rows to match.
+Committed this cycle.
+
+**Learned**: `zig build test`'s durability-kill tests exec
+`zig-out/bin/zom-kill-writer` from a RELATIVE path while other build
+steps (e.g. `zig build run`) reinstall binaries — a concurrent run
+can exec a half-written binary (code 127, ChildDiedEarly). Three
+SEQUENTIAL green runs are the gate; interleaved builds are not
+evidence of anything. Also: `--summary all` prints the killed child
+under "failed command" even on success — read the Build Summary line,
+not grep for "failed".
+
+**Next-cycle candidates**: (a) the 1.0 TAG itself — conformance is
+complete and recorded; this is Luke's call, not a code task; (b)
+refresh the cron prompt's work queue (stale six cycles; everything on
+it is done); (c) durability-kill child exec could take an absolute
+path from the build runner to kill the relative-path race properly.
