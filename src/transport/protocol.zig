@@ -114,7 +114,11 @@ const std = @import("std");
 /// event (trace, op, request_id) to <db>.events.log for every traced
 /// request, and `commit_transaction` appends `wire_commit` (trace,
 /// sequence, outcome kind) — the commit's durable sequence is the
-/// join key back to the reply the caller saw. Both are additive
+/// join key back to the reply the caller saw. `execute_method` joins
+/// the same trace: `method_run` at entry and `method_ok` on success
+/// for traced calls, and every `method_reject` carries the trace id
+/// (0 = untraced) — the application method connects to its wire call
+/// and commit under one id. Both are additive
 /// diagnostics: untraced traffic (trace_id 0) logs nothing new.
 /// v19: `subscribe_notifications` + `poll_notifications` — the
 /// BEST-EFFORT notification facility (spec "Notifications and events
