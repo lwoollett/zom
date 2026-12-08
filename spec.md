@@ -83,6 +83,21 @@ output limit, staged-writes) carries `trace=` — an application
 method connects to its wire call, its rejections, and its commit
 under one id (same test suite).
 
+Re-audit 2026-12-08 (conformance pass tranche 5): the acceptance band
+was re-verified programmatically — T-01..T-34 are ALL referenced by
+tests on this tree (34/34), the generative tester runs five seeds in
+Debug AND ReleaseSafe, and every `zig build bench` workload runs to
+completion (the December bench sweep found and fixed a silently-dead
+contention loop; CI's bench-smoke job now guards this). The P2
+Subscription-targets SHOULD closed with protocol v19
+(`subscribe_notifications`/`poll_notifications`; the durable change
+stream stays unfiltered per INV-08). No remaining "embedded surface
+only" divergences are recorded; the milestone reconciliation note's
+protocol-version reference is kept current (see "Implementation
+milestones"). Remaining pre-1.0 candidates are decisions, not gaps:
+the 1.0 tag itself and any P3 Optional rows left unimplemented
+(replication/CDC adapters) stay explicitly out of scope for 1.0.
+
 ## Design boundaries
 
 ### Starting assumptions
@@ -2433,7 +2448,8 @@ Deliver:
 > DELIVERED on this tree; the wording above predates the wire-protocol
 > versioning scheme and is kept as the original design text. The shipped
 > compatibility gate is the protocol version in
-> `src/transport/protocol.zig` (`protocol_version`, v16 as of this audit) plus
+> `src/transport/protocol.zig` (`protocol_version`, v19 as of the
+> 2026-12-08 re-audit) plus
 > the schema-stability rules in "Metadata and schema registry": a release
 > pins ONE protocol version, cross-checked against the vendored SQLite
 > amalgamation version at every `Database.open`, and clients negotiate
