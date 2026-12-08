@@ -76,7 +76,12 @@ same per-session stamping as `deadline_ms`), the server appends a
 request, and `commit_transaction` appends `wire_commit` (trace, seq,
 outcome) whose committed `seq=` is the join key back to the
 caller-visible reply — pinned end-to-end by
-`tests/trace_correlation_test.zig`.
+`tests/trace_correlation_test.zig`. `execute_method` joins the same
+trace id: a traced call logs `method_run` at entry and `method_ok` on
+success, and every `method_reject` (mode, input limit, duration,
+output limit, staged-writes) carries `trace=` — an application
+method connects to its wire call, its rejections, and its commit
+under one id (same test suite).
 
 ## Design boundaries
 

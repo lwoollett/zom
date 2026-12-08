@@ -721,12 +721,23 @@ pub fn dispatch(state: *Server.ConnState, hdr: protocol.RequestHeader, dec: *pro
             const m = state.server.methodFor(method_id) orelse {
                 return error.NotFound;
             };
+            // Trace correlation (protocol v18): a traced method call
+            // leaves a `method_run` event at entry and a `method_ok`
+            // event on success — the join keys connecting an
+            // application method to its wire call (spec "Diagnostics —
+            // Trace correlation": reads, remote calls, and commit
+            // result under one trace id). Untraced success logs
+            // nothing; rejections always log `method_reject`, now
+            // carrying the trace id (0 = untraced).
+            if (hdr.trace_id != 0) {
+                state.server.db.event_log.log("method_run", "trace={d} method={d} input_len={d}", .{ hdr.trace_id, method_id, input.len });
+            }
             if (m.transaction_mode == .read_write and tx.mode == .read_only) {
-                state.server.db.event_log.log("method_reject", "op=execute_method method={d} reason=read_only_context", .{method_id});
+                state.server.db.event_log.log("method_reject", "op=execute_method method={d} reason=read_only_context trace={d}", .{ method_id, hdr.trace_id });
                 return error.WriteToReadOnly;
             }
             if (input.len > m.max_input_bytes) {
-                state.server.db.event_log.log("method_reject", "op=execute_method method={d} reason=input_limit len={d} max={d}", .{ method_id, input.len, m.max_input_bytes });
+                state.server.db.event_log.log("method_reject", "op=execute_method method={d} reason=input_limit len={d} max={d} trace={d}", .{ method_id, input.len, m.max_input_bytes, hdr.trace_id });
                 return error.ResourceLimitExceeded;
             }
             // resource_limits (descriptor field): server-execution time
@@ -759,12 +770,12 @@ pub fn dispatch(state: *Server.ConnState, hdr: protocol.RequestHeader, dec: *pro
             const ran_over_wire = hdr.deadline_ms != 0 and
                 @import("../diagnostics/events.zig").wallClockMillis() >= @as(i64, @intCast(hdr.deadline_ms));
             if (ran_ms > m.max_duration_ms or ran_over_wire) {
-                state.server.db.event_log.log("method_reject", "op=execute_method method={d} reason=duration ran_ms={d} max={d} wire_deadline={d}", .{ method_id, ran_ms, m.max_duration_ms, hdr.deadline_ms });
+                state.server.db.event_log.log("method_reject", "op=execute_method method={d} reason=duration ran_ms={d} max={d} wire_deadline={d} trace={d}", .{ method_id, ran_ms, m.max_duration_ms, hdr.deadline_ms, hdr.trace_id });
                 tx.abort();
                 return error.TransactionExpired;
             }
             if (out.len > m.max_output_bytes) {
-                state.server.db.event_log.log("method_reject", "op=execute_method method={d} reason=output_limit len={d} max={d}", .{ method_id, out.len, m.max_output_bytes });
+                state.server.db.event_log.log("method_reject", "op=execute_method method={d} reason=output_limit len={d} max={d} trace={d}", .{ method_id, out.len, m.max_output_bytes, hdr.trace_id });
                 tx.abort();
                 return error.ResourceLimitExceeded;
             }
@@ -773,9 +784,12 @@ pub fn dispatch(state: *Server.ConnState, hdr: protocol.RequestHeader, dec: *pro
                 // transaction: abort the whole transaction — its staged
                 // state is now untrusted (it may include writes the
                 // caller never asked for).
-                state.server.db.event_log.log("method_reject", "op=execute_method method={d} reason=pure_method_staged_writes writes={d}", .{ method_id, tx.created.count() + tx.updated.count() + tx.deleted.count() });
+                state.server.db.event_log.log("method_reject", "op=execute_method method={d} reason=pure_method_staged_writes writes={d} trace={d}", .{ method_id, tx.created.count() + tx.updated.count() + tx.deleted.count(), hdr.trace_id });
                 tx.abort();
                 return error.LifetimeViolation;
+            }
+            if (hdr.trace_id != 0) {
+                state.server.db.event_log.log("method_ok", "trace={d} method={d} ran_ms={d} out_len={d}", .{ hdr.trace_id, method_id, ran_ms, out.len });
             }
             try enc.bytes(a, out);
         },

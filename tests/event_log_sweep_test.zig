@@ -36,7 +36,9 @@
 //!   reachability:  reachability_scan (the spec "Garbage collection"
 //!                  future-tool; tests/reachability_test.zig)
 //!   trace correlation (protocol v18, tests/trace_correlation_test.zig):
-//!                  wire_request, wire_commit
+//!                  wire_request, wire_commit, method_run, method_ok
+//!                  (method_reject is covered by the same suite's
+//!                  traced-rejection test)
 
 const std = @import("std");
 const zom = @import("zom");

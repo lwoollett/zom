@@ -12,6 +12,10 @@
 //!   carried — the join key back to the caller-visible result;
 //! - a traced commit CONFLICT also logs `wire_commit` with the
 //!   conflict kind and serial (the value, not an error);
+//! - a traced `execute_method` leaves `method_run` at entry and
+//!   `method_ok` on success (trace, method, ran_ms), joining the
+//!   application method to its wire call; every `method_reject`
+//!   carries the trace id (0 = untraced) so rejections join too;
 //! - untraced traffic logs neither event.
 
 const std = @import("std");
@@ -224,6 +228,65 @@ test "trace correlation: a traced commit conflict logs the conflict value" {
     const commit_line = try expectTraceLine(content, "wire_commit", trace);
     try std.testing.expect(std.mem.indexOf(u8, commit_line, "outcome=conflict") != null);
     try std.testing.expect(std.mem.indexOf(u8, commit_line, "kind=") != null);
+}
+
+test "trace correlation: traced method call joins via method_run/method_ok" {
+    var env = try Env.init();
+    defer env.deinit();
+    const log_path = try env.logPath();
+    defer std.testing.allocator.free(log_path);
+
+    try env.server.registerMethod(.{
+        .method_id = 51,
+        .transaction_mode = .read_write,
+        .run = struct {
+            fn run(tx: *zom.Transaction, input: []const u8, out_alloc: std.mem.Allocator) anyerror![]const u8 {
+                _ = tx;
+                const out = try out_alloc.alloc(u8, input.len);
+                @memcpy(out, input);
+                return out;
+            }
+        }.run,
+    });
+
+    const trace: u64 = 0x5EEDC0DE;
+    {
+        const c = try env.client();
+        defer c.close();
+        c.trace_id = trace;
+
+        // A traced method call: method_run at entry, method_ok on
+        // success, and the enclosing commit's wire_commit — all under
+        // one trace id (the spec's "connect an application method to
+        // its ... remote calls and commit result" join).
+        {
+            var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+            defer arena_state.deinit();
+            const tx = try c.begin(.read_write);
+            const out = try tx.executeMethod(51, "hello");
+            try std.testing.expectEqualStrings("hello", out);
+            _ = try expectCommittedSeq(try tx.commit(null));
+        }
+        // A traced REJECTION (read-only context for a read_write
+        // method): method_reject carries the same trace id.
+        {
+            const tx = try c.begin(.read_only);
+            try std.testing.expectError(error.WriteToReadOnly, tx.executeMethod(51, "x"));
+            _ = try tx.commit(null);
+        }
+    }
+
+    env.stop();
+    const content = try readLog(log_path);
+    // Entry + success + the commit, all joined by the trace id.
+    const run_line = try expectTraceLine(content, "method_run", trace);
+    try std.testing.expect(std.mem.indexOf(u8, run_line, "method=51") != null);
+    const ok_line = try expectTraceLine(content, "method_ok", trace);
+    try std.testing.expect(std.mem.indexOf(u8, ok_line, "method=51") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ok_line, "out_len=5") != null);
+    const reject_line = try expectTraceLine(content, "method_reject", trace);
+    try std.testing.expect(std.mem.indexOf(u8, reject_line, "reason=read_only_context") != null);
+    _ = try expectTraceLine(content, "wire_commit", trace);
 }
 
 /// Assert at least one `event=<event>` line carries `trace=<trace>`
