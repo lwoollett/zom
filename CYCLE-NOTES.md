@@ -3470,6 +3470,46 @@ remaining "embedded surface only" rows; decide with Luke; (c) the
 prompt's work queue should be refreshed against the tree each cycle
 (it has been stale three cycles running).
 
+## 2026-12-08 (improvement cycle) — cache-poisoning root cause fixed; tree verified green
+
+**What**: The work queue was checked and is stale for the FIFTH cycle —
+all four items (a–d) verified landed in-tree (generative extents
+assertion at generative_test.zig:507/780, two-client move conflict at
+dungeon_wire_test.zig:235, quest log on seq_append/seq_entries at
+model.zig:893+, conformance pass complete per spec.md). No repo-code
+work this cycle; the cycle was consumed by a build outage:
+
+`zig build test` failed everywhere with `unable to load
+options.zig: FileNotFound` at a fixed .zig-cache path. Root cause:
+the prune script's h/ sweep deleted manifests only when the
+manifest's OWN basename had no o/ dir — but h/ manifests are
+keyed by INPUT hash while the o/ dir they name is a DIFFERENT
+(output) hash recorded inside them. 131 manifests survived whose
+referenced o/ dirs the 24h age prune had deleted; zig trusts the
+manifest and hard-fails. (The 12-07 "fix" — flock + grace window —
+addressed a race, not this.) Fixed the script: sweep now greps every
+manifest (LC_ALL=C grep -a, manifests are binary) for
+`.zig-cache/o/<32-hex>` refs and drops any naming a missing local
+o/ dir; global-cache refs (~/.cache/zig) are excluded by the anchor.
+First draft had a bug: plain grep on binary manifests printed
+"binary file matches" instead of matches, sweeping ALL manifests —
+caught immediately by re-running the build (which rebuilt clean),
+re-fixed with `grep -a`. Verified: Debug test green, ReleaseSafe
+green, `zig build run` green, all from the fresh rebuild; script
+re-run safe (idempotent, second pass prunes nothing).
+
+**Learned**: zig's h/ manifest is a promise about OTHER hashes, not
+itself — any cache hygiene that treats manifest name = artifact name
+will poison builds eventually. And grep without -a on binary files
+is a silent no-op trap: it "succeeds" while matching nothing useful.
+
+**Next-cycle candidates**: (a) 1.0 tag decision with Luke (conformance
+fully green since v19); (b) refresh the cron prompt's work queue
+(stale five cycles running); (c) consider making build.zig emit the
+options module into the project cache with a stable name, or vendor a
+static build_options.zig, so no generated-file-in-cache can ever be
+pruned out from under a build again.
+
 ## 2026-12-08 (improvement cycle) — method-level trace join on execute_method
 
 **What**: The prompt's work queue (a–d) was stale for the FOURTH
