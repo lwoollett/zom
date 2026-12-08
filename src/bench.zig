@@ -398,23 +398,35 @@ fn benchSharedCollectionInserts(io: Io, alloc: std.mem.Allocator, w: *Io.Writer)
         b.samples.record(alloc, now() - s);
     }
 
-    // Deterministic write-skew interleave: A reads the dict, B reads the
-    // dict, A commits, B commits -> B conflicts (fine-grained? both read
-    // DIFFERENT keys: no conflict expected thanks to P3 fine-grained deps).
+    // Contention interleave on the SAME shared dictionary: A and B each
+    // read a DISTINCT live key, then re-key it. INSERT-ONLY semantics
+    // (spec "Uniqueness policy semantics", decided 2026-12-03) make a
+    // direct dictPut of a live key with a different member a stage-time
+    // DuplicateKey, so the re-key is explicit: dictRemove then dictPut.
+    // Fine-grained per-entry deps on disjoint keys mean neither tx
+    // should conflict with the other; the counter measures the actual
+    // validation abort rate under contention on one collection.
     var conflicts: u64 = 0;
     var iters: u64 = 0;
     while (iters < 50) : (iters += 1) {
+        const key_a: i64 = @intCast(iters * 2);
+        const key_b: i64 = key_a + 1;
         var tx_a = try b.session.begin(.read_write);
         defer tx_a.deinit();
         var tx_b = try b.session.begin(.read_write);
         defer tx_b.deinit();
-        _ = try tx_a.dictGet(zom.DictRef(Order, i64).fromOid(dict_oid), @as(i64, 1));
-        _ = try tx_b.dictGet(zom.DictRef(Order, i64).fromOid(dict_oid), @as(i64, 2));
-        const oa = try tx_a.create(Order, .{ .order_number = 1, .amount = 1, .customer = null });
-        try tx_a.dictPut(zom.DictRef(Order, i64).fromOid(dict_oid), @as(i64, 1), oa);
-        _ = tx_a.commit() catch {};
-        const ob = try tx_b.create(Order, .{ .order_number = 2, .amount = 1, .customer = null });
-        try tx_b.dictPut(zom.DictRef(Order, i64).fromOid(dict_oid), @as(i64, 2), ob);
+        _ = try tx_a.dictGet(zom.DictRef(Order, i64).fromOid(dict_oid), key_a);
+        _ = try tx_b.dictGet(zom.DictRef(Order, i64).fromOid(dict_oid), key_b);
+        const oa = try tx_a.create(Order, .{ .order_number = key_a, .amount = 1, .customer = null });
+        try tx_a.dictRemove(zom.DictRef(Order, i64).fromOid(dict_oid), key_a);
+        try tx_a.dictPut(zom.DictRef(Order, i64).fromOid(dict_oid), key_a, oa);
+        _ = tx_a.commit() catch {
+            conflicts += 1;
+            continue;
+        };
+        const ob = try tx_b.create(Order, .{ .order_number = key_b, .amount = 1, .customer = null });
+        try tx_b.dictRemove(zom.DictRef(Order, i64).fromOid(dict_oid), key_b);
+        try tx_b.dictPut(zom.DictRef(Order, i64).fromOid(dict_oid), key_b, ob);
         const res = tx_b.commit() catch {
             conflicts += 1;
             continue;
