@@ -3469,3 +3469,37 @@ threading through execute_method's events for method-level joins;
 remaining "embedded surface only" rows; decide with Luke; (c) the
 prompt's work queue should be refreshed against the tree each cycle
 (it has been stale three cycles running).
+
+## 2026-12-08 (improvement cycle) — method-level trace join on execute_method
+
+**What**: The prompt's work queue (a–d) was stale for the FOURTH
+cycle (verified in-tree again: generative extents assertion,
+two-client move conflict, seq-ops quest log, conformance pass all
+landed). Took the standing candidate (a): trace_id on RemoteTxn
+method calls. No wire change needed — the v18 header already carries
+trace_id into dispatch; the gap was that execute_method's event
+trail didn't join by it. A traced call now logs `method_run` at
+entry and `method_ok` on success, and every `method_reject` (mode,
+input limit, duration, output limit, pure-staged-writes) carries
+`trace=` — an application method connects to its wire call, its
+rejections, and its commit under one id (spec Trace-correlation
+SHOULD, "connect an application method to its ... remote calls and
+commit result"). New test in tests/trace_correlation_test.zig pins
+all three events + wire_commit under one trace; event-sweep coverage
+map updated; spec.md and protocol.zig changelog comment amended.
+Committed 65253cd.
+
+**Learned**: method_reject's formats were unpinned by any test (no
+grep hit in tests/ or spec.md) — appending trace= was free of
+compat risk. The run/ok events are gated on trace_id != 0 like
+wire_request, but rejections ALWAYS log (with trace=0 for untraced)
+— a rejection is a decision the debugging trail must not lose,
+untraced or not.
+
+**Next-cycle candidates**: (a) 1.0 tag — spec reconciliation fully
+green, no remaining "embedded surface only" rows, diagnostics now
+joinable end to end; decide with Luke; (b) refresh the cron prompt's
+work queue — it has been stale four cycles running; (c) if more
+diagnostic polish is wanted, txn_id/request_id already ride
+method_run's context implicitly via the adjacent wire_request line
+(no gap to close found).
