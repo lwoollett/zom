@@ -3623,3 +3623,35 @@ complete and recorded; this is Luke's call, not a code task; (b)
 refresh the cron prompt's work queue (stale six cycles; everything on
 it is done); (c) durability-kill child exec could take an absolute
 path from the build runner to kill the relative-path race properly.
+
+## 2026-12-09 (Hermes) — full pre-1.0 audit run
+
+Scope: Debug + ReleaseSafe + ReleaseFast suites (ReleaseFast: FIRST full
+run ever), both deployment targets cross-compiled (x86_64-linux-gnu,
+aarch64-linux-gnu), examples build, git fsck, vendored-sqlite pin
+(3.45.3 == build.zig), spec/README consistency.
+
+**Findings + fixes:**
+1. ReleaseFast suite had never run: 9 failures in event-log sweep +
+   trace correlation on the first run. Two fixes:
+   a. `EventLog.log()` now fflushes after every fwrite (the buffer sat
+      in C stdio until fclose — invisible to live readers, lost on
+      hard exit). The audit made this observable; flush-per-line is
+      also the documented best-effort-but-timely contract.
+   b. Sweep/trace tests read the log via raw POSIX syscalls now. Under
+      the FULL ReleaseFast suite the std.Io readFile face returned
+      garbage for these files while an isolated repro of the same
+      read passed (write via C stdio, read via std.Io, ReleaseFast) —
+      root cause not pinned; raw syscalls are immune and deterministic.
+      The other 5 files using that readFile face had weaker assertions
+      and did not trip.
+2. No LICENSE file in the repo — flagged to Luke for the 1.0 tag
+   (needed before any publish).
+3. Windows cross-compile does not link (POSIX socket externs; ws2_32
+   diverges) — Windows is not a deployment target (spec: Linux first,
+   C-ABI hosts without networking), recorded as a non-goal.
+4. "Deferred collection persistence" spec row: rule 1 forbids
+   coalescing (AGENTS.md:50) — row needs the recorded decision.
+
+Verified: Debug 405/405, ReleaseSafe 405/405, ReleaseFast 296/296
+(3x consecutive clean), both targets compile clean.

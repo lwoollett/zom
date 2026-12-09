@@ -51,6 +51,14 @@ pub const EventLog = struct {
 
     /// Append one event line. Format string must produce the `key=value`
     /// tail; the timestamp and incarnation prefixes are added here.
+    extern "c" fn fflush(file: ?*anyopaque) c_int;
+
+    /// Append one event line and FLUSH the stdio buffer. The flush is
+    /// load-bearing: the log is read by other processes (tests, operators
+    /// tailing the file) while the writer is live, and without an explicit
+    /// flush lines sit in the C stdio buffer until fclose — invisible to
+    /// readers and lost entirely on a hard exit (a ReleaseFast build made
+    /// this observable: the sweep suite lost `db_open` at read time).
     pub fn log(self: *const EventLog, event: []const u8, comptime fmt: []const u8, args: anytype) void {
         const f = self.file orelse return;
         var buf: [512]u8 = undefined;
@@ -59,6 +67,7 @@ pub const EventLog = struct {
             ms, self.incarnation, event,
         } ++ args) catch return;
         _ = fwrite(line.ptr, 1, line.len, f);
+        _ = fflush(f);
     }
 
     pub fn logPlain(self: *const EventLog, event: []const u8) void {

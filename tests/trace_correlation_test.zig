@@ -86,8 +86,26 @@ const Env = struct {
 /// Read the whole event log. Only valid after `db.close()` (the libc
 /// stdio buffer is flushed by fclose; see diagnostics/events.zig).
 fn readLog(log_path: [:0]const u8) ![]u8 {
-    var buf: [128 << 10]u8 = undefined;
-    return std.Io.Dir.cwd().readFile(std.testing.io, log_path, &buf);
+    // Raw POSIX read: under the full ReleaseFast suite the std.Io
+    // readFile face returned garbage for these files while an isolated
+    // repro of the same read passed — raw syscalls are immune (1.0
+    // audit finding; the event-log sweep hit the same thing).
+    const linux = std.os.linux;
+    const fd_usize = linux.open(log_path.ptr, .{ .ACCMODE = .RDONLY }, 0);
+    const signed = @as(isize, @bitCast(fd_usize));
+    if (signed < 0) return error.FileNotFound;
+    const fd: i32 = @intCast(signed);
+    defer _ = linux.close(fd);
+
+    var out: std.ArrayList(u8) = .empty;
+    var chunk: [16 << 10]u8 = undefined;
+    while (true) {
+        const n = linux.read(fd, &chunk, chunk.len);
+        const signed_n = @as(isize, @bitCast(n));
+        if (signed_n <= 0) break;
+        try out.appendSlice(std.testing.allocator, chunk[0..@intCast(signed_n)]);
+    }
+    return out.toOwnedSlice(std.testing.allocator);
 }
 
 fn expectCommittedSeq(result: zom.CommitResult) !u64 {
@@ -136,6 +154,7 @@ test "trace correlation: wire_request + wire_commit join by trace id" {
     // Close flushes the log (libc stdio buffer).
     env.stop();
     const content = try readLog(log_path);
+    defer std.testing.allocator.free(content);
 
     // The traced op + commit are present, joined by the trace id.
     const wire_req_line = try expectTraceLine(content, "wire_request", trace);
@@ -169,6 +188,7 @@ test "trace correlation: untraced traffic logs neither event" {
 
     env.stop();
     const content = try readLog(log_path);
+    defer std.testing.allocator.free(content);
     if (std.mem.indexOf(u8, content, "event=wire_request") != null) return error.UnexpectedWireRequest;
     if (std.mem.indexOf(u8, content, "event=wire_commit") != null) return error.UnexpectedWireCommit;
 }
@@ -225,6 +245,7 @@ test "trace correlation: a traced commit conflict logs the conflict value" {
 
     env.stop();
     const content = try readLog(log_path);
+    defer std.testing.allocator.free(content);
     const commit_line = try expectTraceLine(content, "wire_commit", trace);
     try std.testing.expect(std.mem.indexOf(u8, commit_line, "outcome=conflict") != null);
     try std.testing.expect(std.mem.indexOf(u8, commit_line, "kind=") != null);
@@ -278,6 +299,7 @@ test "trace correlation: traced method call joins via method_run/method_ok" {
 
     env.stop();
     const content = try readLog(log_path);
+    defer std.testing.allocator.free(content);
     // Entry + success + the commit, all joined by the trace id.
     const run_line = try expectTraceLine(content, "method_run", trace);
     try std.testing.expect(std.mem.indexOf(u8, run_line, "method=51") != null);
