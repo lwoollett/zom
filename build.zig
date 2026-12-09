@@ -230,20 +230,26 @@ pub fn build(b: *std.Build) void {
     // run (CYCLE-NOTES durability-kill follow-up). The run step still
     // depends on the install step, so zig-out/bin exists before the
     // test forks.
-    const durability_kill_test_mod = b.createModule(.{
-        .root_source_file = b.path("tests/durability_kill_test.zig"),
-        .target = target,
-        .optimize = optimize,
-        .imports = &.{.{ .name = "zom", .module = mod }},
-    });
-    const durability_kill_tests = b.addTest(.{ .root_module = durability_kill_test_mod });
-    const run_durability_kill_tests = b.addRunArtifact(durability_kill_tests);
-        run_durability_kill_tests.setEnvironmentVariable(
-        "ZOM_KILL_WRITER",
-        b.fmt("{s}/zig-out/bin", .{b.root.root_dir.path orelse "."}),
-    );
-    // The test needs the writer INSTALLED before it runs.
-    run_durability_kill_tests.step.dependOn(b.getInstallStep());
+    // Linux-only: the harness drives fork/execve/SIGKILL through raw
+    // Linux syscalls and reads /proc/self/exe — none of which exist on
+    // macOS. The macOS CI legs compile everything else (1.0 audit).
+    const run_durability_kill_tests = if (target.result.os.tag == .linux) blk: {
+        const durability_kill_test_mod = b.createModule(.{
+            .root_source_file = b.path("tests/durability_kill_test.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{.{ .name = "zom", .module = mod }},
+        });
+        const durability_kill_tests = b.addTest(.{ .root_module = durability_kill_test_mod });
+        const run = b.addRunArtifact(durability_kill_tests);
+        run.setEnvironmentVariable(
+            "ZOM_KILL_WRITER",
+            b.fmt("{s}/zig-out/bin", .{b.root.root_dir.path orelse "."}),
+        );
+        // The test needs the writer INSTALLED before it runs.
+        run.step.dependOn(b.getInstallStep());
+        break :blk run;
+    } else null;
 
     // Garage example tests (examples/garage/garage_test.zig) — the
     // inheritance + remote-wire showcase.
@@ -374,7 +380,7 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_dungeon_wire_tests.step);
     test_step.dependOn(&run_durability_tests.step);
     test_step.dependOn(&run_seq_wire_tests.step);
-    test_step.dependOn(&run_durability_kill_tests.step);
+    if (run_durability_kill_tests) |r| test_step.dependOn(&r.step);
     test_step.dependOn(&run_lc_tests.step);
     test_step.dependOn(&run_garage_tests.step);
     test_step.dependOn(&run_pager_tests.step);
