@@ -1,7 +1,7 @@
-//! P0 completion tests: resource limits (spec "Resource controls"),
+//! P0 completion tests: resource limits ("Resource controls"),
 //! T-22 outcome collection with durable rejection watermarks, fault
-//! injection at the commit boundaries (spec "Crash testing"), and the
-//! generative reference-model tester (spec "Generative testing").
+//! injection at the commit boundaries ("Crash testing"), and the
+//! generative reference-model tester ("Generative testing").
 
 const std = @import("std");
 const zom = @import("zom");
@@ -259,7 +259,7 @@ test "T-22 watermarks survive restart" {
 }
 
 // ---------------------------------------------------------------------------
-// Fault injection (spec "Crash testing": clean aborts and unknown outcomes)
+// Fault injection ("Crash testing": clean aborts and unknown outcomes)
 // ---------------------------------------------------------------------------
 
 test "fault before_apply: clean abort, durable state unchanged" {

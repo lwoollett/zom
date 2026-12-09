@@ -1,12 +1,12 @@
 //! Persistent collections: sets and dictionaries as first-class managed
-//! objects (spec.md "Persistent collections").
+//! objects ("Persistent collections").
 //!
 //! Semantics implemented here:
 //!   - collections are managed objects with their own OIDs and a monotonic
 //!     revision (their last modifying commit sequence);
 //!   - transaction reads record a dependency on the collection revision;
 //!     dictionary point reads additionally record fine-grained per-entry
-//!     dependencies (spec P3) so concurrent single-entry changes conflict
+//!     dependencies (P3) so concurrent single-entry changes conflict
 //!     only when the touched entry changed;
 //!   - writes stage overlay deltas; the committed effect is
 //!     `snapshot ⊖ removes ⊕ adds`, independent of the order in which
@@ -143,8 +143,8 @@ pub const KeyOp = struct {
 /// One staged collection operation. The transaction keeps an ORDERED log;
 /// applying it sequentially on top of the snapshot gives read-your-writes
 /// overlay evaluation, commit application, and final-state uniqueness the
-/// same sequential semantics ("final transaction state", spec.md
-/// "Relationship propagation" — order-independent coalescing is NOT used
+/// same sequential semantics ("final transaction state" / "Relationship
+/// propagation" in the 1.0 spec) — order-independent coalescing is NOT used
 /// because add-then-remove must end absent even when the snapshot disagrees).
 pub const DeltaOp = union(enum) {
     add: Entry,

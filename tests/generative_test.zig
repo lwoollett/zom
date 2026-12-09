@@ -1,4 +1,4 @@
-//! Generative reference-model testing (spec.md "Generative testing").
+//! Generative reference-model testing ("Generative testing").
 //!
 //! Random sequences of object creation, updates, set/dict membership,
 //! root changes, deletion, commit, and abort are replayed against a plain
@@ -27,7 +27,7 @@ const Customer = struct {
     log: ?SeqRef(Customer) = null,
 };
 
-/// Inheritance fixture (spec "Inheritance"): a subclass redeclares the
+/// Inheritance fixture ("Inheritance"): a subclass redeclares the
 /// parent's fields with the parent's types; subclass instances join the
 /// ANCESTOR's class extent. The palette drives BASE-TYPED writes on vip
 /// instances (set credit_limit through Ref(Customer)) — the payload-
@@ -75,7 +75,7 @@ const Tagged = struct {
     holder: ?Ref(Holder) = null,
 };
 
-/// Auto-increment coverage (spec "Auto-increment properties"): `number`
+/// Auto-increment coverage ("Auto-increment properties"): `number`
 /// assigns at create; the model must PREDICT the value from its own
 /// monotone counter, including values burned by aborted transactions
 /// (never-reuse, gaps allowed).
@@ -776,7 +776,7 @@ fn verifyModel(
 /// changed_extent_ids read back via `Database.getChanges`. The runtime's
 /// two derivations share `tx.changed_extents` only at the leaf level;
 /// this check pins the whole pipeline: bump walk → batch write → batch
-/// read (spec "Distributed coherency — Change stream").
+/// read ("Distributed coherency — Change stream").
 fn verifyChangeBatchExtents(
     db: *zom.Database,
     alloc: std.mem.Allocator,

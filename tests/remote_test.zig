@@ -1,4 +1,4 @@
-//! P2 remote-runtime tests (spec.md "Remote access and execution").
+//! P2 remote-runtime tests ("Remote access and execution").
 //!
 //! The semantic core runs against BOTH the embedded runtime and the remote
 //! authority through one payload-level interface — the P2 exit criterion —
@@ -439,7 +439,7 @@ test "cache correctness: reads through transactions always see fresh values" {
 }
 
 // ---------------------------------------------------------------------------
-// Explicitly stale reads (spec.md "Explicitly stale reads"): peekCached
+// Explicitly stale reads ("Explicitly stale reads"): peekCached
 // serves the LOCAL cache without contacting the authority. Freshness
 // metadata + a name that cannot be mistaken for an authoritative read;
 // the value never feeds writes or integrity decisions (all write paths
@@ -1744,7 +1744,7 @@ test "resource controls: the wire cursor count is bounded (protocol ops share ma
 }
 
 // ---------------------------------------------------------------------------
-// Cache policy hints (spec "Advanced cache policies", P3 MAY): volatile/
+// Cache policy hints ("Advanced cache policies", P3 MAY): volatile/
 // stable eviction priority + a bounded client cache. Client-side only —
 // an evicted entry is just a future cache MISS whose read revalidates
 // against the server, so INV-07/08 are untouched by eviction.
@@ -1856,7 +1856,7 @@ test "cache hints: invalidation ignores hints — a changed pinned object is pru
 }
 
 // ---------------------------------------------------------------------------
-// Change-stream extent ids (spec "Distributed coherency — Change stream"):
+// Change-stream extent ids ("Distributed coherency — Change stream"):
 // every durable change batch records changed_extent_ids — the class ids
 // whose extent version tokens the commit bumped (the instance class AND
 // every walked ancestor, exactly the ids validateClassReadSet conflicts

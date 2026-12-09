@@ -2,7 +2,7 @@
 //! durable storage transaction that applies staged writes (objects,
 //! relationship edges, derived indexes, collection deltas, roots), the
 //! idempotent-outcome bookkeeping, the change batch, and the request
-//! digest (spec.md "Commit protocol").
+//! digest ("Commit protocol").
 //!!
 //! Free functions over `*Transaction`, invoked from Transaction.commit.
 //! Conflict paths return values and ROLLBACK explicitly (INV-06).
@@ -231,7 +231,7 @@ pub fn nullIncomingEdge(tx: *Transaction, from_serial: u64, to_serial: u64) Erro
         tx.db.event_log.log("nullify_reference", "referrer={d} target={d}", .{ from_serial, to_serial });
         // Fault injection: fail AFTER a nullify has staged state — the
         // enclosing commit's errdefer must roll the whole plan back
-        // cleanly (spec T-26: fail allocation during planning).
+        // cleanly (T-26: fail allocation during planning).
         if (tx.db.takeFault(.during_plan)) {
             return commit.injectedFault(tx);
         }

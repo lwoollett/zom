@@ -1,5 +1,5 @@
 //! Deterministic comptime id derivation for the opt-in `auto_ids` mode
-//! (spec.md "Metadata and schema registry", INV-12 relaxation).
+//! ("Metadata and schema registry", INV-12 relaxation).
 //!
 //! With `auto_ids = true` in a class's `zom` decl, omitted `class_id`,
 //! `property_ids` entries, and relationship `.id`s are derived at comptime

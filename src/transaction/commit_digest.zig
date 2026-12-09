@@ -2,7 +2,7 @@
 //! durable storage transaction that applies staged writes (objects,
 //! relationship edges, derived indexes, collection deltas, roots), the
 //! idempotent-outcome bookkeeping, the change batch, and the request
-//! digest (spec.md "Commit protocol").
+//! digest ("Commit protocol").
 //!!
 //! Free functions over `*Transaction`, invoked from Transaction.commit.
 //! Conflict paths return values and ROLLBACK explicitly (INV-06).

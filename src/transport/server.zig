@@ -1,4 +1,4 @@
-//! Remote authority daemon (spec.md "Remote access and execution").
+//! Remote authority daemon ("Remote access and execution").
 //!
 //! Owns the authoritative embedded runtime and serves the wire protocol:
 //! one thread per connection, blocking sockets. Authentication precedes any
@@ -29,7 +29,7 @@ pub const Error = error{
     OutOfMemory,
 };
 
-/// A pre-registered server method (spec "Server execution"): the client
+/// A pre-registered server method ("Server execution"): the client
 /// sends an id and an input payload — never code. Methods run inside the
 /// caller's open transaction (same authoritative context).
 ///
@@ -65,7 +65,7 @@ pub const Method = struct {
     /// cannot be half-sent.
     max_output_bytes: u32 = protocol.max_frame_len,
     /// resource_limits (descriptor field): maximum server-execution
-    /// time for the method body (spec "Resource controls": server-
+    /// time for the method body ("Resource controls": server-
     /// execution time), enforced as a wall-clock bracket around `run`
     /// — checked when the body RETURNS, so a hung body is bounded by
     /// connection teardown, but an over-long body's result is refused
@@ -130,7 +130,7 @@ pub const Server = struct {
     /// inside repair `Options` is the embedded-flow's explicit-authority
     /// gate; a remote session getting repair powers just because a
     /// flag in a wire payload said so would defeat the trust boundary
-    /// (spec "Security model": client-provided claims MUST NOT be
+    /// ("Security model": client-provided claims MUST NOT be
     /// trusted). Operators flip this after start, e.g. from an
     /// authenticated admin path.
     allow_remote_repair: bool = false,
@@ -143,7 +143,7 @@ pub const Server = struct {
         session_id: ?[16]u8 = null,
         /// Server transactions owned by THIS connection (single-thread-affine).
         txns: std.AutoHashMapUnmanaged(u64, *Transaction) = .empty,
-        /// Change-subscription cursor (spec SubscribeChanges): sequence the
+        /// Change-subscription cursor (SubscribeChanges): sequence the
         /// next poll resumes from; null until subscribed.
         change_cursor: ?u64 = null,
         next_txn_id: u64 = 1,
@@ -446,7 +446,7 @@ fn handleFrame(state: *Server.ConnState, body: []const u8) ![]u8 {
     var enc = protocol.Encoder.init();
     var status: protocol.ErrorCode = .ok;
 
-    // Deadlines and cancellation (spec "Remote access and execution"):
+    // Deadlines and cancellation ("Remote access and execution"):
     // a request that arrived already past its wire deadline is refused
     // without touching any transaction. A request still inside its
     // deadline when dispatch starts is NOT pre-empted mid-frame — the

@@ -1,4 +1,4 @@
-//! Durability configuration (spec "Durability configuration"): the
+//! Durability configuration ("Durability configuration"): the
 //! configured contract is what INV-06 holds under. `full` (WAL +
 //! synchronous=FULL) is the default and unchanged; `normal`
 //! (synchronous=NORMAL) trades power-loss durability of recent commits

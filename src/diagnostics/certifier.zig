@@ -1,4 +1,4 @@
-//! Logical certifier (spec.md "Diagnostics and certification").
+//! Logical certifier ("Diagnostics and certification").
 //!
 //! Read-only consistency checks over the whole database: object decoding
 //! and layout validity, reference-edge/payload agreement, reference target
@@ -161,7 +161,7 @@ pub fn certify(db: anytype, alloc: std.mem.Allocator) !Report {
             if (want_class) |wc| {
                 const actual: u64 = @intCast(@max(tobj.columnInt(0), 0));
                 // Inheritance: a ref may target the declared class OR any
-                // subclass of it (spec.md "Inheritance").
+                // subclass of it ("Inheritance").
                 if (actual != wc and !db.registry.isSubclassOf(actual, wc)) {
                     try problems.append(alloc, .{ .kind = .reference_class_mismatch, .serial = from });
                 }

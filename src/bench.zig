@@ -1,4 +1,4 @@
-//! Performance evaluation suite (spec.md "Performance evaluation").
+//! Performance evaluation suite ("Performance evaluation").
 //!
 //! `zig build bench` runs every workload from the spec's benchmark table
 //! against fresh databases and reports median/p95/p99 latency, throughput,
@@ -400,7 +400,7 @@ fn benchSharedCollectionInserts(io: Io, alloc: std.mem.Allocator, w: *Io.Writer)
 
     // Contention interleave on the SAME shared dictionary: A and B each
     // read a DISTINCT live key, then re-key it. INSERT-ONLY semantics
-    // (spec "Uniqueness policy semantics", decided 2026-12-03) make a
+    // ("Uniqueness policy semantics", decided 2026-12-03) make a
     // direct dictPut of a live key with a different member a stage-time
     // DuplicateKey, so the re-key is explicit: dictRemove then dictPut.
     // Fine-grained per-entry deps on disjoint keys mean neither tx

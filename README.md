@@ -38,6 +38,10 @@ model; no JADE file or source compatibility.)
   commit outcome can be looked up after a crash.
 - **Persistent collections** — sets, dictionaries (unique or multi), and
   ordered sequences, first-class and transactional.
+- **Restore modes** — recovery restore (`backupTo` + reopen) and
+  fork/clone (`Database.forkTo`: VACUUM INTO snapshot with a fresh
+  database identity, references rebased — the clone is an independent
+  lineage).
 - **Relationships with automatic maintenance** — inverses, member-key
   dictionaries, conditional inverses, and deletion policies
   (`restrict` / `nullify` / `cascade`) with ownership-cycle rejection.
