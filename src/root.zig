@@ -1,4 +1,4 @@
-//! zom — JADE-inspired Managed Object Runtime for Zig (see spec.md).
+//! zom — JADE-inspired Managed Object Runtime for Zig.
 //!
 //! One coherent system, not a serialisation library with a cache:
 //!   - stable database-qualified OIDs with never-reused serials,
