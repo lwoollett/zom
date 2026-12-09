@@ -303,25 +303,22 @@ fn expectLogged(content: []const u8, comptime event: []const u8) !void {
 
 /// Read the whole event log. Only valid after `db.close()` (the libc
 /// stdio buffer is flushed by fclose; see diagnostics/events.zig).
-/// Reads via raw POSIX: under the full ReleaseFast suite the
-/// std.Io readFile face returned garbage for these files while an
-/// isolated repro of the same read passed — raw syscalls are immune,
-/// so the tests pin on them (1.0 audit finding).
 fn readLog(log_path: [:0]const u8) ![]u8 {
-    const linux = std.os.linux;
-    const fd_usize = linux.open(log_path.ptr, .{ .ACCMODE = .RDONLY }, 0);
-    const signed = @as(isize, @bitCast(fd_usize));
-    if (signed < 0) return error.FileNotFound;
-    const fd: i32 = @intCast(signed);
-    defer _ = linux.close(fd);
+    // Raw fd read via libc (portable: Linux + macOS CI legs). Under the
+    // full ReleaseFast suite the std.Io readFile face returned garbage
+    // for these files while an isolated repro of the same read passed —
+    // fd reads are immune and deterministic (1.0 audit finding).
+    const c = std.c;
+    const fd = c.open(log_path.ptr, .{ .ACCMODE = .RDONLY });
+    if (fd < 0) return error.FileNotFound;
+    defer _ = c.close(fd);
 
     var out: std.ArrayList(u8) = .empty;
     var chunk: [16 << 10]u8 = undefined;
     while (true) {
-        const n = linux.read(fd, &chunk, chunk.len);
-        const signed_n = @as(isize, @bitCast(n));
-        if (signed_n <= 0) break;
-        try out.appendSlice(std.testing.allocator, chunk[0..@intCast(signed_n)]);
+        const n = c.read(fd, &chunk, chunk.len);
+        if (n <= 0) break;
+        try out.appendSlice(std.testing.allocator, chunk[0..@intCast(n)]);
     }
     return out.toOwnedSlice(std.testing.allocator);
 }
