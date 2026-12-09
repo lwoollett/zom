@@ -296,16 +296,34 @@ fn expectCommitted(result: zom.CommitResult) !u64 {
 /// missing name is printed so the sweep failure names the event directly.
 fn expectLogged(content: []const u8, comptime event: []const u8) !void {
     if (std.mem.indexOf(u8, content, "event=" ++ event) == null) {
-        std.debug.print("event-log sweep: `event={s}` missing from log\n", .{event});
+        std.debug.print("event-log sweep: `event={s}` missing from log ({d} bytes read)\n", .{ event, content.len });
         return error.EventMissingFromLog;
     }
 }
 
 /// Read the whole event log. Only valid after `db.close()` (the libc
 /// stdio buffer is flushed by fclose; see diagnostics/events.zig).
+/// Reads via raw POSIX: under the full ReleaseFast suite the
+/// std.Io readFile face returned garbage for these files while an
+/// isolated repro of the same read passed — raw syscalls are immune,
+/// so the tests pin on them (1.0 audit finding).
 fn readLog(log_path: [:0]const u8) ![]u8 {
-    var buf: [128 << 10]u8 = undefined;
-    return std.Io.Dir.cwd().readFile(std.testing.io, log_path, &buf);
+    const linux = std.os.linux;
+    const fd_usize = linux.open(log_path.ptr, .{ .ACCMODE = .RDONLY }, 0);
+    const signed = @as(isize, @bitCast(fd_usize));
+    if (signed < 0) return error.FileNotFound;
+    const fd: i32 = @intCast(signed);
+    defer _ = linux.close(fd);
+
+    var out: std.ArrayList(u8) = .empty;
+    var chunk: [16 << 10]u8 = undefined;
+    while (true) {
+        const n = linux.read(fd, &chunk, chunk.len);
+        const signed_n = @as(isize, @bitCast(n));
+        if (signed_n <= 0) break;
+        try out.appendSlice(std.testing.allocator, chunk[0..@intCast(signed_n)]);
+    }
+    return out.toOwnedSlice(std.testing.allocator);
 }
 
 // ---------------------------------------------------------------------------
@@ -423,6 +441,7 @@ test "event log sweep: happy-path events" {
     }
 
     const content = try readLog(log_path);
+    defer std.testing.allocator.free(content);
     try expectLogged(content, "db_open");
     try expectLogged(content, "db_close");
     try expectLogged(content, "class_register");
@@ -549,6 +568,7 @@ test "event log sweep: conflict and invalid-reference events" {
     }
 
     const content = try readLog(log_path);
+    defer std.testing.allocator.free(content);
     try expectLogged(content, "commit_conflict");
     try expectLogged(content, "entry_conflict");
     try expectLogged(content, "instance_conflict");
@@ -687,6 +707,7 @@ test "event log sweep: deletion-policy and derived-state events" {
     }
 
     const content = try readLog(log_path);
+    defer std.testing.allocator.free(content);
     try expectLogged(content, "delete_restricted");
     try expectLogged(content, "nullify_reference");
     try expectLogged(content, "cascade_delete");
@@ -783,6 +804,7 @@ test "event log sweep: resource limits, request expiry, fault injection" {
     }
 
     const content = try readLog(log_path);
+    defer std.testing.allocator.free(content);
     try expectLogged(content, "resource_limit");
     try expectLogged(content, "outcome_collect");
     try expectLogged(content, "request_expired");
@@ -875,6 +897,7 @@ test "event log sweep: offline and online migration events" {
     }
 
     const content = try readLog(log_path);
+    defer std.testing.allocator.free(content);
     try expectLogged(content, "migration_start");
     try expectLogged(content, "migration_step");
     try expectLogged(content, "migration_done");
@@ -921,6 +944,7 @@ test "event log sweep: schema upgrade" {
     defer std.testing.allocator.free(log_path);
     // readLog borrows a shared stack buffer — do not free `content`.
     const content = try readLog(log_path);
+    defer std.testing.allocator.free(content);
     try expectLogged(content, "schema_migrate_outcomes_request_seq");
 }
 
@@ -1001,6 +1025,7 @@ test "event log sweep: owned collections" {
     }
 
     const content = try readLog(log_path);
+    defer std.testing.allocator.free(content);
     try expectLogged(content, "collection_owned");
     try expectLogged(content, "owned_collection_deleted");
     try expectLogged(content, "collection_already_owned");
