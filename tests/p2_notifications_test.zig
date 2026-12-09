@@ -678,7 +678,7 @@ test "server execution: descriptor enforcement — pure method, staged-write abo
     }
 }
 
-// Protocol v14 (spec "Resource controls" — response size + server-
+// Protocol v14 ("Resource controls" — response size + server-
 // execution time): descriptor-tunable output and duration limits on
 // execute_method, enforced server-side, in the descriptor hash, and on
 // the wire. An over-limit output or duration aborts the CALLER's
@@ -853,7 +853,7 @@ test "remote commits deliver runtime notifications on the server" {
 }
 
 // ---------------------------------------------------------------------------
-// Re-entrancy / delivery-rule pins (spec "Delivery rules" + "Transaction
+// Re-entrancy / delivery-rule pins ("Delivery rules" + "Transaction
 // placement"): the notification callback is the only application code the
 // server ever invokes. There is no client callback channel (see README),
 // so the P2 SHOULD "reject client callbacks from within server-executed
@@ -988,7 +988,7 @@ test "notifications: class_id on changed and deleted objects" {
 }
 
 // ---------------------------------------------------------------------------
-// Subscription targets (spec "Notifications and events — Subscription
+// Subscription targets ("Notifications and events — Subscription
 // targets": object / class / collection). Filtering happens at dispatch;
 // `resync` indications bypass every filter.
 // ---------------------------------------------------------------------------
@@ -1131,7 +1131,7 @@ test "subscription targets: end to end through commit" {
 }
 
 // ---------------------------------------------------------------------------
-// Subscription targets — Named application topic (spec "Notifications and
+// Subscription targets — Named application topic ("Notifications and
 // events — Subscription targets", fourth bullet): each durable outbox event
 // also fires a best-effort `topic_event` runtime notification; a
 // `.topic`-targeted subscriber filters on the topic name.

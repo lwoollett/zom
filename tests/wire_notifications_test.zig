@@ -1,4 +1,4 @@
-//! Wire notification subscription (protocol v19; spec.md "Notifications
+//! Wire notification subscription (protocol v19; "Notifications
 //! and events — Subscription targets"). The best-effort notification
 //! facility crosses the wire with its target filter:
 //!

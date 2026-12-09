@@ -775,7 +775,7 @@ pub fn noteExtend(db: *zom.Database, lot_no: i64, closes_ms: i64) !void {
 
 /// Delete a lot and (via the cascade policy) all of its bids.
 /// Bids are frozen at birth (immutable audit trail) and cascade
-/// refuses frozen children (spec "Deletion and ownership"), so the
+/// refuses frozen children ("Deletion and ownership"), so the
 /// whole cascade set is authority-thawed first — the sanctioned way to
 /// destroy frozen history.
 pub fn removeLot(client: *zom.Client, lot_serial: u64) !void {

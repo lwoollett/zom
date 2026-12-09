@@ -1,4 +1,4 @@
-//! Operator-facing repair mode (spec.md "Repairs" MUST-list).
+//! Operator-facing repair mode ("Repairs" MUST-list).
 //!
 //! The logical certifier (`certifier.zig`) is the read-only DEFAULT. This
 //! module is the explicitly-authorised repair flow built on top of it:
@@ -86,13 +86,13 @@ pub const Plan = struct {
 };
 
 pub const Options = struct {
-    /// Explicit authority gate (spec Repairs MUST 1). False in every
+    /// Explicit authority gate (Repairs MUST 1). False in every
     /// default construction — repair mode never runs by accident.
     authorized: bool = false,
-    /// Consistent pre-repair backup destination (spec Repairs MUST 4).
+    /// Consistent pre-repair backup destination (Repairs MUST 4).
     /// Takes priority over `waiver`.
     backup_path: ?[]const u8 = null,
-    /// Explicit waiver when no backup is wanted (spec Repairs MUST 4).
+    /// Explicit waiver when no backup is wanted (Repairs MUST 4).
     waiver: bool = false,
 };
 
@@ -538,7 +538,7 @@ fn countOwnershipCycles(
     }
 }
 
-/// Execute a plan (spec Repairs MUST 4-7): authority gate, backup or
+/// Execute a plan (Repairs MUST 4-7): authority gate, backup or
 /// waiver, one transactional apply, audit entries, then a fresh certifier
 /// run returned in the outcome.
 pub fn applyRepairs(

@@ -1,4 +1,4 @@
-//! Compile-time class descriptors (spec.md "Metadata and schema registry").
+//! Compile-time class descriptors ("Metadata and schema registry").
 //!
 //! Application structs declare their persistent metadata via a `zom` decl:
 
@@ -23,7 +23,7 @@ pub const ClassDef = struct {
 };
 
 /// The declared parent type of `T`, or null for a root class
-/// (spec.md "Inheritance": single inheritance, `.inherits = Parent`
+/// ("Inheritance": single inheritance, `.inherits = Parent`
 /// in the `zom` decl).
 pub fn parentTypeOf(comptime T: type) ?type {
     comptime {
@@ -42,7 +42,7 @@ pub fn parentTypeOf(comptime T: type) ?type {
 }
 
 /// True when `T` opts into comptime id derivation: `auto_ids = true` in
-/// its `zom` decl (spec.md "Metadata and schema registry", opt-in
+/// its `zom` decl ("Metadata and schema registry", opt-in
 /// INV-12 relaxation). Explicit ids always win over derived ones.
 pub fn autoIds(comptime T: type) bool {
     if (!@hasDecl(T, "zom")) return false;
@@ -124,7 +124,7 @@ pub fn classDefOf(comptime T: type) ClassDef {
         }
 
         const sinfo = @typeInfo(T).@"struct";
-        // Inheritance (spec.md "Inheritance", single) resolves BEFORE own
+        // Inheritance ("Inheritance", single) resolves BEFORE own
         // derivation: under auto_ids a redeclared inherited field adopts
         // the inherited id (identifiers are retained through the
         // hierarchy, matching explicit classes); an explicit
@@ -192,7 +192,7 @@ pub fn classDefOf(comptime T: type) ClassDef {
         else
             1;
 
-        // Inheritance (spec.md "Inheritance", single): merge the parent
+        // Inheritance ("Inheritance", single): merge the parent
         // chain's properties (identifiers retained) with this class's own
         // (parent chain resolved above the own-property derivation).
         if (parent_opt == null) {
@@ -269,7 +269,7 @@ pub fn classDefOf(comptime T: type) ClassDef {
     }
 }
 
-/// Normalize a property selector: `.name` enum literals (spec sketch style)
+/// Normalize a property selector: `.name` enum literals (sketch style)
 /// and comptime strings are both accepted.
 pub fn fieldName(comptime f: anytype) []const u8 {
     if (@TypeOf(f) == @TypeOf(.enum_literal)) {

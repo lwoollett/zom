@@ -8,7 +8,7 @@ pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
 
-    // Vendored, pinned SQLite reference backend (spec.md "Storage model").
+    // Vendored, pinned SQLite reference backend ("Storage model").
     // The version is injected as a build option and cross-checked against
     // sqlite3_libversion() at Database.open, so a vendor bump cannot pass
     // silently.

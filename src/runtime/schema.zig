@@ -1,5 +1,5 @@
 //! Storage schema: fresh-create DDL, idempotent recovery DDL, the meta
-//! table helpers, and in-place dev-database upgrades (spec.md "Storage
+//! table helpers, and in-place dev-database upgrades ("Storage
 //! model"). Both DDL variants are GENERATED from the single `schema_ddl`
 //! list below — a new table is added there once and appears in both the
 //! fresh-create block and the `IF NOT EXISTS` recovery block (entries
@@ -31,7 +31,7 @@ const Ddl = struct {
 
 /// Single source of truth for the storage schema — the fresh-create DDL
 /// and the idempotent recovery DDL are both generated from this list
-/// (spec.md "Storage model"). To add a table or index, append an entry
+/// ("Storage model"). To add a table or index, append an entry
 /// here; nothing else needs updating.
 const schema_ddl = [_]Ddl{
     .{ .kind = .table, .name = "meta", .fresh_only = true, .body =
@@ -374,7 +374,7 @@ pub fn migrateCollectionsOwner(db: *Database) Error!void {
 }
 
 /// Add `changed_extents` to change_batches for databases created before
-/// the change stream carried class-extent ids (spec "Change stream":
+/// the change stream carried class-extent ids ("Change stream":
 /// changed_extent_ids). Existing rows backfill with an empty list —
 /// batches written before this migration genuinely carried no extent
 /// information, and a consumer must treat that as "no extent delta",

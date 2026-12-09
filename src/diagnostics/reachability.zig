@@ -1,4 +1,4 @@
-//! Reachability analyzer (spec.md "Garbage collection": "A future
+//! Reachability analyzer ("Garbage collection": "A future
 //! reachability tool MAY identify candidates, but deletion remains a
 //! separate policy decision").
 //!
@@ -6,10 +6,10 @@
 //! objects LIVE from the application's navigation graph and reports the
 //! rest as deletion candidates, partitioned into live objects and owned
 //! collections. Deletion stays a separate, explicit policy decision
-//! (spec non-goal: no automatic persistent garbage collection).
+//! (non-goal: no automatic persistent garbage collection).
 //!
 //! Liveness rules (each edge is a path application code can walk):
-//! - Seeds: every named root, plus every FROZEN object (spec "Advanced
+//! - Seeds: every named root, plus every FROZEN object ("Advanced
 //!   cache policies" — immutable objects reject mutation, so a deletion
 //!   policy must never propose them), plus optional extra-root class
 //!   extents (base-typed; subclass instances included, the allInstances

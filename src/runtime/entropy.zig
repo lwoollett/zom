@@ -1,5 +1,5 @@
 //! Platform entropy without dragging Zig 0.17's `Io` interface into the
-//! public API (spec deployment targets are Linux; development is macOS;
+//! public API (deployment targets are Linux; development is macOS;
 //! Windows hosts link the runtime through the C ABI).
 
 const std = @import("std");

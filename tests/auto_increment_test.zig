@@ -1,4 +1,4 @@
-//! Auto-increment property tests (spec.md "Auto-increment properties",
+//! Auto-increment property tests ("Auto-increment properties",
 //! acceptance T-32): per-owner and global counter scopes, assignment at
 //! create with read-your-writes, never-reuse across abort/restart,
 //! explicit-import high-water advancement, priming, immutability

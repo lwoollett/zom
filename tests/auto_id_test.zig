@@ -1,4 +1,4 @@
-//! Auto-ids tests (spec.md "Metadata and schema registry", opt-in
+//! Auto-ids tests ("Metadata and schema registry", opt-in
 //! `auto_ids`; acceptance T-31): derived class/property/relationship ids,
 //! partial overrides with explicit-wins, id retention through
 //! inheritance, cross-mode class-id collision detection, and an

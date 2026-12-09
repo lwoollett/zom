@@ -1,4 +1,4 @@
-//! Inheritance (spec.md "Inheritance"): single inheritance with stable
+//! Inheritance ("Inheritance"): single inheritance with stable
 //! property identifiers, subclass instances visible through base-typed
 //! reads and dictionaries, hierarchy-checked casting, and the class
 //! immutability guard (`updateRaw` requires the object's OWN class).
@@ -349,7 +349,7 @@ test "inheritance: cast, instanceOf, upcast, and the class-immutability guard" {
     }
     {
         // Class immutability: a raw update must name the object's OWN
-        // class — the base class cannot sneak a class change (spec.md
+        // class — the base class cannot sneak a class change
         // "Inheritance": changing an existing object's class is forbidden).
         var tx = try session.begin(.read_write);
         defer tx.deinit();

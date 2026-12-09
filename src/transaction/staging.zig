@@ -162,7 +162,7 @@ pub fn requireMutable(flags: u32) Error!void {
 }
 
 /// Strip staged collection-delta ADDs whose member is an object created
-/// and deleted within this transaction (spec "Collection members":
+/// and deleted within this transaction ("Collection members":
 /// deleting a member removes its maintained memberships). Without this,
 /// the never-persisted member's staged adds commit as dangling entries.
 /// Membership cleanup at the mutation site — the ordered op log is
