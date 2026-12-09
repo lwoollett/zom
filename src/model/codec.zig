@@ -1,4 +1,4 @@
-//! Canonical object payload codec (spec.md "Storage model — Object records").
+//! Canonical object payload codec ("Storage model — Object records").
 //!
 //! Encoding rules:
 //!   - explicit little-endian byte order, explicit lengths;

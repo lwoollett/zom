@@ -1,4 +1,4 @@
-//! Wire protocol for remote object access (spec.md "Remote access and
+//! Wire protocol for remote object access ("Remote access and
 //! execution — Protocol envelope").
 //!
 //! Binary, little-endian, length-prefixed frames; no native Zig memory
@@ -18,7 +18,7 @@ const std = @import("std");
 /// without decoding payloads; certificate entries carry it too because
 /// the server reads the stored row either way.
 /// v7: `get_metadata` also carries every REGISTERED METHOD descriptor
-/// (spec "Server execution": method_id, transaction_mode,
+/// ("Server execution": method_id, transaction_mode,
 /// resource_limits.max_input_bytes, input/output schema and
 /// authorisation_policy labels) — wire clients discover the callable
 /// surface instead of hardcoding ids.
@@ -31,7 +31,7 @@ const std = @import("std");
 /// counters, commit-latency estimate, access counts, notification
 /// backlog, storage/checkpoint status, migration state). Read-only,
 /// no transaction context.
-/// v10: dynamic MEMBERSHIP ops cross the wire (spec "Dynamic
+/// v10: dynamic MEMBERSHIP ops cross the wire ("Dynamic
 /// properties" — dict-typed attrs on descriptor-backed classes):
 /// `dynamic_member_add`/`dynamic_member_remove` stage the ordered op
 /// log, `dynamic_member_members` reads the FINAL member set. The
@@ -65,7 +65,7 @@ const std = @import("std");
 /// but remote consumers can now see WHICH classes gained/lost members,
 /// including subclass walks, without decoding payloads.
 /// v14: registered method descriptors carry `max_duration_ms` and
-/// `max_output_bytes` (spec "Resource controls" — server-execution
+/// `max_output_bytes` ("Resource controls" — server-execution
 /// time and response size MUST-limits, now descriptor-tunable and
 /// hash-pinned). Appended to the END of each descriptor entry so a
 /// v13 client's fixed-order read of the first fields still lands.
@@ -84,7 +84,7 @@ const std = @import("std");
 /// deadline bounds the wait in the two blocking spots and the entry
 /// gate refuses stale work up front. `Client.deadline_ms` (default 0)
 /// stamps every outgoing request.
-/// v16: repair mode crosses the wire (spec "Repairs" — until now the
+/// v16: repair mode crosses the wire ("Repairs" — until now the
 /// operator flow was library-only: `Database.planRepairs`/`applyRepairs`
 /// from embedded code, no protocol op exposed it). Two ops, NO
 /// transaction context (like get_status/thaw): `repair_plan` is the
@@ -105,7 +105,7 @@ const std = @import("std");
 /// the problem list — the operator sees WHAT was applied, not just a
 /// count. No new ops, no inbound change: the plan still originates
 /// entirely server-side.
-/// v18: the request header carries `trace_id` (spec "Diagnostics —
+/// v18: the request header carries `trace_id` ("Diagnostics —
 /// Trace correlation": each operation SHOULD carry a trace id so a
 /// developer can connect an application method to its object reads,
 /// collection accesses, remote calls, and commit result). 0 = none;
@@ -121,7 +121,7 @@ const std = @import("std");
 /// and commit under one id. Both are additive
 /// diagnostics: untraced traffic (trace_id 0) logs nothing new.
 /// v19: `subscribe_notifications` + `poll_notifications` — the
-/// BEST-EFFORT notification facility (spec "Notifications and events
+/// BEST-EFFORT notification facility ("Notifications and events
 /// — Subscription targets") crosses the wire with its target filter.
 /// Until now a remote consumer could only watch the DURABLE change
 /// stream (subscribe_changes/poll_changes), which is deliberately
@@ -233,7 +233,7 @@ pub const Op = enum(u16) {
     poll_notifications = 53,
 };
 
-/// Stable error categories (spec.md "Error model"). Values never change.
+/// Stable error categories ("Error model"). Values never change.
 pub const ErrorCode = enum(u16) {
     ok = 0,
     not_found = 1,
@@ -689,7 +689,7 @@ pub const RequestHeader = struct {
     op: Op,
     /// Wall-clock deadline for this request, in milliseconds (same
     /// epoch as `wallClockMillis`); 0 = no deadline. Checked by the
-    /// server at dispatch entry (spec "Deadlines and cancellation").
+    /// server at dispatch entry ("Deadlines and cancellation").
     deadline_ms: u64 = 0,
     /// Client-chosen trace id (protocol v18, spec "Trace
     /// correlation"); 0 = untraced. Non-zero traces append a
@@ -706,7 +706,7 @@ pub const ResponseHeader = struct {
 
 // ---- Notification subscription target (protocol v19) ----------------------
 //
-// Wire encoding of the embedded `Subscription` union (spec "Subscription
+// Wire encoding of the embedded `Subscription` union ("Subscription
 // targets"): tag u8 + payload. `.topic` carries the topic bytes
 // length-prefixed. Unknown tags reject (never fabricate a target).
 

@@ -1,4 +1,4 @@
-//! Reachability analysis (spec.md "Garbage collection": "A future
+//! Reachability analysis ("Garbage collection": "A future
 //! reachability tool MAY identify candidates, but deletion remains a
 //! separate policy decision"). Read-only: computes the application
 //! navigation graph from named roots + frozen objects over cascade

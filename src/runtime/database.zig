@@ -1,5 +1,5 @@
 //! Database: durable identity namespace, authority over one SQLite file,
-//! serial allocation, and commit-outcome lookup (spec.md "Runtime entities",
+//! serial allocation, and commit-outcome lookup ("Runtime entities",
 //! "Object identity — Allocation", "Commit outcomes and retries").
 
 const std = @import("std");
@@ -63,7 +63,7 @@ pub const conflict_kind_count = @typeInfo(transaction_mod.ConflictKind).@"enum".
 /// On-disk format version written to meta at create time.
 pub const format_version: u64 = 1;
 
-/// Where structured database events are logged (spec.md "Trace
+/// Where structured database events are logged ("Trace
 /// correlation"). Default: `<database path>.events.log`.
 pub const EventLogChoice = union(enum) {
     default,
@@ -71,7 +71,7 @@ pub const EventLogChoice = union(enum) {
     path: []const u8,
 };
 
-/// Per-transaction resource limits (spec.md "Resource controls"). Every
+/// Per-transaction resource limits ("Resource controls"). Every
 /// transaction is bounded predictably before node memory is exhausted.
 pub const Limits = struct {
     /// Maximum wall-clock age of a transaction at commit (long-lived
@@ -83,7 +83,7 @@ pub const Limits = struct {
     max_staged_objects: u64 = 10_000,
     /// Maximum total encoded bytes staged in the overlay.
     max_staged_bytes: u64 = 16 << 20,
-    /// Maximum cascade expansion size at commit (spec "Resource
+    /// Maximum cascade expansion size at commit ("Resource
     /// controls": cascade size). A deletion whose cascade would stage
     /// more than this many additional object deletions fails with
     /// `CascadeLimitExceeded`. Default matches the pre-0.2 hard-coded
@@ -111,7 +111,7 @@ pub const Limits = struct {
     };
 };
 
-/// Runtime diagnostic counters (spec.md "Diagnostics — Inspection API").
+/// Runtime diagnostic counters ("Diagnostics — Inspection API").
 /// All fields are monotonic and in-memory; they describe the CURRENT
 /// authority instance and reset on reopen (durable history lives in the
 /// event log and `commit_outcomes`, not here). Counter updates ride the
@@ -145,8 +145,8 @@ pub const Diagnostics = struct {
     collection_reads: u64 = 0,
 };
 
-/// Fault-injection points for the crash/failure harness (spec.md
-/// "Crash testing"). `*_before_backend_commit` points roll back cleanly;
+/// Fault-injection points for the crash/failure harness ("Crash
+/// testing" scenarios of the 1.0 spec). `*_before_backend_commit` points roll back cleanly;
 /// `after_backend_commit` leaves durable state committed but reports an
 /// unknown outcome, which the application resolves via outcome lookup.
 pub const FaultPoint = enum {
@@ -157,7 +157,7 @@ pub const FaultPoint = enum {
     during_apply,
     /// Fail mid-relationship-planning: at least one policy action
     /// (nullify or cascade expansion) has already staged transaction
-    /// state when the failure fires (spec T-26).
+    /// state when the failure fires (T-26).
     during_plan,
     /// Fail after everything is staged in the storage txn, before COMMIT.
     before_backend_commit,
@@ -165,7 +165,7 @@ pub const FaultPoint = enum {
     after_backend_commit,
 };
 
-/// Durability contract for commits (spec "Durability configuration" —
+/// Durability contract for commits ("Durability configuration" —
 /// the configured contract is what INV-06 holds under; choosing NORMAL
 /// here is the explicit recorded decision, not a silent weakening).
 pub const Durability = enum {
@@ -186,7 +186,7 @@ pub const OpenOptions = struct {
     durability: Durability = .full,
 };
 
-/// Counter identity for auto-increment properties (spec "Metadata and
+/// Counter identity for auto-increment properties ("Metadata and
 /// schema registry", `auto_increment`): (declaring class, property,
 /// owner serial). Owner serial 0 is the global scope; scoped counters
 /// use the `per` reference's serial. Serials are never reused (INV-02),
@@ -240,14 +240,14 @@ pub const Database = struct {
     /// before transactions to enable inverse maintenance, deletion
     /// policies, and reference validation for those classes.
     registry: registry_mod.Registry,
-    /// Node-shared transient namespace (spec "Node-shared transients"):
+    /// Node-shared transient namespace ("Node-shared transients"):
     /// visible to all sessions of this node, lost when the node closes.
     shared_arena_state: std.heap.ArenaAllocator = undefined,
     shared_next_serial: u64 = ids.shared_serial_base,
     shared_transients: std.AutoHashMapUnmanaged(u64, Session.TransientRecord) = .empty,
     /// Scratch arena for the certifier (reset per certify call).
     certifier_scratch: std.heap.ArenaAllocator = undefined,
-    /// Best-effort runtime notifications (spec "Notifications and events");
+    /// Best-effort runtime notifications ("Notifications and events");
     /// bounded, delivered outside the writer coordinator.
     notifications: notifications_mod.DefaultQueue,
     certifier_counts: struct { objects: u64 = 0, edges: u64 = 0, collections: u64 = 0 } = .{},
@@ -256,7 +256,7 @@ pub const Database = struct {
     /// Prepared-statement cache for the WRITER connection's hot commit
     /// paths (guarded by `mutex`; SQL literals hash by content).
     stmt_cache: std.StringHashMapUnmanaged(sqlite.Stmt) = .empty,
-    /// Diagnostic counters (spec.md "Diagnostics — Inspection API").
+    /// Diagnostic counters ("Diagnostics — Inspection API").
     /// Monotonic, in-memory, per-open (reset when the database reopens —
     /// they describe THIS authority instance, not database history).
     diag: Diagnostics = .{},
@@ -390,7 +390,7 @@ pub const Database = struct {
     /// Collect (forget) durable outcome records for `client_id` up to and
     /// including `upto_request_seq`. A durable rejection watermark is kept,
     /// so retries of collected or older requests are rejected and never
-    /// re-executed (spec.md "Commit outcomes and retries — Retention").
+    /// re-executed ("Commit outcomes and retries — Retention").
     pub fn collectOutcomes(self: *Database, client_id: [16]u8, upto_request_seq: u64) Error!void {
         self.mutex.lock();
         defer self.mutex.unlock();
@@ -759,7 +759,7 @@ pub const Database = struct {
         rec.payload = payload.items;
     }
 
-    /// Snapshot inspection (spec "Diagnostics — Inspection API").
+    /// Snapshot inspection ("Diagnostics — Inspection API").
     pub const Inspection = struct {
         incarnation: u64,
         commit_seq: u64,
@@ -774,7 +774,7 @@ pub const Database = struct {
         reference_edges: u64,
         commit_outcomes: u64,
 
-        // ---- Diagnostics extension (spec v0.2 Implementation-status gap):
+        // ---- Diagnostics extension (v0.2 Implementation-status gap):
         // ---- the remaining P1 MUST inspection points.
 
         /// BEGIN DEFERRED snapshot position of a transaction begun right
@@ -899,8 +899,8 @@ pub const Database = struct {
 /// Ordered plan taking the schema to a target layout version.
     pub const MigrationPlan = migration_mod.MigrationPlan;
 
-    /// Offline schema migration; see migration.zig (logic) and spec.md
-    /// "Schema evolution" (contract).
+    /// Offline schema migration; see migration.zig (logic); contract was
+    /// the 1.0 spec's "Schema evolution".
     pub fn migrateSchema(self: *Database, plan: MigrationPlan) Error!void {
         return migration_mod.migrateSchema(self, plan);
     }
@@ -923,14 +923,14 @@ pub const Database = struct {
         changed_serials: []u64, // alloc-owned
         deleted_serials: []u64,
         changed_collections: []u64,
-        /// Class ids whose extent changed (spec "Change stream":
+        /// Class ids whose extent changed ("Change stream":
         /// changed_extent_ids). Batches written before the column existed
         /// read as empty.
         changed_extents: []u64,
         roots_changed: bool,
     };
 
-    /// Read ordered durable change batches after `since` (spec "Distributed
+    /// Read ordered durable change batches after `since` ("Distributed
     /// coherency — Change stream"). Caller frees slices with `alloc`.
     pub fn getChanges(self: *Database, alloc: std.mem.Allocator, since: u64, max: u32) ![]ChangeBatch {
         self.mutex.lock();
@@ -1046,7 +1046,7 @@ pub const Database = struct {
         alloc.free(events);
     }
 
-    /// Explicit thaw protocol (spec "Advanced cache policies"): immutable
+    /// Explicit thaw protocol ("Advanced cache policies"): immutable
     /// objects reject mutation until the AUTHORITY clears the flag through
     /// this operation — never a client-side or transaction-local toggle.
     /// Runs in its own durable write transaction and is event-logged.
@@ -1063,7 +1063,7 @@ pub const Database = struct {
         self.event_log.log("object_thaw", "serial={d}", .{serial});
     }
 
-    /// Define a descriptor-backed dynamic property (spec "Dynamic
+    /// Define a descriptor-backed dynamic property ("Dynamic
     /// properties"). Applications re-declare descriptors at startup,
     /// alongside registerClass; values persist in object payloads.
     pub fn defineDynamicProperty(self: *Database, desc: registry_mod.DynamicPropertyDesc) Error!void {
@@ -1091,7 +1091,7 @@ pub const Database = struct {
         return @import("../diagnostics/certifier.zig").certify(self, alloc);
     }
 
-    /// Operator-facing repair mode (spec "Repairs"): build the repair
+    /// Operator-facing repair mode ("Repairs"): build the repair
     /// plan from a certifier pass. Read-only; requires `opts.authorized`.
     pub fn planRepairs(
         self: *Database,
@@ -1102,7 +1102,7 @@ pub const Database = struct {
         return @import("../diagnostics/repair.zig").planRepairs(self, alloc, opts);
     }
 
-    /// Operator-facing repair mode (spec "Repairs"): apply a plan with
+    /// Operator-facing repair mode ("Repairs"): apply a plan with
     /// backup-or-waiver, transactionally, then re-certify. Requires
     /// `opts.authorized`. Caller owns the outcome (`outcome.deinit()`).
     pub fn applyRepairs(
@@ -1115,7 +1115,7 @@ pub const Database = struct {
         return @import("../diagnostics/repair.zig").applyRepairs(self, alloc, plan, opts);
     }
 
-    /// Reachability analysis (spec "Garbage collection": the future
+    /// Reachability analysis ("Garbage collection": the future
     /// reachability tool). READ-ONLY — reports unreachable-object
     /// candidates; never deletes. Caller owns the report and must call
     /// `report.deinit()`.
@@ -1142,7 +1142,7 @@ pub const Database = struct {
         return report;
     }
 
-    /// Consistent backup (spec "Backup"): SQLite's VACUUM INTO produces a
+    /// Consistent backup ("Backup"): SQLite's VACUUM INTO produces a
     /// transactionally consistent copy including WAL state. The destination
     /// file must not exist.
     pub fn backupTo(self: *Database, dest_path: []const u8) Error!void {
@@ -1155,7 +1155,7 @@ pub const Database = struct {
         self.event_log.log("backup", "dest={s}", .{dest_path});
     }
 
-    /// Fork/clone (spec "Database copies and restores" — the SECOND
+    /// Fork/clone ("Database copies and restores" — the SECOND
     /// restore mode, distinct from recovery restore): produce a copy of
     /// this database at `dest_path` carrying a NEW database identity.
     /// Every database-qualified reference inside object payloads is
@@ -1316,7 +1316,7 @@ pub const CommitOutcomeRecord = struct {
 pub const Session = struct {
     db: *Database,
     arena_state: std.heap.ArenaAllocator,
-    /// Session-local transient namespace (spec.md "Process-local
+    /// Session-local transient namespace ("Process-local
     /// transients"). Serials are disjoint from the persistent namespace.
     next_transient_serial: u64 = ids.transient_serial_base,
     transients: std.AutoHashMapUnmanaged(u64, TransientRecord) = .empty,
@@ -1332,7 +1332,7 @@ pub const Session = struct {
     }
 
     /// Destroy the session. All session-local transients are destroyed;
-    /// they never enter durable storage (spec "Object lifetime").
+    /// they never enter durable storage ("Object lifetime").
     pub fn deinit(self: *Session) void {
         self.transients.deinit(self.arena());
         self.arena_state.deinit();

@@ -1,4 +1,4 @@
-//! Trace correlation (protocol v18; spec.md "Diagnostics — Trace
+//! Trace correlation (protocol v18; "Diagnostics — Trace
 //! correlation": each operation SHOULD carry a trace id so a developer
 //! can connect an application method to its object reads, collection
 //! accesses, remote calls, and commit result).

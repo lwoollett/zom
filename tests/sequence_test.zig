@@ -1,4 +1,4 @@
-//! P1 gap tests: PersistentSequence (spec "Required types" P1) — ordered,
+//! P1 gap tests: PersistentSequence ("Required types" P1) — ordered,
 //! position-based collections with append / insert-shift / remove-shift,
 //! persistence, and member-deletion propagation.
 

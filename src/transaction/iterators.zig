@@ -13,7 +13,7 @@ pub fn SetIterator(comptime T: type) type {
         pub const Entry = struct { member: ids.Ref(T) };
         pub const Element = Entry;
 
-        /// Unified iterator shape (spec "Iterators"): every membership
+        /// Unified iterator shape ("Iterators"): every membership
         /// iterator yields an entry struct with a `.member` field —
         /// `seqIter` adds `.position`, `dictIter`/`mkIter` add `.key`.
         pub fn next(self: *Self) ?Entry {

@@ -1,5 +1,5 @@
 //! Minimal binding to the vendored, pinned SQLite amalgamation plus a small
-//! connection/statement wrapper (spec.md "Storage model — Reference backend").
+//! connection/statement wrapper ("Storage model — Reference backend").
 //!
 //! Bindings are hand-written extern declarations against the stable C API;
 //! the amalgamation in vendor/sqlite is compiled into the module by build.zig

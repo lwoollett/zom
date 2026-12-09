@@ -1,4 +1,4 @@
-//! Remote client (spec.md "Remote access and execution", "Cache design —
+//! Remote client ("Remote access and execution", "Cache design —
 //! Correctness-first access").
 //!
 //! Read path: cached objects are sent along with their edition; the server
@@ -73,7 +73,7 @@ const CacheEntry = struct {
     /// alloc-owned (client.alloc) — freed on removal, NOT arena-owned:
     /// capacity eviction must actually reclaim the bytes.
     payload: []const u8,
-    /// Eviction-priority hint (spec "Cache policy hints", P3 MAY):
+    /// Eviction-priority hint ("Cache policy hints", P3 MAY):
     /// volatile entries are evicted first, stable last. Invalidation
     /// (change-batch prune, own-commit prune, gap drops) ignores the
     /// hint entirely — it fires because the DATA changed, not because
@@ -83,7 +83,7 @@ const CacheEntry = struct {
     last_touch: u64 = 0,
 };
 
-/// Cache policy hint (spec "Advanced cache policies", P3 MAY): stable is
+/// Cache policy hint ("Advanced cache policies", P3 MAY): stable is
 /// an eviction/prefetch hint only — correctness MUST NOT depend on the
 /// assumption that stable objects never change (they evict last, never
 /// exempt from invalidation).
@@ -127,7 +127,7 @@ pub const Client = struct {
     /// no payload crossed), a value reply a MISS (the payload was
     /// fetched), and every removal by pruning/invalidation an EVICTION.
     /// `entries` lives in `cache.count()`; `evictions` counts removals.
-    /// A nonzero `cache_limit` bounds the cache (spec "Cache policy
+    /// A nonzero `cache_limit` bounds the cache ("Cache policy
     /// hints", P3 MAY): inserting past the limit evicts LRU-within-
     /// priority (volatile first, then default, stable last) until the
     /// entry fits. Zero (the default) keeps the historical unbounded,
@@ -136,7 +136,7 @@ pub const Client = struct {
     cache_limit: usize = 0,
     /// Monotonic clock for LRU touch ordering (`last_touch`).
     cache_clock: u64 = 0,
-    /// Hint applied to entries cached by subsequent reads (spec "Cache
+    /// Hint applied to entries cached by subsequent reads ("Cache
     /// policy hints", P3 MAY). Set per class of object with
     /// `setCacheHint`; `.normal` (no policy) is the initial value.
     read_hint: CacheHint = .normal,
@@ -158,7 +158,7 @@ pub const Client = struct {
     /// Client-chosen trace id (protocol v18) stamped into every
     /// outgoing request header: 0 = untraced (default). Non-zero
     /// makes the server append a `wire_request` event per request and
-    /// a `wire_commit` event at commit (spec "Trace correlation").
+    /// a `wire_commit` event at commit ("Trace correlation").
     trace_id: u64 = 0,
 
     /// Connect and open an authenticated session.
@@ -824,7 +824,7 @@ pub const Client = struct {
             return out;
         }
 
-        /// Class-extent scan (spec "Read set": enumerate class): every
+        /// Class-extent scan ("Read set": enumerate class): every
         /// live instance of the class and its registered subclasses, in
         /// serial order, reflecting this transaction's staged state.
         /// Records a class-extent dependency server-side; concurrent
@@ -1276,7 +1276,7 @@ pub const Client = struct {
         output_schema: []const u8,
         authorisation_policy: []const u8,
         descriptor_hash: u64,
-        /// Protocol v14 (spec "Resource controls"): server-execution
+        /// Protocol v14 ("Resource controls"): server-execution
         /// time and response-size limits — a client can budget its own
         /// timeout and buffer from discovery alone.
         max_duration_ms: u64,
@@ -1457,7 +1457,7 @@ pub const Client = struct {
         return self.coherent;
     }
 
-    // ---- Cache policy hints (spec "Advanced cache policies", P3 MAY) ----
+    // ---- Cache policy hints ("Advanced cache policies", P3 MAY) ----
     //
     // Stable is an EVICTION-PRIORITY hint only: it never exempts an entry
     // from invalidation (change batches, own-commit prune, gap drops all

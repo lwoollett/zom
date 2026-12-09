@@ -4,7 +4,9 @@ Guidance for coding agents (and humans) making changes to zom.
 The hard design rules below (with INV-01…INV-16 references where they
 appear in comments) are the authoritative invariants — behaviour must
 not silently diverge from them. (spec.md was removed at 1.0; history
-preserves it via `git show v1.0.0:spec.md` if ever needed.)
+preserves it via `git show v1.0.0:spec.md` if ever needed. Code
+comments reference `INV-xx` invariant numbers — those are the spec's
+numbering; resolve via the tagged spec, not this file.
 
 ## Commands
 

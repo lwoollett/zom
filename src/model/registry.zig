@@ -1,4 +1,4 @@
-//! Runtime relationship registry (spec.md "Relationships and inverses",
+//! Runtime relationship registry ("Relationships and inverses",
 //! "Metadata and schema registry").
 //!
 //! Classes declare relationships in their comptime `zom` metadata; this
@@ -31,7 +31,7 @@ pub const Error = error{
 pub const Cardinality = enum { one_to_one, one_to_many };
 
 /// Deletion policy applied to INCOMING references when the target object
-/// is deleted (spec.md "Deletion and ownership").
+/// is deleted ("Deletion and ownership").
 pub const Policy = enum {
     /// Reject deletion while references exist.
     restrict,
@@ -42,7 +42,7 @@ pub const Policy = enum {
     cascade,
 };
 
-/// Conditional inverse membership (spec "Conditional relationships"):
+/// Conditional inverse membership ("Conditional relationships"):
 /// a pure, deterministic predicate over one declared property of the
 /// SOURCE (member) object. Stored as canonical key bytes so evaluation is
 /// a byte comparison — no runtime code, no network, clock, or queries.
@@ -60,7 +60,7 @@ pub const RelationshipDesc = struct {
     cardinality: Cardinality,
     policy: Policy,
     condition: ?Condition = null,
-    /// Member-key dictionary (spec "Member-key maintenance"): key
+    /// Member-key dictionary ("Member-key maintenance"): key
     /// properties on the SOURCE (member) class, declaration order; empty
     /// when not keyed. Single-field `.field` declarations are one-element
     /// slices (S4.2 generalised the shape).
@@ -75,7 +75,7 @@ pub const Edge = struct {
     to_serial: u64,
 };
 
-/// Auto-increment property declaration (spec "Auto-increment
+/// Auto-increment property declaration ("Auto-increment
 /// properties"): `auto_increment = .{ .field = .{}, .scoped = .{ .per =
 /// .owner_ref } }` in the `zom` decl. Value 0 in a create payload means
 /// "assign me" (allocation happens at create time); non-zero is an
@@ -100,7 +100,7 @@ pub const ClassVTable = struct {
     class_id: u64,
     layout_version: u32,
     /// Declared parent class (0 for roots); the registry carries the
-    /// same link for hierarchy checks (spec.md "Inheritance").
+    /// same link for hierarchy checks ("Inheritance").
     parent_class_id: u64 = 0,
     /// All relationships reachable from this class: inherited from the
     /// parent chain (same ids, declared by the ancestor) plus own.
@@ -147,7 +147,7 @@ pub const DynamicValueKind = enum(u8) {
     timestamp = 9,
 };
 
-/// Descriptor-backed runtime property (spec "Dynamic properties"): stable
+/// Descriptor-backed runtime property ("Dynamic properties"): stable
 /// id, explicit kind, validation, and reference tracking. Not a runtime
 /// addition to any native struct layout — values live in the canonical
 /// payload keyed by property id.
@@ -223,7 +223,7 @@ const DynamicClassOwned = struct {
 pub const Registry = struct {
     alloc: std.mem.Allocator,
     by_class: std.AutoHashMapUnmanaged(u64, *const ClassVTable) = .empty,
-    /// class_id -> declared parent class_id (spec.md "Inheritance").
+    /// class_id -> declared parent class_id ("Inheritance").
     parent_of: std.AutoHashMapUnmanaged(u64, u64) = .empty,
     dynamic: std.ArrayList(*DynamicPropertyDesc) = .empty,
     dynamic_by_class: std.AutoHashMapUnmanaged(u64, std.ArrayList(*DynamicPropertyDesc)) = .empty,
@@ -318,7 +318,7 @@ pub const Registry = struct {
     }
 
     /// True when `class_id` is `ancestor_id` or one of its subclasses
-    /// (spec.md "Inheritance": casting checks the registered class
+    /// ("Inheritance": casting checks the registered class
     /// hierarchy). Unknown classes match nothing but themselves.
     pub fn isSubclassOf(self: *const Registry, class_id: u64, ancestor_id: u64) bool {
         if (class_id == ancestor_id) return true;

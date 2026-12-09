@@ -1,4 +1,4 @@
-//! Relationship-core tests (spec.md "Relationships and inverses",
+//! Relationship-core tests ("Relationships and inverses",
 //! "Deletion and ownership"): T-11, T-12, T-16, T-17, T-18, T-19, plus
 //! derived-inverse conflicts, nullification, one-to-one uniqueness, and
 //! dangling-reference rejection.

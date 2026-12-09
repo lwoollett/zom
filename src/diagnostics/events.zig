@@ -1,5 +1,5 @@
 //! Structured database event logging to a plain append-only logfile
-//! (spec.md "Diagnostics and certification — Trace correlation").
+//! ("Diagnostics and certification — Trace correlation").
 //!
 //! Every line is a single event:
 //!   t=<unix_millis> inc=<incarnation> event=<name> k=v k=v ...

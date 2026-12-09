@@ -1,4 +1,4 @@
-//! Runtime notifications (spec.md "Notifications and events").
+//! Runtime notifications ("Notifications and events").
 //!
 //! Best-effort wake-up hints — NOT a durable message queue (that is the
 //! outbox). Notifications are enqueued only after a durable commit, are
@@ -36,7 +36,7 @@ pub const Notification = struct {
     topic: []const u8 = "",
 };
 
-/// Subscription target (spec.md "Notifications and events — Subscription
+/// Subscription target ("Notifications and events — Subscription
 /// targets": P2 SHOULD support Object, Class, Collection, Named
 /// application topic). The default `.all` preserves the pre-target
 /// behaviour (every notification). `resync` indications bypass every
@@ -86,7 +86,7 @@ pub fn Queue(comptime capacity: usize) type {
         head: usize = 0,
         len: usize = 0,
         overflowed: bool = false,
-        /// Sticky inspection flag (spec "Notification backlog"): set on
+        /// Sticky inspection flag ("Notification backlog"): set on
         /// the FIRST overflow and never cleared — an inspector must see
         /// the history even after a dispatch consumed the per-delivery
         /// `overflowed` resync latch above.
@@ -139,7 +139,7 @@ pub fn Queue(comptime capacity: usize) type {
         }
 
         /// Inspection API: queued-but-undelivered notification count
-        /// (spec "Notification backlog").
+        /// ("Notification backlog").
         pub fn backlogLen(self: *Self) u64 {
             self.mutex.lock();
             defer self.mutex.unlock();
