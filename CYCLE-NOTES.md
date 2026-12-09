@@ -3690,3 +3690,43 @@ cache wipe, both suites hit the SIGKILL child in both durability modes:
 **Next-cycle candidates**: unchanged — (a) 1.0 TAG itself (Luke's
 call); (b) refresh the cron prompt's work queue (still stale); plus
 (c) LICENSE file before any publish (audit finding, still open).
+
+## 2026-12-09 (improvement cycle) — fork/clone: the spec's second restore mode (0.8.1)
+
+**What**: A conformance sweep found a real gap: spec "Database copies and
+restores" says two restore modes MUST be distinguished, and only recovery
+restore existed (backupTo + file overwrite, T-29). Fork/clone is now
+`Database.forkTo`: VACUUM INTO snapshot of the LIVE authority, then a
+transactional rewrite of the COPY only — fresh 128-bit database_id in
+meta, every reference-valued property in every payload rebased to it
+(new `codec.rebaseReferences`; references are the only database-qualified
+durable state, every other table stores bare serials, so the payload walk
+is the COMPLETE identity rewrite). Clone keeps serials/editions/derived
+tables/change history; a source-lineage ref fails WrongDatabase in the
+clone; the source commits uninterrupted during the fork. Test pins: new
+identity, rebased refs with serials kept, inverse reads work, source
+untouched (2 customers post-fork). Spec reconciliation note + status row,
+CHANGELOG 0.8.1, version bump. Committed b100ca0.
+
+**Learned**: (1) Adding a member to `codec.Error` ripples into registry
+vtable fn error sets (edgesOf/keyOf/nullEdge) — widen codec's set only
+with intent; reusing CorruptionDetected for a cross-lineage ref in a
+rebase context avoids the ripple correctly. (2) Double-statement
+finalize (manual + defer) segfaults INSIDE sqlite3's mutex code — the
+defer alone is the ownership; "finalize early then keep the defer" is
+always a bug. (3) `out.items` freed via `allocator.free` panics under
+SafeAllocator (items slice != allocation) — return `toOwnedSlice` when
+the caller frees. (4) The rm -rf .zig-cache/o dangling-manifest trap
+reproduced AGAIN (memory said never do it; did it anyway to force a
+rebuild) — full `rm -rf .zig-cache` recovery, fresh build green.
+
+**Verified**: Debug AND ReleaseSafe full suites green (406/406
+ReleaseSafe; the "failed command" lines are the intentional SIGKILL
+durability children), `zig build run` demo unchanged, pushed to origin
+main.
+
+**Next-cycle candidates**: (a) 1.0 TAG itself (Luke's call; conformance
+complete, LICENSE landed, fork/clone closed the last spec MUST gap
+found); (b) refresh the cron prompt's work queue (stale seven cycles);
+(c) fork/clone has no wire face — if a remote consumer ever needs it,
+that is a protocol-v20 decision, not a bug.
