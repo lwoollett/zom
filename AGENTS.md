@@ -1,9 +1,10 @@
 # AGENTS.md — working in this repository
 
 Guidance for coding agents (and humans) making changes to zom.
-The authoritative design document is **`spec.md`** — read the relevant
-section before implementing, and check it after: behaviour must not
-silently diverge from the stated invariants (INV-01…INV-16).
+The hard design rules below (with INV-01…INV-16 references where they
+appear in comments) are the authoritative invariants — behaviour must
+not silently diverge from them. (spec.md was removed at 1.0; history
+preserves it via `git show v1.0.0:spec.md` if ever needed.)
 
 ## Commands
 
@@ -26,8 +27,9 @@ loudly.
 - Tests live in `tests/` (fourteen suites), are registered in
   `tests/all.zig`, and import the module as `zom` exactly like a consumer.
   Codec-internal tests stay in `src/model/codec.zig`; `src/root.zig`'s
-  `test` block keeps `refAllDecls`. Suites are named after spec
-  acceptance IDs (`T-08`, `T-22`, …) or the behaviour under test.
+  `test` block keeps `refAllDecls`. Suites are named after the
+  behaviour under test (historical acceptance IDs `T-08`, `T-22`, …
+  remain in older suite names).
 - Test DBs use the `TestDb` pattern (`std.testing.tmpDir`, event log
   `.off` unless the test is about the event log).
 - The generative reference-model tester (`tests/generative_test.zig`)
@@ -172,6 +174,12 @@ loudly.
 - Deferred thread cleanup must capture dependent pointers BEFORE freeing
   the owner (`const srv = state.server` before `destroy(state)`).
 - Subscriber registries need `unsubscribe`; teardowns must deregister.
+
+## Git workflow (2026-12-09)
+
+- **No direct pushes to `main`.** Work on `dev/<topic>` branches; open a PR to merge.
+- CI (`ci.yml`) runs only on `v*` tags and PRs — ordinary branch pushes run nothing, so local gates are the gate: Debug + ReleaseSafe suites green before every commit.
+- Merge `--no-ff` (or merge the PR); delete merged branches.
 
 ## Definition of done
 
