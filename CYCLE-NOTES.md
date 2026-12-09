@@ -3730,3 +3730,29 @@ complete, LICENSE landed, fork/clone closed the last spec MUST gap
 found); (b) refresh the cron prompt's work queue (stale seven cycles);
 (c) fork/clone has no wire face — if a remote consumer ever needs it,
 that is a protocol-v20 decision, not a bug.
+
+## 2026-12-09 (improvement cycle, #8) — ReleaseFast full-suite re-proof; queue still empty
+
+**What**: Arrived to a clean tree on main (11168b6), no concurrent
+session. Re-checked the cron queue: (a) landed (baf3059,
+verifyChangeBatchExtents), (b) landed (dungeon_wire_test two-client
+move race), (c) landed (logEventWire/readQuestLogWire on v12 seq ops;
+readWireLog remains only for the pager stream, which is the outbox's
+legitimate use), (d) still PARKED by Luke's decision. Per this entry's
+own last-cycle recommendation, the cycle went to a ReleaseFast
+full-suite run instead — the first since the 2026-12-09 audit, and the
+first since dev/ci-releasefast added RF to the CI matrix, so this
+locally proves the new CI leg's workload.
+
+**Verified**: `zig build test -Doptimize=ReleaseFast` exit 0 (log
+/tmp/zom-rf-test.log; the 3 "failed command" lines are the intentional
+SIGKILL durability + fault-injection children; signaled=9 ×2 as
+expected). Working tree untouched by the run; no repo-code changes this
+cycle. Docs-only commit (this entry) on a dev branch per the no-force
+rule.
+
+**Next-cycle candidates**: unchanged — (a) refresh the cron prompt's
+work queue (now eight cycles stale); (b) 1.0 post-release follow-ups
+are Luke's call (parked vector layer, publish logistics); (c) if a
+future cycle still finds nothing, leave the tree alone — empty cycles
+are cheaper than forced commits.
