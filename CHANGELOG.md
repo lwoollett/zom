@@ -47,3 +47,4 @@ All concrete ops at v19 deliver the spec's 13 abstract operations.
 | 0.6.0 | 2026-11-07 | S4 arc: collection properties, compound keys, blessed scalars, in-place sequence ops, JADE converter. |
 | 0.7.0 | 2026-11-09 | Sequence overlays; current semantic version. |
 | 0.8.0 | 2026-12-08 | Conformance-complete at protocol v19: repair flow (v16/v17), trace correlation (v18), wire notifications (v19); acceptance band T-01..T-34 fully referenced, generative tester green (5 seeds, Debug+ReleaseSafe), all bench workloads live. |
+| 0.8.1 | 2026-12-09 | Fork/clone (`Database.forkTo`): the spec's second restore mode — VACUUM INTO copy with a fresh database identity and payload reference rebase (`codec.rebaseReferences`); clone is an independent lineage. Embedded-surface API only; no protocol change. |
