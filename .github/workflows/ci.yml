@@ -10,7 +10,7 @@ jobs:
     strategy:
       matrix:
         os: [ubuntu-latest, macos-latest]
-        mode: [Debug, ReleaseSafe]
+        mode: [Debug, ReleaseSafe, ReleaseFast]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
