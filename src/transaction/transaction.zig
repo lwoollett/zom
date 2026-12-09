@@ -24,27 +24,40 @@ const iterators = @import("iterators.zig");
 const staging = @import("staging.zig");
 const commit_mod = @import("commit.zig");
 
+/// Transaction mode: `read_only` or `read_write`.
 pub const Mode = types.Mode;
 /// types.Error carries every transaction-layer failure; InvalidArgument
 /// (argument-validation failures, e.g. createDictRaw's key-kind range
 /// check) lives there alongside ClassMismatch, which stays reserved for
 /// stored-vs-declared class disagreement.
 pub const Error = types.Error;
+/// Exhaustive serialization-conflict taxonomy.
 pub const ConflictKind = types.ConflictKind;
+/// Serialization-conflict value returned by `commit`.
 pub const Conflict = types.Conflict;
+/// One property assignment inside a `Conflict` report.
 pub const AssignedProp = types.AssignedProp;
+/// Serial assigned by a raw (class-id) create.
 pub const RawCreateResult = types.RawCreateResult;
+/// Success info: commit sequence + assigned ids.
 pub const Committed = types.Committed;
+/// `commit` outcome: committed info or a conflict value.
 pub const CommitResult = types.CommitResult;
+/// Client idempotency key: same key replays the stored outcome.
 pub const RequestKey = types.RequestKey;
 const StagedObject = types.StagedObject;
+/// Create-time flag: object becomes frozen (immutable).
 pub const flag_immutable = types.flag_immutable;
 const Mutation = types.Mutation;
 const RootWrite = types.RootWrite;
 const StagedEvent = types.StagedEvent;
+/// Iterator over a persistent set.
 pub const SetIterator = iterators.SetIterator;
+/// One key/member pair from a `DictIterator`.
 pub const DictEntry = iterators.DictEntry;
+/// Iterator over a persistent dictionary.
 pub const DictIterator = iterators.DictIterator;
+/// Iterator over a persistent sequence.
 pub const SeqIterator = iterators.SeqIterator;
 const Resolved = staging.Resolved;
 const requireMutable = staging.requireMutable;
@@ -199,6 +212,7 @@ pub const Transaction = struct {
         return beginInternal(db, mode);
     }
 
+/// Begin a transaction on a session (overlay: read-your-writes).
     pub fn begin(session: *database.Session, mode: Mode) !Transaction {
         const db = session.db;
         return beginInternal(db, mode);
@@ -756,6 +770,7 @@ pub const Transaction = struct {
         return meta;
     }
 
+/// Create a persistent set of `T`.
     pub fn createSet(self: *Transaction, comptime T: type) Error!coll.SetRef(T) {
         try self.requireActive();
         try self.requireWrite();
@@ -776,6 +791,7 @@ pub const Transaction = struct {
         return coll.SetRef(T).fromOid(.{ .database_id = self.db.db_id, .serial = serial });
     }
 
+/// Create a persistent dictionary `K -> Ref(T)`.
     pub fn createDict(self: *Transaction, comptime T: type, comptime K: type) Error!coll.DictRef(T, K) {
         return self.createDictUnique(T, K, true);
     }
@@ -822,6 +838,7 @@ pub const Transaction = struct {
         try self.deleted_collections.put(self.arena(), serial, {});
     }
 
+/// Add a member to a set (idempotent).
     pub fn setAdd(self: *Transaction, set_handle: anytype, member: anytype) Error!void {
         try self.requireActive();
         try self.requireWrite();
@@ -835,6 +852,7 @@ pub const Transaction = struct {
         try d.ops.append(self.arena(), .{ .add = .{ .key = "", .member = member.oid.serial } });
     }
 
+/// Remove a member from a set.
     pub fn setRemove(self: *Transaction, set_handle: anytype, member: anytype) Error!void {
         try self.requireActive();
         try self.requireWrite();
@@ -848,6 +866,7 @@ pub const Transaction = struct {
         try d.ops.append(self.arena(), .{ .remove = .{ .key = "", .member = member.oid.serial } });
     }
 
+/// Set membership test.
     pub fn setContains(self: *Transaction, set_handle: anytype, member: anytype) Error!bool {
         try self.requireActive();
         const serial = set_handle.oid.serial;
@@ -938,12 +957,14 @@ pub const Transaction = struct {
         return .{ .db_id = self.db.db_id, .members = members.items, .i = 0 };
     }
 
+/// Number of members in a set.
     pub fn setCount(self: *Transaction, set_handle: anytype) Error!u64 {
         var it = try self.setIter(set_handle);
         _ = &it;
         return it.members.len;
     }
 
+/// Insert-only dictionary put (existing key = conflict value).
     pub fn dictPut(self: *Transaction, dict_handle: anytype, key: anytype, member: anytype) Error!void {
         try self.requireActive();
         try self.requireWrite();
@@ -972,6 +993,7 @@ pub const Transaction = struct {
         try d.ops.append(self.arena(), .{ .add = .{ .key = kb, .member = member.oid.serial } });
     }
 
+/// Remove a key from a dictionary.
     pub fn dictRemove(self: *Transaction, dict_handle: anytype, key: anytype) Error!void {
         try self.requireActive();
         try self.requireWrite();
@@ -985,6 +1007,7 @@ pub const Transaction = struct {
         try d.ops.append(self.arena(), .{ .remove = .{ .key = kb, .member = null } });
     }
 
+/// Look up a key; null when absent.
     pub fn dictGet(self: *Transaction, dict_handle: anytype, key: anytype) Error!?ids.Ref(@TypeOf(dict_handle).zom_element) {
         try self.requireActive();
         const H = @TypeOf(dict_handle);
@@ -1102,6 +1125,7 @@ pub const Transaction = struct {
         return .{ .entries = entries, .i = 0 };
     }
 
+/// Number of entries in a dictionary.
     pub fn dictCount(self: *Transaction, dict_handle: anytype) Error!u64 {
         var it = try self.dictIter(dict_handle);
         _ = &it;
@@ -1145,12 +1169,14 @@ pub const Transaction = struct {
         return .{ .db_id = self.db.db_id, .members = members.items, .i = 0 };
     }
 
+/// Count edges of a declared inverse relationship.
     pub fn inverseCount(self: *Transaction, target_ref: anytype, comptime Source: type, comptime field_sel: anytype) Error!u64 {
         var it = try self.inverseOf(target_ref, Source, field_sel);
         _ = &it;
         return it.members.len;
     }
 
+/// Test an inverse-relationship edge.
     pub fn inverseContains(self: *Transaction, target_ref: anytype, member: anytype, comptime Source: type, comptime field_sel: anytype) Error!bool {
         var it = try self.inverseOf(target_ref, Source, field_sel);
         _ = &it;
@@ -1520,6 +1546,7 @@ pub const Transaction = struct {
         return self.created.contains(member) or self.updated.contains(member) or self.deleted.contains(member);
     }
 
+/// Iterate a member-key dictionary derived from relationship edges.
     pub fn mkIter(
         self: *Transaction,
         owner_ref: anytype,
@@ -1545,6 +1572,7 @@ pub const Transaction = struct {
         return .{ .entries = entries, .i = 0 };
     }
 
+/// Look up an edge-derived member-key dictionary entry.
     pub fn mkGet(
         self: *Transaction,
         owner_ref: anytype,
@@ -1584,12 +1612,14 @@ pub const Transaction = struct {
         return null;
     }
 
+/// Count entries in an edge-derived member-key dictionary.
     pub fn mkCount(self: *Transaction, owner_ref: anytype, comptime Source: type, comptime rel_sel: anytype) Error!u64 {
         var it = try self.mkIter(owner_ref, Source, rel_sel);
         _ = &it;
         return it.entries.len;
     }
 
+/// Test membership in an edge-derived member-key dictionary.
     pub fn mkContains(
         self: *Transaction,
         owner_ref: anytype,
@@ -1717,6 +1747,7 @@ pub const Transaction = struct {
         });
     }
 
+/// A named root: serial + class id.
     pub const RootRecord = struct { serial: u64, class_id: u64 };
 
     /// Untyped root lookup (remote authority): returns the stored record.
@@ -1752,6 +1783,7 @@ pub const Transaction = struct {
         try self.stageRootWrite(name, .{ .member = serial, .class_id = class_id });
     }
 
+/// Bind a name to an object (durably, at commit).
     pub fn setRoot(self: *Transaction, name: []const u8, ref: anytype) Error!void {
         try self.requireActive();
         try self.requireWrite();
@@ -1761,6 +1793,7 @@ pub const Transaction = struct {
         try self.stageRootWrite(name, .{ .member = ref.oid.serial, .class_id = def.class_id });
     }
 
+/// Unbind a named root.
     pub fn removeRoot(self: *Transaction, name: []const u8) Error!void {
         try self.requireActive();
         try self.requireWrite();
@@ -1801,6 +1834,7 @@ pub const Transaction = struct {
     // so the same sequential semantics, repair invariant, and revision
     // dependency model apply.
 
+/// Create a persistent sequence of `T`.
     pub fn createSeq(self: *Transaction, comptime T: type) Error!coll.SeqRef(T) {
         try self.requireActive();
         try self.requireWrite();
@@ -2045,6 +2079,7 @@ pub const Transaction = struct {
         std.mem.swap(u64, &entries.items[ia.?].member, &entries.items[ib.?].member);
     }
 
+/// Element at `position` (null when out of range).
     pub fn seqGet(self: *Transaction, seq: anytype, position: u64) Error!?ids.Ref(@TypeOf(seq).zom_element) {
         const result = try self.seqGetRaw(seq.oid.serial, position);
         switch (result) {
@@ -2074,6 +2109,7 @@ pub const Transaction = struct {
         return .absent;
     }
 
+/// Iterator over the sequence.
     pub fn seqIter(self: *Transaction, seq: anytype) Error!SeqIterator(@TypeOf(seq).zom_element) {
         try self.requireActive();
         try self.chargeIterator();
@@ -2092,6 +2128,7 @@ pub const Transaction = struct {
         return .{ .db_id = self.db.db_id, .entries = out, .i = 0 };
     }
 
+/// Number of elements in the sequence.
     pub fn seqCount(self: *Transaction, seq: anytype) Error!u64 {
         try self.requireActive();
         _ = try self.checkCollection(.sequence, seq.oid.serial);
@@ -2104,6 +2141,7 @@ pub const Transaction = struct {
     // protocol has no compile-time types, so it drives the same machinery
     // (read set, planner, edges, editions) through raw payloads.
 
+/// Raw (class-id-addressed) object view.
     pub const RawObject = struct {
         class_id: u64,
         layout_version: u32,
@@ -2111,6 +2149,7 @@ pub const Transaction = struct {
         payload: []const u8,
     };
 
+/// Create an object from an encoded payload by class id (wire face).
     pub fn createRaw(self: *Transaction, class_id: u64, layout_version: u32, payload: []const u8) Error!RawCreateResult {
         try self.requireActive();
         try self.requireWrite();
@@ -2221,6 +2260,7 @@ pub const Transaction = struct {
         return .{ .payload = buf, .assigned = assigned.items };
     }
 
+/// Read an object as a raw payload.
     pub fn readRaw(self: *Transaction, serial: u64) Error!RawObject {
         try self.requireActive();
         if (serial >= ids.shared_serial_base) return error.LifetimeViolation;
@@ -2233,6 +2273,7 @@ pub const Transaction = struct {
         };
     }
 
+/// Overwrite an object payload by serial.
     pub fn updateRaw(self: *Transaction, serial: u64, class_id: u64, layout_version: u32, payload: []const u8) Error!void {
         try self.requireActive();
         try self.requireWrite();
@@ -2275,6 +2316,7 @@ pub const Transaction = struct {
         try self.updated.put(a, serial, staged);
     }
 
+/// Delete an object by serial (raw face).
     pub fn deleteBySerial(self: *Transaction, serial: u64) Error!void {
         try self.requireActive();
         try self.requireWrite();
@@ -2447,6 +2489,7 @@ pub const Transaction = struct {
         return out.items;
     }
 
+/// Runtime-typed value for descriptor-backed dynamic properties.
     pub const DynamicValue = union(enum) {
         boolean: bool,
         int: i64,
@@ -2678,6 +2721,7 @@ pub const Transaction = struct {
         return try alloc.dupe(u64, out.items);
     }
 
+/// Create a set by element class id (wire face).
     pub fn createSetRaw(self: *Transaction, element_class_id: u64) Error!u64 {
         try self.requireActive();
         try self.requireWrite();
@@ -2716,6 +2760,7 @@ pub const Transaction = struct {
         return serial;
     }
 
+/// Create a dictionary by element class id + key kind (wire face).
     pub fn createDictRaw(self: *Transaction, element_class_id: u64, key_kind: u8, unique: bool) Error!u64 {
         try self.requireActive();
         try self.requireWrite();
@@ -2797,10 +2842,12 @@ pub const Transaction = struct {
         entries.clearRetainingCapacity();
     }
 
+/// Delete a collection by serial (wire face).
     pub fn deleteCollectionRaw(self: *Transaction, coll_serial: u64) Error!void {
         return self.deleteCollection(.{ .oid = .{ .database_id = self.db.db_id, .serial = coll_serial } });
     }
 
+/// Add a member serial to a set (wire face).
     pub fn setAddRaw(self: *Transaction, coll_serial: u64, member: u64) Error!void {
         try self.requireActive();
         try self.requireWrite();
@@ -2810,6 +2857,7 @@ pub const Transaction = struct {
         try d.ops.append(self.arena(), .{ .add = .{ .key = "", .member = member } });
     }
 
+/// Remove a member serial from a set (wire face).
     pub fn setRemoveRaw(self: *Transaction, coll_serial: u64, member: u64) Error!void {
         try self.requireActive();
         try self.requireWrite();
@@ -2819,6 +2867,7 @@ pub const Transaction = struct {
         try d.ops.append(self.arena(), .{ .remove = .{ .key = "", .member = member } });
     }
 
+/// Set membership by serials (wire face).
     pub fn setContainsRaw(self: *Transaction, coll_serial: u64, member: u64) Error!bool {
         try self.requireActive();
         _ = try self.checkCollection(.set, coll_serial);
@@ -2840,6 +2889,7 @@ pub const Transaction = struct {
         return result;
     }
 
+/// All member serials of a set (wire face).
     pub fn setMembersRaw(self: *Transaction, coll_serial: u64, alloc: std.mem.Allocator) Error![]u64 {
         try self.requireActive();
         try self.chargeIterator();
@@ -2885,6 +2935,7 @@ pub const Transaction = struct {
         return alloc.dupe(u64, members.items) catch return error.OutOfMemory;
     }
 
+/// Dictionary put with an encoded key (wire face).
     pub fn dictPutRaw(self: *Transaction, coll_serial: u64, key: []const u8, member: u64) Error!void {
         try self.requireActive();
         try self.requireWrite();
@@ -2912,6 +2963,7 @@ pub const Transaction = struct {
         try d.ops.append(self.arena(), .{ .add = .{ .key = kb, .member = member } });
     }
 
+/// Dictionary remove with an encoded key (wire face).
     pub fn dictRemoveRaw(self: *Transaction, coll_serial: u64, key: []const u8) Error!void {
         try self.requireActive();
         try self.requireWrite();
@@ -2923,6 +2975,7 @@ pub const Transaction = struct {
         try d.ops.append(self.arena(), .{ .remove = .{ .key = kb, .member = null } });
     }
 
+/// Dictionary lookup with an encoded key (wire face).
     pub fn dictGetRaw(self: *Transaction, coll_serial: u64, key: []const u8) Error!?u64 {
         try self.requireActive();
         // Argument validation, not corruption: reject the oversized key
@@ -2954,6 +3007,7 @@ pub const Transaction = struct {
         return result;
     }
 
+/// Encoded-key dictionary entry.
     pub const RawEntry = struct { key: []const u8, member: u64 };
 
     /// Iterate one dictionary as canonical key bytes + member serials,
@@ -3033,6 +3087,7 @@ pub const Transaction = struct {
         return alloc.dupe(u64, members.items) catch return error.OutOfMemory;
     }
 
+/// Encoded-key entry from an edge-derived dictionary.
     pub const RawMkEntry = struct { key: []const u8, member: u64 };
 
     /// Member-key dictionary iteration by relationship id: entries are
@@ -3079,6 +3134,7 @@ pub const Transaction = struct {
         return entries.len;
     }
 
+/// Iterate an edge-derived dictionary by rel id (wire face).
     pub fn mkIterRaw(self: *Transaction, owner: u64, rel_id: u32, alloc: std.mem.Allocator) Error![]RawMkEntry {
         try self.requireActive();
         try self.chargeIterator();
@@ -3159,6 +3215,7 @@ pub const Transaction = struct {
         return r;
     }
 
+/// One prepared statement re-bound per serial: stream all of `T` (edition deps conflict like `tx.get`).
     pub fn streamInstances(self: *Transaction, comptime T: type) Error!PayloadStream {
         return self.streamInstancesFiltered(T, .{});
     }
@@ -3172,6 +3229,7 @@ pub const Transaction = struct {
         after_serial: u64 = 0,
     };
 
+/// `streamInstances` with budget/edition filters (staged deletes excluded).
     pub fn streamInstancesFiltered(self: *Transaction, comptime T: type, options: StreamOptions) Error!PayloadStream {
         try self.requireActive();
         const def = comptime schema.classDefOf(T);
@@ -3213,6 +3271,7 @@ pub const Transaction = struct {
         return tracked.*;
     }
 
+/// The stream handle: next() yields per-row entries.
     pub const PayloadStream = struct {
         tx: *Transaction,
         serials: []const u64,
@@ -3227,6 +3286,7 @@ pub const Transaction = struct {
         /// tracker regardless.
         slot_ptr: ?*?*PayloadStream,
 
+/// One streamed row: serial + edition + payload.
         pub const Entry = struct {
             serial: u64,
             /// Transaction-arena bytes; valid until the transaction ends.

@@ -20,6 +20,7 @@ const le64 = schema_mod.le64;
 
 const build_options = @import("zom_build_options");
 
+/// Database-surface error set (open, storage, schema, limits).
 pub const Error = error{
     SqliteVersionMismatch,
     FormatVersionMismatch,
@@ -59,6 +60,7 @@ const SERIAL_RESERVE: u64 = 1024;
 /// histogram automatically.
 pub const conflict_kind_count = @typeInfo(transaction_mod.ConflictKind).@"enum".field_names.len;
 
+/// On-disk format version written to meta at create time.
 pub const format_version: u64 = 1;
 
 /// Where structured database events are logged (spec.md "Trace
@@ -177,6 +179,7 @@ pub const Durability = enum {
     normal,
 };
 
+/// Options for `Database.open` (limits, event log, fault points).
 pub const OpenOptions = struct {
     event_log: EventLogChoice = .default,
     limits: Limits = .{},
@@ -275,6 +278,7 @@ pub const Database = struct {
         return true;
     }
 
+/// Open (or create) a database at `path`; registers schema, runs recovery.
     pub fn open(allocator: std.mem.Allocator, path: [:0]const u8, options: OpenOptions) Error!*Database {
         // INV: pin a supported backend version; a vendor bump cannot pass
         // silently because build.zig injects the expected string.
@@ -363,6 +367,7 @@ pub const Database = struct {
         return stmt;
     }
 
+/// Flush and close all connections; idempotent.
     pub fn close(self: *Database) void {
         if (self.closed) return;
         self.closed = true;
@@ -725,6 +730,7 @@ pub const Database = struct {
         return try self.createSharedTransient(T, init);
     }
 
+/// Read one field of a node-shared transient by ref + field selector.
     pub fn getSharedTransient(self: *Database, ref: anytype, comptime field_sel: anytype) Error!@FieldType(
         @TypeOf(ref).zom_transient_target,
         schema.fieldName(field_sel),
@@ -738,6 +744,7 @@ pub const Database = struct {
         return @field(value, field_name);
     }
 
+/// Write one field of a node-shared transient (visibility: immediate, non-transactional).
     pub fn setSharedTransient(self: *Database, ref: anytype, comptime field_sel: anytype, value: anytype) Error!void {
         const T = @TypeOf(ref).zom_transient_target;
         const field_name = comptime schema.fieldName(field_sel);
@@ -810,6 +817,7 @@ pub const Database = struct {
         migration_shadow_rows: u64,
     };
 
+/// Introspection snapshot (counts, extents, registry state).
     pub fn inspect(self: *Database) Error!Inspection {
         self.mutex.lock();
         defer self.mutex.unlock();
@@ -886,7 +894,9 @@ pub const Database = struct {
         return @intCast(@max(stmt.columnInt(0), 0));
     }
 
+/// One migration step (offline DDL or online-prepared rewrite).
     pub const MigrationStep = migration_mod.MigrationStep;
+/// Ordered plan taking the schema to a target layout version.
     pub const MigrationPlan = migration_mod.MigrationPlan;
 
     /// Offline schema migration; see migration.zig (logic) and spec.md
@@ -905,6 +915,7 @@ pub const Database = struct {
         return migration_mod.migrationActivate(self, plan);
     }
 
+/// Change-notification batch (stream consumer face).
     pub const ChangeBatch = struct {
         sequence: u64,
         incarnation: u64,
@@ -957,6 +968,7 @@ pub const Database = struct {
         return out;
     }
 
+/// One change-stream outbox record (ordered, durable).
     pub const OutboxEvent = struct {
         position: u64,
         commit_sequence: u64,
