@@ -577,3 +577,7 @@ examples/       auction-house (remote/durability), jukebox (collections), museum
 The semantic version lives in `src/root.zig` (`zom.version`); wire
 compatibility is gated separately by `zom.protocol.protocol_version` —
 the per-version history is indexed in [CHANGELOG.md](CHANGELOG.md).
+
+## License
+
+[BSD 3-Clause](LICENSE) — copyright Luke Woollett.
