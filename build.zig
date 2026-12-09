@@ -223,9 +223,13 @@ pub fn build(b: *std.Build) void {
     });
     const kill_writer_exe = b.addExecutable(.{ .name = "zom-kill-writer", .root_module = kill_writer_mod });
     b.installArtifact(kill_writer_exe);
-    // The test binary runs with the build root as CWD, and install puts
-    // the writer in zig-out/bin — a relative dir is stable.
-    const kill_writer_bin_dir = "zig-out/bin";
+    // The test binary runs with the build root as CWD; hand the test an
+    // ABSOLUTE install dir (b.root + zig-out/bin) so the child execve
+    // survives any CWD drift inside the runner, and cannot silently
+    // exec a binary relative to wherever the test process happens to
+    // run (CYCLE-NOTES durability-kill follow-up). The run step still
+    // depends on the install step, so zig-out/bin exists before the
+    // test forks.
     const durability_kill_test_mod = b.createModule(.{
         .root_source_file = b.path("tests/durability_kill_test.zig"),
         .target = target,
@@ -234,7 +238,10 @@ pub fn build(b: *std.Build) void {
     });
     const durability_kill_tests = b.addTest(.{ .root_module = durability_kill_test_mod });
     const run_durability_kill_tests = b.addRunArtifact(durability_kill_tests);
-        run_durability_kill_tests.setEnvironmentVariable("ZOM_KILL_WRITER", kill_writer_bin_dir);
+        run_durability_kill_tests.setEnvironmentVariable(
+        "ZOM_KILL_WRITER",
+        b.fmt("{s}/zig-out/bin", .{b.root.root_dir.path orelse "."}),
+    );
     // The test needs the writer INSTALLED before it runs.
     run_durability_kill_tests.step.dependOn(b.getInstallStep());
 
