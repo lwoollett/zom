@@ -1,7 +1,7 @@
 # Managed Object Runtime Specification
 
-**Document version:** 0.2
-**Status:** Proposed engineering specification (reconciled with the shipped implementation — see "Implementation status" below)  
+**Document version:** 1.0 (matches `zom.version` 1.0.0; protocol v19)
+**Status:** Implemented specification — the Implementation-status table is the source of truth for what shipped  
 **Implementation language:** Zig  
 **Working name:** Managed Object Runtime — MOR  
 **Primary inspiration:** JADE’s integrated object-management model  
@@ -150,12 +150,12 @@ Remote application nodes MUST therefore communicate with the MOR authority, not 
 | Transactions and recovery | Required | | | |
 | Object editions | Required | | | |
 | Basic persistent sets/dictionaries | Required | | | |
-| Automatic inverses | | Required | | |
-| Automatic member-key maintenance | | Required | | |
-| Ownership and cascading deletion | | Required | | |
-| Deferred collection persistence | | Required | | |
-| Shared transients | | Required | | |
-| Metadata inspection and certification | | Required | | |
+| Automatic inverses | Delivered | Required | declared relationships maintain inverses automatically (`RelationshipDesc`) | |
+| Automatic member-key maintenance | Delivered | Required | member-key dictionaries maintained from relationship edges (`mk` ops) | |
+| Ownership and cascading deletion | Delivered | Required | restrict / nullify / cascade policies with ownership-cycle rejection | |
+| Deferred collection persistence | Decided against | Required | intentional non-goal: digest rule 1 forbids coalescing, so every collection op is a durable mutation (AGENTS.md "No coalescing") | |
+| Shared transients | Delivered | Required | node-shared transients with get/set field access (`getSharedTransient`) | |
+| Metadata inspection and certification | Delivered | Required | `inspect()` introspection + logical certifier (`certify`) | |
 | Offline schema migration | | Required | | |
 | Remote object access | | | Required | |
 | Node caches and invalidation | | | Required | |
