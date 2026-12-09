@@ -3655,3 +3655,38 @@ aarch64-linux-gnu), examples build, git fsck, vendored-sqlite pin
 
 Verified: Debug 405/405, ReleaseSafe 405/405, ReleaseFast 296/296
 (3x consecutive clean), both targets compile clean.
+
+## 2026-12-09 (later cycle) — durability-kill child exec takes an absolute path
+
+**What**: the CYCLE-NOTES follow-up from the audit run: `ZOM_KILL_WRITER`
+was a RELATIVE dir (`zig-out/bin`), so the child execve raced whatever
+CWD the test runner handed the fork. build.zig now passes
+`b.fmt("{s}/zig-out/bin", .{b.root.root_dir.path orelse "."})` — an
+absolute path derived at configure time from the build root. The run
+step still depends on the install step, so the binary exists before the
+test forks (verified in the test's own debug print:
+`exec: /home/luke/repos/zom/zig-out/bin/zom-kill-writer`).
+
+**Zig 0.17 API trap (cost the cycle ~30 min)**: there is NO
+configure-time `LazyPath.getPath()` anymore — generated paths resolve
+only in the make phase, and `Run.setEnvironmentVariable` takes a plain
+configure-time string. `getEmittedBinDirectory()` therefore CANNOT feed
+an env var (compile error: no `getPath` on `LazyPath`). The correct
+configure-time absolute root is `b.root.root_dir.path` (b.root is a
+`Cache.Path`); the emitted-dir idea is right in spirit but impossible
+in this API generation — absolute install dir is the supported shape.
+
+**Learned**: deleting `.zig-cache/o` while `h/` manifests survive
+reproduces the manifest-refers-to-missing-o/ poisoning (all suites fail
+with `unable to load options.zig: FileNotFound`) — same root cause the
+2026-12-08 prune entry documented. `rm -rf .zig-cache` (whole dir)
+recovered cleanly; fresh full Debug rebuild passed 405/405.
+
+**Verified**: Debug 405/405 AND ReleaseSafe 405/405 (full rebuild after
+cache wipe, both suites hit the SIGKILL child in both durability modes:
+`signaled=9` twice per suite), `zig build run` demo green, committed as
+3ff6047 and pushed.
+
+**Next-cycle candidates**: unchanged — (a) 1.0 TAG itself (Luke's
+call); (b) refresh the cron prompt's work queue (still stale); plus
+(c) LICENSE file before any publish (audit finding, still open).
