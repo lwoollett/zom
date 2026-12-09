@@ -3,7 +3,7 @@
 //! Plans and applies server-derived repairs against a running zom
 //! authority WITHOUT writing Zig: the client sends only the backup
 //! decision (waiver bit); the plan is always regenerated server-side
-//! from the authority's own certifier pass (spec "Security model":
+//! from the authority's own certifier pass ("Security model":
 //! a client-supplied action list is never accepted).
 //!
 //! The server must have its remote-repair gate open

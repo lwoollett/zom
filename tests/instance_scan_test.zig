@@ -1,4 +1,4 @@
-//! Class-extent scans (spec.md "Read set": enumerate class): `allInstances`
+//! Class-extent scans ("Read set": enumerate class): `allInstances`
 //! enumerates every live instance of a class — including registered-subclass
 //! instances — without a member-key dictionary or collection, guarded by
 //! per-class extent version tokens (`instance_conflict` on concurrent

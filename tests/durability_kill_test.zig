@@ -1,4 +1,4 @@
-//! Real SIGKILL durability test (spec "Durability configuration" +
+//! Real SIGKILL durability test ("Durability configuration" +
 //! INV-06). A child process (`zom-kill-writer`, registered in
 //! build.zig) commits rows one-per-transaction and is SIGKILLed
 //! mid-loop; the parent reopens the database and asserts:

@@ -1,6 +1,6 @@
 //! Schema migration: offline `migrateSchema` (one atomic storage
 //! transaction) and online preparation (`migrationShadowStep` then
-//! `migrationActivate`) — spec.md "Schema evolution". Database keeps
+//! `migrationActivate`) — "Schema evolution". Database keeps
 //! thin delegating methods; the logic lives here.
 
 const std = @import("std");
@@ -12,7 +12,7 @@ const le64 = schema_mod.le64;
 const metaU64 = schema_mod.metaU64;
 const putMetaRaw = schema_mod.putMetaRaw;
 
-/// Offline schema migration (spec "Schema evolution — P1"). Single
+/// Offline schema migration ("Schema evolution — P1"). Single
 /// atomic storage transaction: intent, record transforms, and epoch
 /// activation commit together, so a crash leaves either the old or the
 /// new coherent schema (T-27). The database must have no open
@@ -88,7 +88,7 @@ pub fn migrateSchema(db: *Database, plan: MigrationPlan) Error!void {
     db.event_log.log("migration_done", "epoch={d}", .{plan.new_epoch});
 }
 
-/// Online migration preparation (spec "P3: online preparation").
+/// Online migration preparation ("P3: online preparation").
 ///
 /// Phase 1 — `migrationShadowStep`: while normal transactions run,
 /// transform objects into `migration_shadow` in small write

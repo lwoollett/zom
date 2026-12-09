@@ -1,4 +1,4 @@
-//! Remote auto-increment tests (spec.md "Auto-increment properties",
+//! Remote auto-increment tests ("Auto-increment properties",
 //! acceptance T-32 remote half): server-side assignment surfaced through
 //! the protocol-v2 `create_object` response (read-your-writes without a
 //! follow-up read), embedded↔remote counter parity on one database, and

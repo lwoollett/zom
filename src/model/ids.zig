@@ -1,5 +1,5 @@
 //! Object identity: database-qualified persistent identifiers and typed
-//! references (spec.md "Object identity").
+//! references ("Object identity").
 //!
 //! Invariants honored here: INV-01 (identity never depends on a memory
 //! address) and INV-02 (allocated identities are never reassigned).
@@ -52,7 +52,7 @@ pub fn Ref(comptime T: type) type {
             return .{ .oid = oid };
         }
 
-        /// Compile-time checked upcast to a parent class ref (spec.md
+        /// Compile-time checked upcast to a parent class ref
         /// "Inheritance", single inheritance): zero-cost — the hierarchy
         /// is proven at compile time; runtime checks still apply on
         /// resolution. The mirror of `Transaction.cast` (runtime-checked

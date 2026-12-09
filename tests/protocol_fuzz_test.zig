@@ -1,4 +1,4 @@
-//! Protocol hardening tests (spec.md "Failure and recovery — Corrupt record
+//! Protocol hardening tests ("Failure and recovery — Corrupt record
 //! is encountered: structured corruption error; do not fabricate default
 //! data"). The wire decoders must consume arbitrary and adversarial byte
 //! sequences and return ProtocolMismatch / CorruptionDetected — never
@@ -111,7 +111,7 @@ test "protocol: random bytes never crash the decoders" {
 
 test "protocol: auto-id error codes round trip" {
     // The dedicated categories must survive the wire in both directions
-    // (spec "Auto-increment properties") — never folded into
+    // ("Auto-increment properties") — never folded into
     // storage_error.
     const pairs = .{
         .{ error.AutoIdScopeRequired, protocol.ErrorCode.auto_id_scope_required },

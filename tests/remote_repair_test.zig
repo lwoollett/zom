@@ -1,4 +1,4 @@
-//! Repair-mode REMOTE face (protocol v16; spec.md "Repairs"). The
+//! Repair-mode REMOTE face (protocol v16; "Repairs"). The
 //! operator flow (`planRepairs`/`applyRepairs`) crosses the wire:
 //!
 //! - the remote-repair GATE: both ops refuse permission_denied while

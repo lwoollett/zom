@@ -2,7 +2,7 @@
 //! durable storage transaction that applies staged writes (objects,
 //! relationship edges, derived indexes, collection deltas, roots), the
 //! idempotent-outcome bookkeeping, the change batch, and the request
-//! digest (spec.md "Commit protocol").
+//! digest ("Commit protocol").
 //!!
 //! Free functions over `*Transaction`, invoked from Transaction.commit.
 //! Conflict paths return values and ROLLBACK explicitly (INV-06).
@@ -130,7 +130,7 @@ pub fn commitWrite(tx: *Transaction) Error!CommitResult {
     }
 
     // Finalise the transaction-local relationship plan: expand cascade
-    // deletions and nullifications (spec commit step 2). Runs on the
+    // deletions and nullifications (commit step 2). Runs on the
     // fresh writer snapshot via the writer connection so policy
     // decisions see authoritative committed edges.
     try planDeletions(
@@ -169,7 +169,7 @@ pub fn commitWrite(tx: *Transaction) Error!CommitResult {
         tx.collection_deltas.count(), tx.root_writes.items.len,
     });
 
-    // Maintain the class-extent version tokens (spec "Read set":
+    // Maintain the class-extent version tokens ("Read set":
     // enumerate class): bump before the apply phase so deleted objects'
     // rows are still readable for their class ids. Same-token discipline
     // as the edge versions below (value = new commit sequence).
@@ -220,7 +220,7 @@ pub fn commitWrite(tx: *Transaction) Error!CommitResult {
     }
 
     // Durable ordered change batch: published (made visible to change
-    // readers) only by this commit (spec "Change stream").
+    // readers) only by this commit ("Change stream").
     {
         try writeChangeBatch(tx, db.writer, new_seq);
     }

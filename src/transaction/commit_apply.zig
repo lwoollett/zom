@@ -2,7 +2,7 @@
 //! durable storage transaction that applies staged writes (objects,
 //! relationship edges, derived indexes, collection deltas, roots), the
 //! idempotent-outcome bookkeeping, the change batch, and the request
-//! digest (spec.md "Commit protocol").
+//! digest ("Commit protocol").
 //!!
 //! Free functions over `*Transaction`, invoked from Transaction.commit.
 //! Conflict paths return values and ROLLBACK explicitly (INV-06).
@@ -297,7 +297,7 @@ pub fn propagateMemberDeletes(tx: *Transaction, conn: sqlite.Conn, new_seq: u64)
     }
 }
 
-/// Finalise the relationship plan for staged deletions (spec commit
+/// Finalise the relationship plan for staged deletions (commit
 /// steps 2-3): expand ownership cascades (bounded), nullify incoming
 /// optional references, and reject restricted deletions. Runs inside
 /// the write transaction using the writer connection, so committed-edge
@@ -875,7 +875,7 @@ pub fn writeChangeBatch(tx: *Transaction, conn: sqlite.Conn, new_seq: u64) Error
         std.mem.writeInt(u64, &b8, e.key_ptr.*, .little);
         try collections.appendSlice(a, &b8);
     }
-    // changed_extent_ids (spec "Distributed coherency — Change stream"):
+    // changed_extent_ids ("Distributed coherency — Change stream"):
     // the class ids whose extent version tokens this commit bumped,
     // recorded with the batch so change-stream consumers see
     // membership-changing commits without re-deriving class ids from
@@ -925,7 +925,7 @@ pub fn enqueueNotifications(tx: *Transaction, commit_seq: u64) void {
     if (tx.root_writes.items.len > 0) {
         q.enqueue(.{ .kind = .roots_changed, .commit_sequence = commit_seq });
     }
-    // Named application topics (spec "Subscription targets"): each durable
+    // Named application topics ("Subscription targets"): each durable
     // outbox event also fires a best-effort topic_event wake-up. The
     // durable record is the outbox row; this notification is a hint only,
     // so duplicate/reordered delivery and OOM-degraded empty topics are

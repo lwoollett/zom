@@ -1,4 +1,4 @@
-//! Repair mode (spec.md "Repairs" MUST-list): explicit authority, plan
+//! Repair mode ("Repairs" MUST-list): explicit authority, plan
 //! production, authoritative-vs-derived split, backup-or-waiver,
 //! transactional apply, audit entries, and re-run checks.
 //!

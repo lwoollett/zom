@@ -1,5 +1,5 @@
 //! Snapshot transactions with serializable optimistic validation
-//! (spec.md "Transaction semantics" and "Commit protocol").
+//! ("Transaction semantics" and "Commit protocol").
 //!
 //! Core semantics:
 //!   - reads come from a private snapshot (own SQLite read connection
@@ -94,7 +94,7 @@ pub const Transaction = struct {
 
     request_key: ?RequestKey = null,
 
-    // Resource limits (spec.md "Resource controls"), copied at begin.
+    // Resource limits ("Resource controls"), copied at begin.
     limits: database.Limits = .{},
     begin_ms: i64 = 0,
     /// Server-execution bracket (dispatch's `execute_method`): the
@@ -138,11 +138,11 @@ pub const Transaction = struct {
     root_writes: std.ArrayList(RootWrite) = .empty,
 
     // Derived inverse reads depend on per-target reference-edge versions
-    // (spec "dependency_versions"): serial -> expected version, 0 = none.
+    // ("dependency_versions"): serial -> expected version, 0 = none.
     edge_read_set: std.AutoHashMapUnmanaged(u64, u64) = .empty,
 
     // Class-extent reads (`allInstances`) depend on per-class
-    // live-instance versions (spec "Read set": enumerate class):
+    // live-instance versions ("Read set": enumerate class):
     // class_id -> expected version, 0 = none. Bumped for the class and
     // every ancestor whenever a commit creates or deletes an instance,
     // so concurrent membership changes conflict.
@@ -151,7 +151,7 @@ pub const Transaction = struct {
     /// Class ids whose EXTENT changed in this transaction (subclass +
     /// every walked ancestor, exactly the ids `bumpClassExtentVersions`
     /// bumped). Recorded into the durable change batch as
-    /// `changed_extent_ids` (spec "Distributed coherency — Change
+    /// `changed_extent_ids` ("Distributed coherency — Change
     /// stream") so remote consumers see membership-changing commits
     /// without re-deriving class ids from payloads. Arena-owned.
     changed_extents: std.AutoHashMapUnmanaged(u64, void) = .empty,
@@ -162,7 +162,7 @@ pub const Transaction = struct {
     // iteration and counts keep the coarse collection-revision dep.
     entry_read_set: std.StringHashMapUnmanaged(u64) = .empty,
 
-    // Durable outbox events staged by this transaction (spec "Notifications
+    // Durable outbox events staged by this transaction ("Notifications
     // and events"): persisted atomically with the commit; rollback drops.
     events: std.ArrayList(StagedEvent) = .empty,
 
@@ -468,7 +468,7 @@ pub const Transaction = struct {
             return r;
         }
         // Polymorphic read: the object's actual class may be a subclass
-        // of T (spec.md "Inheritance"). The stored layout belongs to the
+        // of T ("Inheritance"). The stored layout belongs to the
         // subclass, so the version check applies only on the exact path.
         if (self.db.registry.isSubclassOf(r.class_id, def.class_id)) return r;
         return error.ClassMismatch;
@@ -505,7 +505,7 @@ pub const Transaction = struct {
         return r.edition;
     }
 
-    /// Runtime-checked downcast (spec.md "Inheritance"): resolves the
+    /// Runtime-checked downcast ("Inheritance"): resolves the
     /// object's ACTUAL class and returns a typed ref to `Sub` when it is
     /// `Sub` or a subclass of `Sub`; null when it is not.
     pub fn cast(self: *Transaction, ref: anytype, comptime Sub: type) Error!?ids.Ref(Sub) {
@@ -521,7 +521,7 @@ pub const Transaction = struct {
         return self.db.registry.isSubclassOf(r.class_id, comptime schema.classDefOf(T).class_id);
     }
 
-    /// Freeze an object: durable immutability (spec "Advanced cache
+    /// Freeze an object: durable immutability ("Advanced cache
     /// policies"). Frozen objects reject every mutation until an explicit
     /// authority-level thaw (`Database.thaw`).
     pub fn freeze(self: *Transaction, ref: anytype) Error!void {
@@ -978,7 +978,7 @@ pub const Transaction = struct {
         if (meta.element_class_id != comptime schema.classDefOf(T).class_id) return error.ClassMismatch;
         const kb = try self.encodeKeyBytes(K, key);
         if (meta.unique_keys) {
-            // INSERT-ONLY (spec "Uniqueness policy semantics", decided
+            // INSERT-ONLY ("Uniqueness policy semantics", decided
             // 2026-12-03): a put of a key that holds a DIFFERENT member —
             // in the final staged/snapshot state — conflicts immediately.
             // Re-keying is explicit: dictRemove then dictPut. Re-putting
@@ -1189,7 +1189,7 @@ pub const Transaction = struct {
     // ---- class-extent scans ----------------------------------------------
     // `allInstances` enumerates every live instance of a class — including
     // registered-subclass instances — without requiring a member-key
-    // dictionary or a collection (spec "Read set": enumerate class). The
+    // dictionary or a collection ("Read set": enumerate class). The
     // dependency is the class-extent version token, bumped in the same
     // commit that creates or deletes an instance, so concurrent
     // membership changes conflict deterministically.
@@ -1269,7 +1269,7 @@ pub const Transaction = struct {
 
     // ---- member-key dictionaries ---------------------------------------------
     // Derived dictionaries whose members come from a relationship and whose
-    // keys come from a member property (spec "Member-key maintenance").
+    // keys come from a member property ("Member-key maintenance").
     // Computed from authoritative state: inverse membership (edges) plus
     // member payload reads (edition dependencies), so concurrent rekeys
     // conflict; changing the key property re-keys automatically.
@@ -1815,7 +1815,7 @@ pub const Transaction = struct {
         });
     }
 
-    /// Stage a durable outbox event (spec "Notifications and events").
+    /// Stage a durable outbox event ("Notifications and events").
     /// Persisted atomically with the commit; rollback emits nothing.
     pub fn emitEvent(self: *Transaction, topic: []const u8, payload: []const u8) Error!void {
         try self.requireActive();
@@ -1828,7 +1828,7 @@ pub const Transaction = struct {
     }
 
     // ---- persistent sequences ------------------------------------------------
-    // Ordered, position-based collections (spec "Required types" P1):
+    // Ordered, position-based collections ("Required types" P1):
     // append assigns dense positions; insert/remove shift the tail. The
     // shifts are staged as ordered log ops over the canonical entry rows,
     // so the same sequential semantics, repair invariant, and revision
@@ -2350,7 +2350,7 @@ pub const Transaction = struct {
         try self.deleted_classes.put(self.arena(), serial, r.class_id);
     }
 
-    // ---- dynamic properties (spec "Dynamic properties") ---------------------
+    // ---- dynamic properties ("Dynamic properties") ---------------------
 
     /// One (name, value) assignment for `buildRawPayload`.
     pub const RawProp = struct {
@@ -2949,7 +2949,7 @@ pub const Transaction = struct {
         const meta = try self.collectionMetaNoDep(coll_serial) orelse return error.NotFound;
         if (meta.key_kind == .set) return error.ClassMismatch;
         if (meta.unique_keys) {
-            // INSERT-ONLY on unique dicts (spec "Uniqueness policy
+            // INSERT-ONLY on unique dicts ("Uniqueness policy
             // semantics"): a key held by a DIFFERENT member conflicts at
             // stage time. Same member re-put = idempotent no-op.
             const held = try self.dictGetRaw(coll_serial, key);

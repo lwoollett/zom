@@ -64,7 +64,7 @@ pub fn dispatch(state: *Server.ConnState, hdr: protocol.RequestHeader, dec: *pro
                 try enc.u8v(a, @backingInt(d.kind));
                 try enc.u8v(a, @intFromBool(d.optional));
             }
-            // Protocol v7: registered method descriptors (spec "Server
+            // Protocol v7: registered method descriptors ("Server
             // execution") — the callable surface is discoverable.
             {
                 state.server.mutex.lock();
@@ -82,14 +82,14 @@ pub fn dispatch(state: *Server.ConnState, hdr: protocol.RequestHeader, dec: *pro
                     // under a stable method_id.
                     try enc.u64v(a, server_mod.Method.descriptorHash(m));
                     // Protocol v14: server-execution-time and response-
-                    // size limits (spec "Resource controls" MUST-list).
+                    // size limits ("Resource controls" MUST-list).
                     try enc.u64v(a, m.max_duration_ms);
                     try enc.u32v(a, m.max_output_bytes);
                 }
             }
         },
         .get_status => {
-            // Protocol v9: the diagnostic snapshot (spec "Diagnostics —
+            // Protocol v9: the diagnostic snapshot ("Diagnostics —
             // Inspection API"). Read-only, no transaction context.
             const info = try state.server.db.inspect();
             try enc.u64v(a, info.snapshot_seq_current);
@@ -647,7 +647,7 @@ pub fn dispatch(state: *Server.ConnState, hdr: protocol.RequestHeader, dec: *pro
         },
         .allocate_ids => {
             // Reserve a range of persistent serials for the client
-            // (spec "Initial operations": AllocateObjectIds).
+            // ("Initial operations": AllocateObjectIds).
             const count = try dec.u32v();
             if (count == 0 or count > 4096) return error.ProtocolMismatch;
             const base = state.server.db.allocateSerialRange(count) catch |err| switch (err) {
@@ -658,7 +658,7 @@ pub fn dispatch(state: *Server.ConnState, hdr: protocol.RequestHeader, dec: *pro
             try enc.u32v(a, count);
         },
         .repair_plan => {
-            // Protocol v16 (spec "Repairs"): the wire face of the
+            // Protocol v16 ("Repairs"): the wire face of the
             // operator dry-run. Same gate + trust rules as
             // repair_apply, minus the write: plan, encode, done.
             const body = try readRepairRequest(dec);
@@ -670,12 +670,12 @@ pub fn dispatch(state: *Server.ConnState, hdr: protocol.RequestHeader, dec: *pro
             state.server.db.event_log.log("repair_plan_wire", "actions={d} refusals={d}", .{ plan.actions.len, plan.refusals.len });
         },
         .repair_apply => {
-            // Protocol v16 (spec "Repairs"): the wire face of the
+            // Protocol v16 ("Repairs"): the wire face of the
             // operator flow. The client sends ONLY the backup
             // decision (waiver bit); the PLAN IS REGENERATED
             // SERVER-SIDE — a client-submitted action list would be
             // exactly the "client-provided deltas MUST NOT be
-            // trusted" hazard (spec "Security model"). The backup
+            // trusted" hazard ("Security model"). The backup
             // destination is server-derived from the database path
             // (`<db>.repair.bak`): a remote caller must never aim
             // filesystem writes. applyRepairs runs backup-or-waiver
@@ -710,7 +710,7 @@ pub fn dispatch(state: *Server.ConnState, hdr: protocol.RequestHeader, dec: *pro
         .execute_method => {
             // Registered server execution: a pre-registered operation with
             // an id and input payload — no arbitrary code from clients.
-            // Descriptor enforcement (spec "Server execution"):
+            // Descriptor enforcement ("Server execution"):
             // transaction_mode and resource_limits.max_input_bytes are
             // checked HERE, before the body runs; both decisions land in
             // the event log so <db>.events.log stays the debugging trail.
@@ -724,7 +724,7 @@ pub fn dispatch(state: *Server.ConnState, hdr: protocol.RequestHeader, dec: *pro
             // Trace correlation (protocol v18): a traced method call
             // leaves a `method_run` event at entry and a `method_ok`
             // event on success — the join keys connecting an
-            // application method to its wire call (spec "Diagnostics —
+            // application method to its wire call ("Diagnostics —
             // Trace correlation": reads, remote calls, and commit
             // result under one trace id). Untraced success logs
             // nothing; rejections always log `method_reject`, now
@@ -741,7 +741,7 @@ pub fn dispatch(state: *Server.ConnState, hdr: protocol.RequestHeader, dec: *pro
                 return error.ResourceLimitExceeded;
             }
             // resource_limits (descriptor field): server-execution time
-            // (spec "Resource controls"), bracketed wall-clock. Checked
+            // ("Resource controls"), bracketed wall-clock. Checked
             // when the body returns — the enforced bound on a HUNG body
             // remains connection teardown (recorded spec divergence:
             // no per-request wire deadline) — but an over-long body's

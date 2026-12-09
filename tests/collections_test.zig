@@ -1,5 +1,5 @@
 //! P0 collections, named roots, transients, and event-log tests
-//! (spec.md "Persistent collections", "Object lifetime", "Diagnostics").
+//! ("Persistent collections", "Object lifetime", "Diagnostics").
 //!
 //! Covers: T-08 (empty collection + concurrent insert), T-09 (failed root
 //! lookup + concurrent insertion), T-13-lite (key change), T-14 (concurrent
@@ -170,7 +170,7 @@ test "dict: put, get, overwrite, remove, ordering, string keys" {
         try std.testing.expect(got != null);
         try std.testing.expectEqual(@as(i64, 10), try tx.get(got.?, .order_number));
 
-        // INSERT-ONLY (spec "Uniqueness policy semantics"): a put of a
+        // INSERT-ONLY ("Uniqueness policy semantics"): a put of a
         // LIVE key held by a DIFFERENT member conflicts at stage time.
         const o3 = try tx.create(Order, .{ .order_number = 11, .amount = 3 });
         try std.testing.expectError(error.DuplicateKey, tx.dictPut(by_number, @as(i64, 10), o3));

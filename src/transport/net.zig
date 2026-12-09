@@ -1,4 +1,4 @@
-//! Minimal TCP transport over libc BSD sockets (spec.md "Remote access and
+//! Minimal TCP transport over libc BSD sockets ("Remote access and
 //! execution" transport boundary).
 //!
 //! Zig 0.17 moved networking behind the `Io` interface; this runtime keeps

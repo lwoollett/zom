@@ -1,4 +1,4 @@
-//! Vertical-slice acceptance tests against spec.md's release-gate scenarios.
+//! Vertical-slice acceptance tests (release-gate scenarios of the 1.0 spec).
 //!
 //! Covers: T-01 (create/commit/restart), T-02 (abort, OID never reused),
 //! T-03 (handle resolves through storage), T-04 (wrong typed handle),

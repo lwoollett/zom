@@ -654,7 +654,7 @@ test "T-29 backup under an open snapshot, restore yields coherent database" {
 }
 
 // ---------------------------------------------------------------------------
-// Fork/clone (spec "Database copies and restores": the SECOND restore mode —
+// Fork/clone ("Database copies and restores": the SECOND restore mode —
 // new database identity, database-qualified references rewritten).
 // ---------------------------------------------------------------------------
 
@@ -827,7 +827,7 @@ test "shared transients: discovery by type (no handle tables)" {
 }
 
 // ---------------------------------------------------------------------------
-// Inspection — diagnostics remainder (spec v0.2 Implementation-status gap)
+// Inspection — diagnostics remainder (v0.2 Implementation-status gap)
 // ---------------------------------------------------------------------------
 
 test "inspection: diagnostics counters track the transaction lifecycle" {
