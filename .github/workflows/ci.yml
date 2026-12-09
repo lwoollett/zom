@@ -2,8 +2,7 @@ name: ci
 
 on:
   push:
-    branches: [main]
-    tags: ["v*"]
+    tags: ["v*"]  # per Luke: no CI on non-tagged pushes (2026-12-09)
   pull_request:
 
 jobs:
