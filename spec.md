@@ -44,6 +44,7 @@ inline note marks it; the notes below state what the implementation actually doe
 | Server execution descriptor | six descriptor fields | All six exist. `transaction_mode` (`.read_only`/`.read_write`) and `resource_limits.max_input_bytes` are enforced in dispatch; `input_schema`/`output_schema`/`authorisation_policy` are descriptive labels only — no P2 schema or authorisation language exists. get_metadata advertises every descriptor with a hash pin so a changed-under-stable-id descriptor is detectable. |
 | Cache policy hints | thaw "requires an explicit protocol" | Freeze/thaw are explicit wire operations (freeze_object/thaw_object); `flag_immutable` rejects mutation. Volatile/stable hints are implemented as CLIENT eviction-priority hints (`CacheHint`: hot/normal/pinned + a bounded `cache_limit` with LRU-within-priority eviction) — advisory only: an evicted entry is a future revalidating miss, invalidation never honours the hint, and correctness never assumes pinned objects never change. |
 | Conditional relationships (P3 MAY) | conditional inverse membership | Implemented: `relationship.condition` (property-equality, satisfying every "Initial conditions MUST" bullet), evaluated at commit apply, member-key indexing, restart rebuild, inverse reads, and certified both directions. |
+| Database copies and restores | two restore modes MUST be distinguished | Both exist: recovery restore = backup-then-overwrite (T-29, new incarnation on restart); fork/clone = `Database.forkTo` (VACUUM INTO copy + fresh database identity + payload reference rebase via `codec.rebaseReferences`; clone is an independent lineage — source refs fail `WrongDatabase` in it). |
 | Dynamic properties (P3 MAY) | runtime-added fields | Implemented beyond the MAY: `tx.getDynamic`/`tx.setDynamic` + wire ops, plus dynamic membership ops (`dynamicMemberAdd`/`Remove`) used by the Jade schema interpreter; dynamic ops are first-class mutation classes (counted in `has_writes`, digested, applied, version-bumped). Protocol v10 puts the membership ops on the wire (`dynamic_member_add`/`remove`/`members`); protocol v11 adds `build_payload` — `RemoteTxn.buildPayload` builds canonical payloads from (name, value) pairs server-side (the wire face of `Transaction.buildRawPayload`), so a remote transaction creates descriptor-class objects without hand-encoding bytes. |
 | Inspection API (P1 MUST) | eleven inspection points | `Database.inspect()` exposes ALL eleven points: authority state, epochs, object/collection/edge/outcome counts, per-open transaction begun/completed/discarded counters, snapshot position, object/collection access counts, commit-latency estimate + per-`ConflictKind` conflict histogram, notification backlog/subscribers, WAL checkpoint + freelist status, migration-shadow state; the wire `get_status` op (protocol v9) serves the same snapshot remotely. |
 | Resource controls | lifetime, read-set, staged-byte, cursor limits | `Limits` enforces max_duration_ms, max_reads, max_staged_objects, max_staged_bytes, max_cascade (the deletion planner's expansion budget), and max_iterators per transaction; the wire adds per-method `max_input_bytes` and a 1 MiB frame cap, plus protocol v14 per-method `max_output_bytes` and `max_duration_ms` on registered methods (response size and server-execution time — enforced in execute_method, hash-pinned, discoverable via get_metadata), and protocol v15 per-request `deadline_ms` in the request header (refused at dispatch entry when already expired; bounds the poll_changes long-poll and the execute_method bracket — the "Deadlines and cancellation" envelope requirement). `max_iterators` is the cursor-count limit: every materializing scan face (typed `setIter`/`dictIter`/`seqIter`/`mkIter`/`inverseOf`/`allInstances` and the Raw wire faces `setMembersRaw`/`seqMembersRaw`/`dictIterRaw`/`mkIterRaw`/`inverseOfRaw`) charges one shared per-transaction counter; point lookups (`mk_get`, `dict_get`, `set_contains`, reads) are covered by `max_reads` instead. The Raw dict faces enforce `max_key_len` at the stage/seek site (`KeyTooLong` → wire `invalid_argument`), so an oversized remote key can never commit and poison later scans. |
@@ -342,6 +343,21 @@ Two restore modes MUST be distinguished:
 
 - **Recovery restore:** Preserves database identity, but starts a new authority incarnation and invalidates old sessions.
 - **Fork/clone:** Creates a new database identity and rewrites internal database-qualified references.
+
+> [Implemented 2026-12-09] Recovery restore is the documented
+> backup-then-overwrite flow (T-29: `backupTo` produces the coherent copy;
+> restoring is replacing the database file, which restarts the authority
+> with a new incarnation and invalidates old sessions). Fork/clone is
+> `Database.forkTo`: a `VACUUM INTO` snapshot of the live authority, then
+> a transactional rewrite of the COPY only — a fresh 128-bit database
+> identity in `meta`, and every reference-valued property in every object
+> payload rebased to it (`codec.rebaseReferences`; references are the only
+> database-qualified durable state, all other tables store bare serials).
+> Serials, editions, derived tables and change history carry over
+> unchanged; the clone's Oids are the source's serials under the new
+> identity, a source-lineage ref fails with `WrongDatabase` in the clone,
+> and the source keeps committing uninterrupted (pinned by the
+> "forkTo clones with a NEW identity" test in `tests/p1_completion_test.zig`).
 
 Two writable authorities MUST NOT serve the same database lineage concurrently without an explicit replication/fencing protocol.
 

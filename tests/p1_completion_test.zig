@@ -653,6 +653,106 @@ test "T-29 backup under an open snapshot, restore yields coherent database" {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Fork/clone (spec "Database copies and restores": the SECOND restore mode —
+// new database identity, database-qualified references rewritten).
+// ---------------------------------------------------------------------------
+
+test "forkTo clones with a NEW identity: refs rebase, source refs rejected" {
+    var tdb = try TestDb.init();
+    defer tdb.deinit();
+
+    const fork_path = try std.fmt.allocPrintSentinel(
+        std.testing.allocator,
+        ".zig-cache/tmp/{s}/fork.db",
+        .{tdb.tmp.sub_path},
+        0,
+    );
+    defer std.testing.allocator.free(fork_path);
+
+    var source_id: zom.DatabaseId = undefined;
+    var clone_id: zom.DatabaseId = undefined;
+    var first_serial: u64 = 0;
+    var second_serial: u64 = 0;
+
+    {
+        const db = try tdb.open();
+        defer db.close();
+        source_id = db.db_id;
+        var session = db.session();
+        defer session.deinit();
+        var tx = try session.begin(.read_write);
+        defer tx.deinit();
+        const c = try tx.create(Customer, .{ .name = "Acme", .credit_limit = 7 });
+        const o = try tx.create(Order, .{ .order_number = 9, .amount = 2, .customer = c });
+        first_serial = c.oid.serial;
+        second_serial = o.oid.serial;
+        _ = try expectCommitted(try tx.commit());
+
+        // Fork while the source authority stays open and usable.
+        try db.forkTo(std.testing.allocator, fork_path);
+
+        // The source is untouched and still fully usable after forking.
+        var tx2 = try session.begin(.read_write);
+        defer tx2.deinit();
+        _ = try tx2.create(Customer, .{ .name = "PostFork", .credit_limit = 3 });
+        _ = try expectCommitted(try tx2.commit());
+    }
+
+    {
+        // The clone opens as a normal database with a DIFFERENT identity.
+        const clone = try zom.Database.open(std.testing.allocator, fork_path, .{ .event_log = .off });
+        defer clone.close();
+        clone_id = clone.db_id;
+        try std.testing.expect(!std.mem.eql(u8, &source_id, &clone_id));
+
+        try clone.registerClass(Customer);
+        try clone.registerClass(Order);
+        var session = clone.session();
+        defer session.deinit();
+        var tx = try session.begin(.read_only);
+        defer tx.deinit();
+
+        // Same serials, new identity: the clone's Oids carry clone_id.
+        const c_ref = Ref(Customer).fromOid(.{ .database_id = clone_id, .serial = first_serial });
+        try std.testing.expectEqualStrings("Acme", try tx.get(c_ref, .name));
+        const o_ref = Ref(Order).fromOid(.{ .database_id = clone_id, .serial = second_serial });
+        const order = try tx.get(o_ref, .customer);
+        try std.testing.expect(order != null);
+        try std.testing.expect(order.?.oid.eql(c_ref.oid)); // reference rebased, serial kept
+
+        // The SOURCE lineage's ref does NOT resolve in the clone: the
+        // forked lineage is independent (WrongDatabase), per the spec's
+        // one-authority-per-lineage rule.
+        try std.testing.expectError(
+            error.WrongDatabase,
+            tx.get(Ref(Customer).fromOid(.{ .database_id = source_id, .serial = first_serial }), .name),
+        );
+
+        // The relationship edge table stores bare serials and needs no
+        // rewrite: inverse reads work in the clone.
+        var back = try tx.inverseOf(c_ref, Order, .customer);
+        const back_entry = back.next().?;
+        try std.testing.expect(back_entry.member.oid.eql(o_ref.oid));
+    }
+
+    {
+        // Source reopen: its own identity is unchanged and the post-fork
+        // commit is there; the clone's objects never appeared.
+        const db = try tdb.open();
+        defer db.close();
+        try std.testing.expect(std.mem.eql(u8, &db.db_id, &source_id));
+        var session = db.session();
+        defer session.deinit();
+        var tx = try session.begin(.read_only);
+        defer tx.deinit();
+        var all = try tx.allInstances(Customer);
+        var count: usize = 0;
+        while (all.next()) |_| count += 1;
+        try std.testing.expectEqual(@as(usize, 2), count); // Acme + PostFork
+    }
+}
+
 test "member-key index: rebuilt on restart, certifier verifies both directions" {
     var tdb = try TestDb.init();
     defer tdb.deinit();

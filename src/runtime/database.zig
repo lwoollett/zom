@@ -8,6 +8,7 @@ const schema = @import("../model/schema.zig");
 const codec = @import("../model/codec.zig");
 const registry_mod = @import("../model/registry.zig");
 const sqlite = @import("../storage/sqlite.zig");
+const entropy = @import("entropy.zig");
 const Mutex = @import("mutex.zig").Mutex;
 const EventLog = @import("../diagnostics/events.zig").EventLog;
 const notifications_mod = @import("../events/notifications.zig");
@@ -1141,6 +1142,89 @@ pub const Database = struct {
         _ = try stmt.step();
         self.event_log.log("backup", "dest={s}", .{dest_path});
     }
+
+    /// Fork/clone (spec "Database copies and restores" — the SECOND
+    /// restore mode, distinct from recovery restore): produce a copy of
+    /// this database at `dest_path` carrying a NEW database identity.
+    /// Every database-qualified reference inside object payloads is
+    /// rewritten to the new identity, so the clone is a self-consistent
+    /// lineage: its Oids equal the source's serials under the new db_id,
+    /// and a ref taken from the SOURCE database no longer resolves in the
+    /// clone (`WrongDatabase`) — the two lineages are independent, per the
+    /// spec's rule that two writable authorities must not serve one
+    /// lineage. `dest_path` must not exist. The source keeps running
+    /// uninterrupted (the copy is a VACUUM INTO snapshot, then a
+    /// transactional rewrite of the COPY only).
+    pub fn forkTo(self: *Database, allocator: std.mem.Allocator, dest_path: []const u8) Error!void {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        self.event_log.log("fork_start", "dest={s}", .{dest_path});
+
+        {
+            var stmt = try self.writer.prepare("VACUUM INTO ?;");
+            defer stmt.finalize();
+            try stmt.bindText(1, dest_path);
+            _ = try stmt.step();
+        }
+
+        // Open the copy on its own connection and rebase its identity.
+        // The clone is NOT the running authority: raw storage access via
+        // sqlite.Conn, then verified by a plain Database.open by the
+        // caller (that open bumps the clone's incarnation normally).
+        const dest_z = try std.fmt.allocPrintSentinel(allocator, "{s}", .{dest_path}, 0);
+        defer allocator.free(dest_z);
+        var clone = try sqlite.Conn.open(dest_z);
+        defer clone.close();
+        try clone.exec("BEGIN IMMEDIATE;");
+        errdefer clone.exec("ROLLBACK;") catch {};
+
+        var new_id: ids.DatabaseId = undefined;
+        entropy.fillRandomBytes(&new_id);
+
+        // Every payload's references move to the new identity. Serials,
+        // editions, derived tables, change history all carry over as-is:
+        // this is one lineage renamed, not a re-derivation.
+        {
+            var scan = try clone.prepare("SELECT serial, payload FROM objects;");
+            defer scan.finalize();
+            var updates: std.ArrayList(struct { serial: u64, payload: []u8 }) = .empty;
+            defer {
+                for (updates.items) |u| allocator.free(u.payload);
+                updates.deinit(allocator);
+            }
+            while (try scan.step() == .row) {
+                const payload = scan.columnBlob(1);
+                const rebased = try codec.rebaseReferences(allocator, payload, self.db_id, new_id);
+                if (rebased.ptr == payload.ptr) continue; // no references
+                try updates.append(allocator, .{
+                    .serial = @intCast(@max(scan.columnInt(0), 0)),
+                    .payload = @constCast(rebased),
+                });
+            }
+            // rebaseReferences returns a fresh allocation, so nothing here
+            // references statement memory: the writes below are safe while
+            // `scan` is still open (its defer releases it).
+            for (updates.items) |u| {
+                var upd = try clone.prepare("UPDATE objects SET payload = ? WHERE serial = ?;");
+                defer upd.finalize();
+                try upd.bindBlob(1, u.payload);
+                try upd.bindInt(2, @intCast(u.serial));
+                _ = try upd.step();
+            }
+        }
+
+        var id_bytes: [16]u8 = new_id;
+        {
+            var put = try clone.prepare("INSERT OR REPLACE INTO meta(key, value) VALUES('database_id', ?);");
+            defer put.finalize();
+            try put.bindBlob(1, &id_bytes);
+            _ = try put.step();
+        }
+        try clone.exec("COMMIT;");
+
+        self.event_log.log("fork", "dest={s}", .{dest_path});
+    }
+
 
     /// Convenience: open a session bound to this database.
     /// Bulk-create helper (embedder fast path): create `count` new

@@ -386,6 +386,64 @@ pub fn replaceProperty(
     return out.items;
 }
 
+/// Rewrite every reference-valued property in a canonical payload from
+/// `old_db_id` to `new_db_id`, preserving all other bytes' semantics
+/// (property ids, order, tags). Reference values are the ONLY
+/// database-qualified durable state (every other table stores bare
+/// serials), so this is the complete fork/clone identity rewrite (spec
+/// "Database copies and restores"). Allocates the result with `alloc`;
+/// returns `payload` itself when no reference needs rebasing.
+pub fn rebaseReferences(
+    alloc: std.mem.Allocator,
+    payload: []const u8,
+    old_db_id: ids.DatabaseId,
+    new_db_id: ids.DatabaseId,
+) Error![]const u8 {
+    // Cheap pre-pass: most payloads contain no references at all —
+    // avoid the copy in that case; a reference to a DIFFERENT lineage
+    // cannot be rebased and is corruption (forks clone whole lineages).
+    {
+        var probe = Cursor{ .buf = payload };
+        var any = false;
+        while (!probe.atEnd()) {
+            const tag = blk: {
+                _ = try probe.takeU32();
+                break :blk try probe.takeTag();
+            };
+            const start = probe.pos;
+            try skipValue(tag, &probe);
+            if (tag != .reference) continue;
+            const val = payload[start..probe.pos];
+            if (val.len != 24) return error.CorruptionDetected;
+            if (!std.mem.eql(u8, val[0..16], &old_db_id)) return error.CorruptionDetected;
+            any = true;
+        }
+        if (!any) return payload;
+    }
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(alloc);
+    var cur = Cursor{ .buf = payload };
+    var header: [4]u8 = undefined;
+    while (!cur.atEnd()) {
+        const pid = try cur.takeU32();
+        const tag = try cur.takeTag();
+        const start = cur.pos;
+        try skipValue(tag, &cur);
+        std.mem.writeInt(u32, &header, pid, .little);
+        try out.appendSlice(alloc, &header);
+        try out.append(alloc, @backingInt(tag));
+        if (tag == .reference) {
+            const val = payload[start..cur.pos];
+            if (val.len != 24) return error.CorruptionDetected;
+            try out.appendSlice(alloc, &new_db_id);
+            try out.appendSlice(alloc, val[16..24]); // serial untouched
+        } else {
+            try out.appendSlice(alloc, payload[start..cur.pos]);
+        }
+    }
+    return try out.toOwnedSlice(alloc);
+}
+
 const Cursor = struct {
     buf: []const u8,
     pos: usize = 0,
