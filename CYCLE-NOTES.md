@@ -8,6 +8,54 @@ C) Build a small example project in examples/
 Read the dated entries below before starting — don't repeat, and check what
 the last cycle flagged for follow-up.
 
+## 2026-12-10 — cycle 9: zigharness skills (the last on-list feature)
+
+**What**: Picked zigharness queue item (b) — **Skills** — since MCP
+(a) was already merged (`dev/mcp-v2-client`, 53cdbb1) and the zom
+queue itself was verified empty in cycles 7–8. Branch
+`lwoollett/zigharness@dev/skills` (commit 1ec7327, pushed; merge with
+`git checkout main && git merge --no-ff dev/skills && git push origin main && git push origin --delete dev/skills`).
+
+Design follows Luke's standing direction — extends the AGENTS.md-
+conventions mechanism, does NOT replace it: a skill is a directory
+holding `SKILL.md`, discovered from the session dir, its parents up
+to the git root (`.zigharness/skills`, `.claude/skills` or `skills/`
+in each — the roots mirror the convention-file fallback list), then
+`~/.zigharness/skills`; closer roots shadow, names sorted per
+directory. `/skills` lists names + front-matter `name:`/
+`description:`; `/skill <name>` appends the body (front matter
+stripped) to the session's `active` files, so it reuses the existing
+nested-conventions path verbatim — re-read into the system prompt
+every model call, cleared by `/new`/`/resume`, capped by
+`max_conventions_bytes`. One load per skill. Everything lives in
+`agent.zig` (listing/meta/body, ~125 lines) + two slash handlers in
+`tui.zig`; no new tools, no core growth. zom itself untouched.
+
+**Learned**: (1) zig 0.17 `Io.Dir.iterate()` needs `openDir(...,
+.{ .iterate = true })` — a plain `.{}` open passes access checks but
+the getdents seek then fails EBADF and panics
+("programmer bug caused syscall error: BADF") in Debug. Cost one
+cycle; a standalone probe binary pinned it fast. (2) `std.mem.trimLeft`
+is gone in 0.17 — `trimStart`/`trimEnd` take a values slice. (3) The
+test-suite's `dir.access`-based marker check means a `SKILL.md` in a
+directory without execute/search permission reads as absent — fine
+here, but don't reuse `access` as an existence oracle on paths that
+may be permission-trapped. (4) Terminal-session CWD persisted into a
+deleted smoke dir and every subsequent command failed with a
+misleading hint — fix is `workdir` on the next call (the session cwd
+field is authoritative).
+
+**Tests**: zigharness 35/35 Debug AND ReleaseSafe (was 33/33; two new
+suites: cross-root listing/shadowing/meta/body + empty case). Live
+pipe-mode smoke: listing, load, double-load guard, unknown-skill and
+missing-arg errors. zom untouched — no zom suite run this cycle.
+
+**Next-cycle candidates**: (a) zom README quick-start repair-apply
+output (queue item c, still open); (b) bench dead-loop audit (queue
+item d, still open); (c) zigharness is now feature-complete per
+Luke's list — future cycles should default to zom-side work and only
+touch zigharness on Luke's direction.
+
 ## 2026-12-07 (later cycle) — CHANGELOG.md + prune-script lock (the flagged trio)
 
 **What**: (1) **CHANGELOG.md** — the last cycle's candidate (a): the
