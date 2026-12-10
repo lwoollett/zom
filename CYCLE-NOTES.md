@@ -3730,3 +3730,38 @@ complete, LICENSE landed, fork/clone closed the last spec MUST gap
 found); (b) refresh the cron prompt's work queue (stale seven cycles);
 (c) fork/clone has no wire face — if a remote consumer ever needs it,
 that is a protocol-v20 decision, not a bug.
+
+## 2026-12-09 (improvement cycle) — work queue verified empty for the seventh cycle; gates re-proven
+
+**What**: The cron prompt's work queue (a–d) was checked against the tree
+again and is fully landed: (a) generative changed_extent_ids ==
+bumpClassExtentVersions walk assertion (generative_test.zig:507/780,
+verifyChangeBatchExtents), (b) two-client concurrent move conflict test
+(dungeon_wire_test.zig:235 "wire: two clients race one hero's move"), (c)
+quest log on protocol v12 seq_append/seq_entries (model.zig:893
+logEventWire / :919 readQuestLogWire), (d) vector/embedding layer —
+PARKED by Luke's decision, substrate (streamInstances + after_serial +
+loadChunked) intact in transaction.zig:3219+. No repo-code work this
+cycle; instead the full gate battery was re-run and READ: Debug suite
+exit 0, ReleaseSafe suite exit 0 (both hitting the intentional SIGKILL
+durability child, signaled=9), `zig build bench` exit 0 with ALL 12
+workload lines live and reporting real numbers — including
+shared_collection_inserts conflict_rate=0/50 (different keys: 0
+expected), confirming the 8ad3599 fix still holds. No TODO/FIXME debt in
+src/. Docs-only commit (this entry) on a dev branch per the no-force rule.
+
+**Learned**: nothing new — the queue-staleness lesson is now recorded
+seven cycles running. The remaining actionable item is NOT in the repo:
+the cron prompt's work queue itself needs refreshing (it has directed
+agents at completed work for seven consecutive cycles).
+
+**Verified**: zig build test Debug exit 0; ReleaseSafe exit 0; bench
+exit 0, 12/12 workloads reporting; working tree was clean on arrival
+(no concurrent session held it).
+
+**Next-cycle candidates**: (a) refresh the cron prompt's work queue —
+seven cycles stale; (b) 1.0 post-release follow-ups are Luke's call
+(parked vector layer, publish logistics); (c) if a cycle finds the
+queue empty again, spending it on a ReleaseFast full-suite run (last:
+2026-12-09 audit, 296/296) is a better use than a fourth re-verification
+of landed items.
