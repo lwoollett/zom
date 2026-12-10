@@ -8,6 +8,46 @@ C) Build a small example project in examples/
 Read the dated entries below before starting — don't repeat, and check what
 the last cycle flagged for follow-up.
 
+## 2026-12-10 (cycle 10) — README repair-CLI quick-start (queue item c)
+
+**What**: The last open zom-queue item: the README Quick start now
+shows the repair CLI end-to-end. New subsection
+"Repairing a database with `zom-repair`" right after the embedded
+demo output: why derived state can diverge (out-of-band damage), the
+two commands (plan dry run / apply, gate = `allow_remote_repair`,
+default CLOSED), a REAL captured session (edge rows deleted out-of-band
+on a two-order database → plan shows 2 insert_edge actions → apply
+writes the backup and replays them → a second plan is clean), the
+`--json` face, and a pointer to the Remote-access section for the
+protocol face. Docs-only — no runtime code touched.
+
+**How the capture was done**: a throwaway serve-probe
+(`probe_repair_demo.zig` + a `probe-repair` build step, both DELETED
+before commit; the pattern is the MCP handoff precedent) seeded the
+demo DB, damaged `reference_edges` exactly like
+`tests/remote_repair_test.zig`, served on a fixed port with the gate
+open, then `zom-repair plan`/`apply`/`plan` were run live and their
+stdout pasted verbatim into the README. The post-apply plan returning
+`0 action(s)` is the convergence proof, not a staged output.
+
+**Learned**: (1) The stale-`options.zig` cache failure struck again
+(`unable to load options.zig` for an o/<hash> path right after a
+build) — `rm -rf .zig-cache/h` + rebuild fixed it instantly, exactly
+as recorded for 2026-12-06. (2) Raw `zig build-exe` with the vendored
+sqlite C file fights the module wiring (`C source file has no parent
+module` with any -M flag arrangement tried) — adding a temporary
+build.zig step that imports the `mod` module is the 30-second path
+for throwaway probes. (3) 0.17: `std.Thread.sleep` does not exist on
+the process main face — `Io.sleep(io, .fromMilliseconds(n), .awake)`
+is the wait primitive.
+
+**Gates**: `zig build test` Debug exit 0 AND ReleaseSafe exit 0
+(re-ran RS after a tool timeout killed the first attempt mid-build;
+the second run completed clean — `RS_EXIT=0`). Docs-only — no runtime
+code touched, suites are a re-proof of an unchanged tree.
+Work queue now EMPTY again: (c) done; (d) bench audit and everything
+else landed in cycles 7–9; (e) stays parked per Luke.
+
 ## 2026-12-07 (later cycle) — CHANGELOG.md + prune-script lock (the flagged trio)
 
 **What**: (1) **CHANGELOG.md** — the last cycle's candidate (a): the

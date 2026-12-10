@@ -155,6 +155,47 @@ orders by number (2 entries):
   #1002: amount 7 -> Acme
 ```
 
+### Repairing a database with `zom-repair`
+
+Derived indexes are rebuilt, not trusted — if out-of-band damage (a
+manual `sqlite3` edit, a restore from a partial backup) leaves them
+divergent from the payloads, the certifier detects it and the wire
+repair face regenerates the missing state server-side. The
+**`zom-repair`** CLI drives that flow without writing Zig; the server
+must be serving with `allow_remote_repair = true` (default CLOSED).
+
+```sh
+# dry run — prints the server's plan, touches nothing
+zom-repair --host 127.0.0.1 --port 8300 --token HEX32 plan
+# apply it — a backup lands on <db>.repair.bak unless --no-backup
+zom-repair --host 127.0.0.1 --port 8300 --token HEX32 apply
+```
+
+A real session against an authority whose `order → customer` edge
+rows were deleted out-of-band (`DELETE FROM reference_edges WHERE
+relationship_id = 92;` on a two-order database):
+
+```text
+$ zom-repair --host 127.0.0.1 --port 8377 --token … plan
+2 action(s), 0 refused problem(s)
+  + insert_edge 2.[3/rel 92]->1
+  + insert_edge 3.[3/rel 92]->1
+
+$ zom-repair --host 127.0.0.1 --port 8377 --token … apply
+applied 2 action(s) [backup written]; 0 leftover problem(s) (refused)
+  + insert_edge 2.[3/rel 92]->1
+  + insert_edge 3.[3/rel 92]->1
+
+$ zom-repair --host 127.0.0.1 --port 8377 --token … plan
+0 action(s), 0 refused problem(s)
+```
+
+Each subcommand also takes `--json` for machine-readable output (one
+JSON object on stdout, `{"error":...}` with exit 2 on a refused or
+failed request — scripts check the exit code). See [Remote
+access](#remote-access) for the protocol-level face (`repairPlan` /
+`repairApply`) and the trust model behind the gate.
+
 ## Model declarations
 
 The `pub const zom = .{ ... }` decl on each struct is the entire schema
