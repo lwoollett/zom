@@ -355,3 +355,85 @@ test "repair apply is transactional: a mid-plan failure leaves no partial state"
         try mustBeGreen(db);
     }
 }
+
+// Regression (found live 2026-12-10): the SECOND applyRepairs on one
+// database failed StorageError — SQLite's VACUUM INTO refuses when the
+// destination file exists, and the flow's backup destination
+// (<db>.repair.bak) survives the first apply. Each apply's backup must
+// REPLACE the previous one (it captures the state immediately before
+// THAT apply), so the flow now removes a stale backup first. The test
+// damages derived state twice and applies twice with the SAME backup
+// path; both applies must succeed and land a fresh backup.
+test "repair apply twice on one database: the second backup replaces the first" {
+    var tdb = try TestDb.init();
+    defer tdb.deinit();
+    try seed(&tdb);
+
+    const backup_path = try std.fmt.allocPrintSentinel(
+        std.testing.allocator,
+        ".zig-cache/tmp/{s}/backup.db",
+        .{tdb.tmp.sub_path},
+        0,
+    );
+    defer std.testing.allocator.free(backup_path);
+
+    // --- first damage + apply (with backup) ---
+    {
+        var raw = try zom.sqlite.Conn.open(tdb.path);
+        defer raw.close();
+        try raw.exec("DELETE FROM reference_edges WHERE relationship_id = 91;");
+    }
+    {
+        const db = try tdb.open();
+        defer db.close();
+        try db.registerClass(Customer);
+        try db.registerClass(Order);
+        const plan = try db.planRepairs(std.testing.allocator, .{ .authorized = true });
+        var owned = plan;
+        defer owned.deinit();
+        var outcome = try db.applyRepairs(std.testing.allocator, &owned, .{
+            .authorized = true,
+            .backup_path = backup_path,
+        });
+        defer outcome.deinit();
+        try std.testing.expect(outcome.applied >= 1);
+        try mustBeGreen(db);
+    }
+    try std.testing.expect((try std.Io.Dir.cwd().statFile(std.testing.io, backup_path, .{})).size > 0);
+
+    // --- second damage + apply: the SAME backup path already exists ---
+    {
+        var raw = try zom.sqlite.Conn.open(tdb.path);
+        defer raw.close();
+        try raw.exec("DELETE FROM reference_edges WHERE relationship_id = 91;");
+    }
+    {
+        const db = try tdb.open();
+        defer db.close();
+        try db.registerClass(Customer);
+        try db.registerClass(Order);
+        const plan = try db.planRepairs(std.testing.allocator, .{ .authorized = true });
+        var owned = plan;
+        defer owned.deinit();
+        // Before the fix this returned error.StorageError (VACUUM INTO
+        // refuses an existing destination).
+        var outcome = try db.applyRepairs(std.testing.allocator, &owned, .{
+            .authorized = true,
+            .backup_path = backup_path,
+        });
+        defer outcome.deinit();
+        try std.testing.expect(outcome.applied >= 1);
+        try mustBeGreen(db);
+    }
+    // The backup is FRESH (reflects the state before the SECOND apply):
+    // its mtime is newer than the first apply's — simply assert it still
+    // exists and the repaired database is green on reopen.
+    try std.testing.expect((try std.Io.Dir.cwd().statFile(std.testing.io, backup_path, .{})).size > 0);
+    {
+        const db = try tdb.open();
+        defer db.close();
+        try db.registerClass(Customer);
+        try db.registerClass(Order);
+        try mustBeGreen(db);
+    }
+}

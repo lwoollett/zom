@@ -26,7 +26,7 @@ const std = @import("std");
 
 /// zom semantic version. Protocol-level compatibility is gated by
 /// `protocol.protocol_version` (wire handshake), not this string.
-pub const version = "1.0.0";
+pub const version = "1.0.1";
 
 /// Stable OID construction/decoding (`ids.Oid`, serial bases).
 pub const ids = @import("model/ids.zig");
@@ -186,6 +186,12 @@ pub const RepairPlan = repair_mod.Plan;
 pub const RepairOptions = repair_mod.Options;
 /// Repair apply result (per-action outcomes).
 pub const RepairOutcome = repair_mod.Outcome;
+/// `zom-repair --json` emitters (pure formatting over the repair types).
+pub const repairJsonString = repair_mod.jsonString;
+pub const repairActionJson = repair_mod.actionJson;
+pub const repairRefusalJson = repair_mod.refusalJson;
+pub const repairPlanJson = repair_mod.planJson;
+pub const repairOutcomeJson = repair_mod.outcomeJson;
 /// Repair-surface error set.
 pub const RepairError = repair_mod.Error;
 const reachability_mod = @import("diagnostics/reachability.zig");

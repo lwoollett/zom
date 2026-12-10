@@ -552,6 +552,12 @@ pub fn applyRepairs(
         return error.RepairNotAuthorized;
     }
     if (opts.backup_path) |dest| {
+        // VACUUM INTO refuses when the destination file exists — the
+        // SECOND repair apply on one database must still be able to
+        // snapshot (a stale backup is replaced, not preserved: each
+        // apply's backup captures the state IMMEDIATELY BEFORE that
+        // apply). Remove the previous backup first, best-effort.
+        try db.removeFileIfExists(dest);
         try db.backupTo(dest);
         db.event_log.log("repair_backup", "dest={s}", .{dest});
     } else if (!opts.waiver) {
@@ -695,4 +701,129 @@ fn applyAction(db: *Database, action: Action) database.Error!void {
             db.event_log.log("repair_owner_set", "collection={d} owner={d} prop={d}", .{ s.collection_serial, s.owner_serial, s.property_id });
         },
     }
+}
+
+// ---- JSON face (the `zom-repair --json` emitters) --------------------------
+//
+// Machine-readable rendering of plan/apply results for the operator CLI
+// and any scripting consumer. Keys mirror the wire record (protocol
+// RepairActionTag) — a script dispatches on "action" alone. These are
+// PURE formatting over the shared types: the CLI owns I/O and exit
+// codes, the runtime owns the bytes.
+
+/// JSON string literal with defensive escaping (the emitters never
+/// assume an input is already a valid JSON string body).
+pub fn jsonString(arena: std.mem.Allocator, s: []const u8) ![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    try out.append(arena, '"');
+    for (s) |ch| {
+        switch (ch) {
+            '"' => try out.appendSlice(arena, "\\\""),
+            '\\' => try out.appendSlice(arena, "\\\\"),
+            '\n' => try out.appendSlice(arena, "\\n"),
+            '\r' => try out.appendSlice(arena, "\\r"),
+            '\t' => try out.appendSlice(arena, "\\t"),
+            else => {
+                if (ch < 0x20) {
+                    const hex = try std.fmt.allocPrint(arena, "\\u{x:0>4}", .{ch});
+                    try out.appendSlice(arena, hex);
+                } else {
+                    try out.append(arena, ch);
+                }
+            },
+        }
+    }
+    try out.append(arena, '"');
+    return out.items;
+}
+
+/// One action record as a flat JSON object: {"action": <tag>, ...fields}.
+pub fn actionJson(arena: std.mem.Allocator, action: Action) ![]const u8 {
+    return switch (action) {
+        .rebuild_membership => |cs| try std.fmt.allocPrint(
+            arena,
+            "{{\"action\":\"rebuild_membership\",\"collection_serial\":{d}}}",
+            .{cs},
+        ),
+        .rebuild_member_key => |mk| try std.fmt.allocPrint(
+            arena,
+            "{{\"action\":\"rebuild_member_key\",\"relationship_id\":{d},\"member_serial\":{d}}}",
+            .{ mk.relationship_id, mk.member_serial },
+        ),
+        .insert_edge => |e| try std.fmt.allocPrint(
+            arena,
+            "{{\"action\":\"insert_edge\",\"from_serial\":{d},\"property_id\":{d},\"relationship_id\":{d},\"to_serial\":{d}}}",
+            .{ e.from_serial, e.property_id, e.relationship_id, e.to_serial },
+        ),
+        .delete_edge => |e| try std.fmt.allocPrint(
+            arena,
+            "{{\"action\":\"delete_edge\",\"from_serial\":{d},\"property_id\":{d},\"relationship_id\":{d},\"to_serial\":{d}}}",
+            .{ e.from_serial, e.property_id, e.relationship_id, e.to_serial },
+        ),
+        .clear_collection_owner => |cs| try std.fmt.allocPrint(
+            arena,
+            "{{\"action\":\"clear_collection_owner\",\"collection_serial\":{d}}}",
+            .{cs},
+        ),
+        .set_collection_owner => |sc| try std.fmt.allocPrint(
+            arena,
+            "{{\"action\":\"set_collection_owner\",\"collection_serial\":{d},\"owner_serial\":{d},\"property_id\":{d}}}",
+            .{ sc.collection_serial, sc.owner_serial, sc.property_id },
+        ),
+    };
+}
+
+/// One refusal record: {"kind":..., "serial":N, "detail":...}.
+pub fn refusalJson(arena: std.mem.Allocator, r: Refusal) ![]const u8 {
+    return std.fmt.allocPrint(arena, "{{\"kind\":{s},\"serial\":{d},\"detail\":{s}}}", .{
+        try jsonString(arena, @tagName(r.kind)),
+        r.serial,
+        try jsonString(arena, r.detail),
+    });
+}
+
+/// plan --json: {"actions":[...],"refusals":[...]}
+pub fn planJson(
+    arena: std.mem.Allocator,
+    actions: []const Action,
+    refusals: []const Refusal,
+) ![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    try out.appendSlice(arena, "{\"actions\":[");
+    for (actions, 0..) |a, i| {
+        if (i > 0) try out.append(arena, ',');
+        try out.appendSlice(arena, try actionJson(arena, a));
+    }
+    try out.appendSlice(arena, "],\"refusals\":[");
+    for (refusals, 0..) |r, i| {
+        if (i > 0) try out.append(arena, ',');
+        try out.appendSlice(arena, try refusalJson(arena, r));
+    }
+    try out.appendSlice(arena, "]}");
+    return out.items;
+}
+
+/// apply --json: {"applied":N,"waiver_used":bool,"actions":[...],"problems":[...]}
+pub fn outcomeJson(
+    arena: std.mem.Allocator,
+    applied: usize,
+    waiver_used: bool,
+    actions: []const Action,
+    problems: []const Refusal,
+) ![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    try out.print(arena, "{{\"applied\":{d},\"waiver_used\":{},\"actions\":[", .{
+        applied, waiver_used,
+    });
+    for (actions, 0..) |a, i| {
+        if (i > 0) try out.append(arena, ',');
+        try out.appendSlice(arena, try actionJson(arena, a));
+    }
+    try out.appendSlice(arena, "],\"problems\":[");
+    for (problems, 0..) |r, i| {
+        if (i > 0) try out.append(arena, ',');
+        try out.appendSlice(arena, try refusalJson(arena, r));
+    }
+    try out.appendSlice(arena, "]}");
+    return out.items;
 }

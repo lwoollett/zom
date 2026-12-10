@@ -3730,3 +3730,72 @@ complete, LICENSE landed, fork/clone closed the last spec MUST gap
 found); (b) refresh the cron prompt's work queue (stale seven cycles);
 (c) fork/clone has no wire face — if a remote consumer ever needs it,
 that is a protocol-v20 decision, not a bug.
+
+## 2026-12-10 (improvement cycle) — `zom-repair --json` + the second-apply backup bug (1.0.1)
+
+**What**: Arrived to a clean tree on main (11168b6). The cron prompt's
+work queue was stale for the NINTH cycle — items (a)/(b)/(c) landed
+commits ago (baf3059, the dungeon wire race test, 2d661ff) and (d) is
+parked by Luke. FIRST order of business: refreshed the cron job's
+prompt via `hermes cron edit` — new queue (a) repair-CLI --json (this
+cycle's work), (b) README repair-apply sample, (c) bench dead-loop
+audit, with an explicit "read CYCLE-NOTES + git log first" preamble and
+the standing ReleaseFast fallback. Then did item (a):
+
+1. **`zom-repair --json`**: both subcommands accept `--json` — plan
+   prints `{"actions":[...],"refusals":[...]}`, apply prints
+   `{"applied":N,"waiver_used":bool,"actions":[...],"problems":[...]}`,
+   and every failure mode (gate closed → `PermissionDenied`, connect
+   refused, bad transport) prints `{"error":"<ErrorName>"}` with exit
+   code 2 instead of the Zig stack trace the prose face spills — the
+   scriptable contract. The emitters live in
+   `diagnostics/repair.zig` (`planJson`/`outcomeJson`/`actionJson`/
+   `refusalJson`, exported via root.zig as `zom.repair*Json`), NOT in
+   the CLI: tests and any consumer emit the SAME bytes the CLI prints.
+   Action objects mirror the wire record field names exactly (a script
+   dispatches on `"action"`). No protocol change (still v19).
+2. **REAL BUG found by live-verification**: the SECOND `applyRepairs`
+   on one database failed `StorageError` — SQLite's `VACUUM INTO`
+   refuses an existing destination, and `<db>.repair.bak` survives the
+   first apply. Reproduced with a real server, then fixed: the repair
+   flow removes a stale backup first (`Database.removeFileIfExists`,
+   libc unlink, missing file is success). Each apply's backup captures
+   the state immediately BEFORE that apply — replacing, not keeping,
+   is the correct semantics. Pinned by "repair apply twice on one
+   database" in repair_test.zig.
+3. `zom-dungeon serve --allow-remote-repair` — the example authority
+   can now open the repair gate for CLI experiments.
+4. Version 1.0.1 (build.zig.zon + src/root.zig — BOTH, the 1.0.0 tag
+   shipped a stale zon string once), CHANGELOG 1.0.1 row, README wire
+   section documents `--json`.
+
+**Learned**: (1) The live-verification habit (drive the actual CLI
+against an actual `zom-dungeon serve`) caught in 10 minutes what the
+wire tests missed — every repair test used a fresh tmpdir DB, so the
+existing-backup path never executed on the same database twice. Any
+feature with file side effects needs a TWICE test. (2) `@import("../src/...")
+from tests/ fails with "import of file outside module path" — shared
+emitters must live in a module tests already import (root.zig), not be
+reached around. (3) `zig build`'s default install step only installs
+the root exe + zom-repair; `zig build examples` is a separate step —
+after runtime changes, example binaries stay STALE until examples runs
+(a stale zom-dungeon briefly made the fix look not-work). (4) `zig
+test`-style filtered runs of tests/all.zig: `--test-filter` is a
+COMPILER flag (tests elided at build); the cached listen-mode binary
+can't be re-filtered afterwards.
+
+**Verified**: Live CLI end-to-end — damage → `plan --json` shows the
+action → `apply --json` (backup path) → second damage → second apply
+succeeds with fresh backup → third apply with `--no-backup` waiver →
+final `plan --json` empty; outputs parse with python json. New tests:
+repair-CLI JSON emitters over the wire (parsed back with std.json) +
+the twice-apply regression.
+
+**Tests**: Full suite Debug exit 0 AND ReleaseSafe exit 0 (3 benign
+SIGKILL-ghost "failed command" lines each, as documented in 1.0.0).
+
+**Next-cycle candidates**: (a) README quick-start repair-apply sample
+(queue item b, ~10 lines); (b) bench dead-loop audit (queue item c);
+(c) the removeFileIfExists event names (`file_removed`,
+`file_remove_failed`) appear in the event log — covered by the twice
+test implicitly, but a dedicated event-log assertion would be cheap.

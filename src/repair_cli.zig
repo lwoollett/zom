@@ -13,6 +13,7 @@
 //! usage:
 //!   zom-repair --host H --port P --token HEX32 plan
 //!   zom-repair --host H --port P --token HEX32 apply [--no-backup]
+//!   (either subcommand may take --json for machine-readable output)
 
 const std = @import("std");
 const Io = std.Io;
@@ -22,14 +23,16 @@ const usage =
     \\zom-repair — drive the wire repair face against a running authority
     \\
     \\usage:
-    \\  zom-repair [--host H] [--port P] [--token HEX32] plan
-    \\  zom-repair [--host H] [--port P] [--token HEX32] apply [--no-backup]
+    \\  zom-repair [--host H] [--port P] [--token HEX32] plan [--json]
+    \\  zom-repair [--host H] [--port P] [--token HEX32] apply [--no-backup] [--json]
     \\
     \\  plan             dry run: print the server's repair actions and
     \\                   refused problems; touches nothing
     \\  apply            regenerate + apply the server-side plan (a
     \\                   backup lands on <db>.repair.bak unless
     \\                   --no-backup is given)
+    \\  --json           machine-readable output (one JSON object on
+    \\                   stdout; scripts should check the exit code)
     \\
     \\The authority must have allow_remote_repair enabled or every
     \\request is refused with permission_denied.
@@ -65,6 +68,11 @@ fn fmtRefusal(arena: std.mem.Allocator, r: zom.RepairRefusal) ![]const u8 {
     });
 }
 
+/// JSON face lives in `diagnostics/repair.zig` (shared with the runtime
+/// so tests and any consumer emit the SAME bytes): `planJson`,
+/// `outcomeJson`, `actionJson`, `refusalJson`. The CLI owns I/O, exit
+/// codes, and the prose face only.
+
 pub fn main(init: std.process.Init) !void {
     const io = init.io;
     const arena: std.mem.Allocator = init.arena.allocator();
@@ -74,6 +82,7 @@ pub fn main(init: std.process.Init) !void {
     var token: [16]u8 = @splat(0x67);
     var mode: []const u8 = "";
     var no_backup = false;
+    var as_json = false;
 
     var args: [64][]const u8 = undefined;
     var nargs: usize = 0;
@@ -105,6 +114,8 @@ pub fn main(init: std.process.Init) !void {
             mode = a;
         } else if (std.mem.eql(u8, a, "--no-backup")) {
             no_backup = true;
+        } else if (std.mem.eql(u8, a, "--json")) {
+            as_json = true;
         } else {
             try printUsageStderr(io);
             return error.Usage;
@@ -122,6 +133,13 @@ pub fn main(init: std.process.Init) !void {
     }
 
     const client = zom.Client.connect(std.heap.page_allocator, host, port, token) catch {
+        if (as_json) {
+            try out.print("{{\"error\":\"connect_failed\",\"host\":{s},\"port\":{d}}}\n", .{
+                try zom.repairJsonString(arena, host), port,
+            });
+            try out.flush();
+            std.process.exit(2);
+        }
         try out.print("cannot connect to the authority at {s}:{d} — is it serving with allow_remote_repair?\n", .{ host, port });
         try out.flush();
         return;
@@ -129,7 +147,25 @@ pub fn main(init: std.process.Init) !void {
     defer client.close();
 
     if (std.mem.eql(u8, mode, "plan")) {
-        const plan = try client.repairPlan();
+        const plan = client.repairPlan() catch |err| {
+            // Gate closed (permission_denied) and transport errors are
+            // the scriptable failure modes: in --json they come back as
+            // ONE error object with a non-zero exit — never a stack trace.
+            if (as_json) {
+                try out.print("{{\"error\":{s}}}\n", .{try zom.repairJsonString(arena, @errorName(err))});
+                try out.flush();
+                std.process.exit(2);
+            }
+            return err;
+        };
+        if (as_json) {
+            // Machine-readable: one JSON object, nothing else on stdout.
+            try out.print("{s}\n", .{try zom.repairPlanJson(arena, plan.actions, plan.refusals)});
+            try out.flush();
+            // Non-zero actions are the normal "work found" case, not a
+            // failure — exit 0; a script filters on the actions array.
+            return;
+        }
         try out.print("{d} action(s), {d} refused problem(s)\n", .{ plan.actions.len, plan.refusals.len });
         for (plan.actions) |action| {
             const line = try fmtAction(arena, action);
@@ -144,7 +180,19 @@ pub fn main(init: std.process.Init) !void {
     }
 
     if (std.mem.eql(u8, mode, "apply")) {
-        const outcome = try client.repairApply(no_backup);
+        const outcome = client.repairApply(no_backup) catch |err| {
+            if (as_json) {
+                try out.print("{{\"error\":{s}}}\n", .{try zom.repairJsonString(arena, @errorName(err))});
+                try out.flush();
+                std.process.exit(2);
+            }
+            return err;
+        };
+        if (as_json) {
+            try out.print("{s}\n", .{try zom.repairOutcomeJson(arena, outcome.applied, outcome.waiver_used, outcome.actions, outcome.problems)});
+            try out.flush();
+            return;
+        }
         try out.print("applied {d} action(s){s}; {d} leftover problem(s) (refused)\n", .{
             outcome.applied,
             if (outcome.waiver_used) " [NO-BACKUP WAIVER]" else " [backup written]",
