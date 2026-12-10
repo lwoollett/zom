@@ -378,7 +378,11 @@ try tx.commit(.{ .client_id = id, .request_id = rid, .request_seq = seq });
   `Server.allow_remote_repair` which defaults CLOSED — a remote
   session gets repair powers only when the operator opens the gate.
   Operators drive the same flow without writing Zig via the
-  **`zom-repair`** CLI (`plan` dry run, `apply [--no-backup]`).
+  **`zom-repair`** CLI (`plan` dry run, `apply [--no-backup]`; either
+  subcommand takes `--json` for machine-readable output — one JSON
+  object on stdout, `{"error":...}` with exit 2 on a refused or
+  failed request — so scripts can drive the flow and check the exit
+  code).
   v17 makes the apply reply a replay-proof: the server-regenerated
   plan's ACTION records ride back in `RepairApplyOutcome.actions` —
   WHAT was applied, not just a count (the CLI prints them).

@@ -3,7 +3,7 @@
 //! One process: embedded zom database + wire authority. The typed face
 //! seeds the dungeon; remote clients (the desk) drive it over the wire.
 //!
-//! Run:  zom-dungeon serve [--db PATH] [--wire 8400] [--token HEX32] [--seed]
+//! Run:  zom-dungeon serve [--db PATH] [--wire 8400] [--token HEX32] [--seed] [--allow-remote-repair]
 
 const std = @import("std");
 const zom = @import("zom");
@@ -15,6 +15,7 @@ pub fn run(io: std.Io, arena: std.mem.Allocator, args: []const []const u8) !void
     var port: u16 = model.default_wire_port;
     var token = model.default_token;
     var do_seed = false;
+    var allow_remote_repair = false;
 
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
@@ -30,6 +31,8 @@ pub fn run(io: std.Io, arena: std.mem.Allocator, args: []const []const u8) !void
             token = parseToken(args[i]) orelse return error.BadFlag;
         } else if (std.mem.eql(u8, a, "--seed")) {
             do_seed = true;
+        } else if (std.mem.eql(u8, a, "--allow-remote-repair")) {
+            allow_remote_repair = true;
         } else return error.BadFlag;
     }
 
@@ -50,6 +53,7 @@ pub fn run(io: std.Io, arena: std.mem.Allocator, args: []const []const u8) !void
 
     const server = try zom.Server.startOn(std.heap.page_allocator, db, token, port);
     defer server.stop();
+    server.allow_remote_repair = allow_remote_repair;
 
     const info = try db.inspect();
     std.debug.print(

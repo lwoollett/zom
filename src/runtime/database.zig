@@ -17,6 +17,7 @@ const Transaction = transaction_mod.Transaction;
 const schema_mod = @import("schema.zig");
 const migration_mod = @import("migration.zig");
 const le64 = schema_mod.le64;
+const c = std.c;
 
 const build_options = @import("zom_build_options");
 
@@ -1153,6 +1154,22 @@ pub const Database = struct {
         try stmt.bindText(1, dest_path);
         _ = try stmt.step();
         self.event_log.log("backup", "dest={s}", .{dest_path});
+    }
+
+    /// Remove `path` if it exists (missing file is success). libc
+    /// `unlink` — the runtime's public API stays free of the Zig 0.17
+    /// `Io` interface (the event-log precedent), and unlink exists on
+    /// every supported platform. Callers decide staleness policy; the
+    /// repair flow uses this to replace a previous `<db>.repair.bak`.
+    pub fn removeFileIfExists(self: *Database, path: []const u8) Error!void {
+        const z = std.fmt.allocPrintSentinel(self.allocator, "{s}", .{path}, 0) catch return error.OutOfMemory;
+        defer self.allocator.free(z);
+        if (c.unlink(z.ptr) == 0) {
+            self.event_log.log("file_removed", "path={s}", .{path});
+        } else if (c.errno(-1) != .NOENT) {
+            self.event_log.log("file_remove_failed", "path={s} errno={d}", .{ path, @intFromEnum(c.errno(-1)) });
+            return error.StorageError;
+        }
     }
 
     /// Fork/clone ("Database copies and restores" — the SECOND
