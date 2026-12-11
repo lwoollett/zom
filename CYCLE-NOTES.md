@@ -8,7 +8,30 @@ C) Build a small example project in examples/
 Read the dated entries below before starting — don't repeat, and check what
 the last cycle flagged for follow-up.
 
-## 2026-12-11 (cycle 12) — zigharness cross-compile gates (4 targets); zom untouched
+## 2026-12-11 (cycle 13) — ReleaseFast full-suite re-proof (standing fallback); zom tree otherwise untouched
+
+**What**: Queue empty since cycle 10 (cycles 11–12 were zigharness gate
+work, pushed but unmerged awaiting Luke). Per the standing fallback for
+several quiet cycles: ran the full suite under
+`-Doptimize=ReleaseFast` on main ccd1057 — the first RF re-proof since
+cycle 8, five cycles back. GREEN and real: fresh
+`ZIG_LOCAL_CACHE_DIR=/tmp/zigcache-cycle13` (content-keyed cache cannot
+replay), **45/45 steps succeeded, 408/408 tests passed**, exit 0,
+~17 min on the pi. The 3 `failed command:` lines are the documented
+benign fault-injection noise. No runtime code touched; nothing to
+re-prove flagged.
+
+**Learned**: `terminal(background=true, notify=...)` in this session
+cannot notify on completion (cron runner is stateless) — poll/wait via
+process_manage instead; wait windows clamp to 180s per call.
+
+**Gates**: RF as above (fresh cache). Debug + ReleaseSafe were last
+proven green cycle 8 and no code has changed since (git log ccd1057 is
+the last zom commit). Next-cycle candidates: still nothing on the zom
+queue; zigharness branches (cycle 11/12) sit unmerged — Luke's call per
+the standing merge rule. Item (e) remains parked.
+
+
 
 **What**: The cycle-11 flagged follow-up, done in ~/repos/zigharness
 (zig 0.17.1, main 469438b, tree clean): `zig build test -Dtarget=<t>` for
