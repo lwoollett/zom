@@ -8,6 +8,34 @@ C) Build a small example project in examples/
 Read the dated entries below before starting — don't repeat, and check what
 the last cycle flagged for follow-up.
 
+## 2026-12-11 (cycle 12) — zigharness cross-compile gates (4 targets); zom untouched
+
+**What**: The cycle-11 flagged follow-up, done in ~/repos/zigharness
+(zig 0.17.1, main 469438b, tree clean): `zig build test -Dtarget=<t>` for
+x86_64-linux-gnu, aarch64-linux-gnu, aarch64-macos, x86_64-macos. All four
+compile CLEAN — the only error lines are the expected foreign-binary spawn
+refusals (compile-before-spawn = compile PASSED, the zom precedent).
+aarch64-linux additionally ran the full suite for real: exit 0, green.
+The zom tree is untouched (queue empty since cycle 10; (e) parked).
+
+**Learned**: (1) On foreign targets the harness build summary reads
+`7/10 steps succeeded` with both failures being run steps — judge a
+cross-compile leg by the error lines, not the summary percentage.
+(2) A foreground command over 600s is promoted to a tracked background
+process — results still recoverable via process poll, don't re-run it.
+(3) The harness's aarch64-linux run prints a benign `llm: api error
+BadRequest` noise line yet exits 0 — exit code governs (same rule as zom's
+fault-injection `failed command:` noise). (4) zigharness now has its own
+CYCLE-NOTES.md (landed in this cycle's branch there) so its gates stop
+riding this file — but this entry stays as the cross-repo pointer.
+
+**Gates**: harness Debug 37/37 proven cycle 11; RS + RF proven cycle 11;
+cross-compile legs above this cycle. Branch:
+zigharness `dev/cycle12-crosscompile-gates` (commit f742a3b, pushed).
+Next-cycle candidates: zom queue empty; nothing pending on the harness
+per Luke's minimal direction — likely another re-proof cycle unless a
+new queue arrives.
+
 ## 2026-12-11 (cycle 11) — zigharness release-mode gates proven; zom queue empty
 
 **What**: zigharness (~/repos/zigharness) had only ever been gated in
