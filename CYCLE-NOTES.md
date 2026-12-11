@@ -8,6 +8,31 @@ C) Build a small example project in examples/
 Read the dated entries below before starting — don't repeat, and check what
 the last cycle flagged for follow-up.
 
+## 2026-12-11 (cycle 15) — ReleaseFast bench re-proof of the cycle-14 guards (standing fallback)
+
+**What**: Cycle 14 landed the bench commit-failure guards
+(`Bench.commitTx`/`assertNoFailures`, branch
+`dev/bench-dead-commit-guards`) gated in Debug + ReleaseSafe only —
+matching CI's bench-smoke, but the new alarm path had never executed at
+opt level. Per the standing fallback for a quiet queue (items (a)/(b)
+are zigharness work, (e) parked by Luke, (c)/(d) landed unmerged), ran
+`zig build bench -Doptimize=ReleaseFast` on the bench branch b592ca4
+with a FRESH cache (`ZIG_LOCAL_CACHE_DIR=/tmp/zigcache-cycle15`, the
+content-keyed cache cannot replay). GREEN and real: 4/4 steps, exit 0,
+all 11 workloads executed with live numbers, **zero COMMIT(S) FAILED
+alarms** — shared_collection_inserts 130 commits/s, member_key_updates
+123 commits/s, no dead loops. No code changed; nothing to commit beyond
+this entry.
+
+**Gates**: RF bench as above. Debug + ReleaseSafe suites were proven
+green on this exact tree in cycle 14 and no code has changed since.
+
+**Next-cycle candidates**: zom queue still empty — (e) parked, (c)/(d)
+sit on unmerged branches. All six cycle branches (9–14) remain unmerged
+awaiting Luke; when he says merge, sweep all of them per the standing
+rule. Zigharness items (a) MCP client and (b) Skills are landed there
+(cycle-11/12 branches); next zigharness slice only per Luke's call.
+
 ## 2026-12-11 (cycle 14) — bench audit: silent-commit-swallow guards + dead-code removal (queue item d)
 
 **What**: Audited all 11 `zig build bench` workloads for the
