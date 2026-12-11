@@ -8,6 +8,34 @@ C) Build a small example project in examples/
 Read the dated entries below before starting — don't repeat, and check what
 the last cycle flagged for follow-up.
 
+## 2026-12-11 (cycle 14) — bench audit: silent-commit-swallow guards + dead-code removal (queue item d)
+
+**What**: Audited all 11 `zig build bench` workloads for the
+silently-dead-loop pattern (the shared_collection_inserts catch-pattern
+precedent). No workload's loop was fully dead — every number moved and
+reflected real work — but the generalized hazard was live: 21 measurement
+commit sites did `_ = tx.commit() catch {}`, so a systematically failing
+commit would still record a sample and report *fast* commits/s. Only
+member_key_updates had a verify-backstop. Fix: `Bench.commitTx` (counts
+failures) + `Bench.assertNoFailures` (loud error + printed alarm at every
+workload's end); remote client commits already surfaced errors. Also
+removed dead code: `Counting` allocator wrapper + `counting` field (never
+used), `fmtNum`/`fmtMb` helpers, `Bench.conflicts`; traversal's `b.ops`
+is now printed (`traversed=10000`) instead of accumulated-into-void; the
+file header no longer promises p95/p99 + allocation counts it never
+reported. Negative-verified: forced `failed_commits=1` produced
+`repeated_reads: 1 COMMIT(S) FAILED — numbers above are NOT throughput`
+and aborted the workload; reverted.
+
+**Gates**: bench green Debug + ReleaseSafe (0 failure alarms, numbers
+consistent with pre-change); negative-verify above; `zig build test`
+Debug AND ReleaseSafe exit 0. Test binaries are unaffected by bench.zig
+(content-keyed cache replays them — legs cached, which is correct: no
+test input changed). Branch: `dev/bench-dead-commit-guards`.
+
+**Next-cycle candidates**: zom queue still empty otherwise; (e) parked
+per Luke. zigharness cycle-11/12 branches still unmerged awaiting Luke.
+
 ## 2026-12-11 (cycle 13) — ReleaseFast full-suite re-proof (standing fallback); zom tree otherwise untouched
 
 **What**: Queue empty since cycle 10 (cycles 11–12 were zigharness gate
