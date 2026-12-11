@@ -8,6 +8,30 @@ C) Build a small example project in examples/
 Read the dated entries below before starting — don't repeat, and check what
 the last cycle flagged for follow-up.
 
+## 2026-12-11 (cycle 11) — zigharness release-mode gates proven; zom queue empty
+
+**What**: zigharness (~/repos/zigharness) had only ever been gated in
+Debug; per the zom house rule the release modes must be proven too.
+Ran its full suite in ReleaseSafe AND ReleaseFast — both green,
+37/37 tests, real runs (fresh `ZIG_LOCAL_CACHE_DIR` so the
+content-keyed cache couldn't replay a cached green; the first
+ReleaseSafe attempt said `run test cached` and was discarded).
+Baseline: `zig version` 0.17.1, main at 469438b (trim tool), tree
+clean. Both standing features (MCP v2 client, Skills) shipped through
+cycle 9 — the harness feature list remains complete, nothing added
+per Luke's minimal-harness direction.
+
+**Learned**: zigharness has no CI and no CYCLE-NOTES.md of its own —
+release-mode gates for it have to ride this file (same pattern as the
+cycle-9 entry). No `-Dtarget=` cross-compile checks run for the
+harness yet; candidate follow-up if zom stays quiet.
+
+**Gates**: zigharness Debug exit 0 (fresh `touch src/tests.zig`,
+37/37 confirmed via cached binary), ReleaseSafe exit 0
+(37 pass / 37 total, fresh cache), ReleaseFast exit 0 (37 pass /
+37 total, fresh cache). zom itself untouched this cycle — work queue
+empty since cycle 10 (a) done, (d) done cycle 7, (e) parked.
+
 ## 2026-12-10 (cycle 10) — README repair-CLI quick-start (queue item c)
 
 **What**: The last open zom-queue item: the README Quick start now
