@@ -8,6 +8,35 @@ C) Build a small example project in examples/
 Read the dated entries below before starting — don't repeat, and check what
 the last cycle flagged for follow-up.
 
+## 2026-12-12 (cycle 16) — ReleaseFast full-suite re-proof (standing fallback); queue verified empty
+
+**What**: Queue verified empty before the re-proof: zigharness items (a)
+MCP client (v2-only, stdio) and (b) Skills are LANDED and merged to
+zigharness main (bde02ad, includes the dead-code cleanup); suite re-run
+green there (29/29, cached replay — no content changed since last
+proof). zom queue: (c) README quick-start and (d) bench dead-commit
+guards sit on unmerged branches (cycles 10/14), (e) parked by Luke,
+repair --json shipped as 1.0.1. So the standing fallback fired: full
+suite under `-Doptimize=ReleaseFast` on main c8d5a49, the first RF
+re-proof since cycle 13. GREEN and real: fresh
+`ZIG_LOCAL_CACHE_DIR=/tmp/zigcache-cycle16` (content-keyed cache cannot
+replay), **45/45 steps succeeded, exit 0**, ~15 min on the pi. The 3
+`failed command:` lines are the documented benign fault-injection noise
+(kill-writer x1 + race probe). No code changed; this entry is the only
+commit.
+
+**Learned**: the cycle runner cannot re-derive pass counts from a
+redirected build log — `zig build test` prints nothing per-suite unless
+`--summary all` is passed at RUN time, and the summary line lands on
+stdout after the run. If a log lacks counts, a cached `--summary all`
+re-run replays the proof legitimately (cached runs still print
+"45/45 steps succeeded" from real prior execution).
+
+**Next-cycle candidates**: nothing new — all six zom cycle branches
+(9–14 + readme/bench) remain unmerged awaiting Luke's "merge" sweep;
+zigharness is feature-complete per Luke's list. If the tree stays
+untouched, keep the RF re-proof cadence (every ~5 cycles).
+
 ## 2026-12-11 (cycle 15) — ReleaseFast bench re-proof of the cycle-14 guards (standing fallback)
 
 **What**: Cycle 14 landed the bench commit-failure guards
