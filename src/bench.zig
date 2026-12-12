@@ -1,11 +1,16 @@
 //! Performance evaluation suite ("Performance evaluation").
 //!
-//! `zig build bench` runs every workload from the spec's benchmark table
-//! against fresh databases and reports median/p95/p99 latency, throughput,
-//! conflict rates, allocation counts, and storage growth. No throughput
-//! target is asserted: numbers are reported for the declared build and
-//! durability settings. No read dependency or relationship validation is
-//! skipped for these measurements.
+//! `zig build bench` runs every workload against fresh databases and
+//! reports median latency, throughput, conflict rates, and storage
+//! growth. No throughput target is asserted: numbers are reported for
+//! the declared build and durability settings. No read dependency or
+//! relationship validation is skipped for these measurements.
+//!
+//! Every measurement commit goes through `Bench.commitTx`, which counts
+//! failures; each workload ends with `assertNoFailures`, so a
+//! systematically failing commit aborts the workload loudly instead of
+//! reporting fast numbers for work that never landed (the dead-bench
+//! catch-pattern).
 
 const std = @import("std");
 const Io = std.Io;
@@ -113,48 +118,6 @@ const Stats = struct {
     }
 };
 
-/// Allocation-counting wrapper (alloc/free events and bytes).
-const Counting = struct {
-    child: std.mem.Allocator,
-    allocations: u64 = 0,
-    allocated_bytes: u64 = 0,
-    frees: u64 = 0,
-
-    fn allocFn(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
-        const self: *Counting = @ptrCast(@alignCast(ctx));
-        self.allocations += 1;
-        self.allocated_bytes += len;
-        return self.child.rawAlloc(len, alignment, ret_addr);
-    }
-
-    fn resizeFn(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) bool {
-        const self: *Counting = @ptrCast(@alignCast(ctx));
-        return self.child.rawResize(memory, alignment, new_len, ret_addr);
-    }
-
-    fn remapFn(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) ?[*]u8 {
-        const self: *Counting = @ptrCast(@alignCast(ctx));
-        return self.child.rawRemap(memory, alignment, new_len, ret_addr);
-    }
-
-    fn freeFn(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
-        const self: *Counting = @ptrCast(@alignCast(ctx));
-        self.frees += 1;
-        self.child.rawFree(memory, alignment, ret_addr);
-    }
-
-    const vtable = std.mem.Allocator.VTable{
-        .alloc = allocFn,
-        .resize = resizeFn,
-        .remap = remapFn,
-        .free = freeFn,
-    };
-
-    fn allocator(self: *Counting) std.mem.Allocator {
-        return .{ .ptr = self, .vtable = &vtable };
-    }
-};
-
 const Bench = struct {
     io: Io,
     alloc: std.mem.Allocator, // arena for the whole run
@@ -162,10 +125,27 @@ const Bench = struct {
     path: [:0]u8,
     db: *zom.Database,
     session: zom.Session,
-    counting: Counting = .{ .child = std.heap.page_allocator },
     samples: Stats = .{},
     ops: u64 = 0,
-    conflicts: u64 = 0,
+    failed_commits: u64 = 0,
+
+    /// Measurement commits must never fail silently: a systematically
+    /// failing commit would still record a sample and report *fast*
+    /// numbers (the dead-bench catch-pattern; see shared_collection's
+    /// conflict-rate precedent). Every measurement commit goes through
+    /// here and `assertNoFailures` fails the workload loudly.
+    fn commitTx(self: *Bench, tx: anytype) void {
+        _ = tx.commit() catch {
+            self.failed_commits += 1;
+        };
+    }
+
+    fn assertNoFailures(self: *Bench, w: *Io.Writer, name: []const u8) !void {
+        if (self.failed_commits != 0) {
+            try w.print("  {s}: {d} COMMIT(S) FAILED — numbers above are NOT throughput\n\n", .{ name, self.failed_commits });
+            return error.BenchCommitFailed;
+        }
+    }
 
     fn open(io: Io, alloc: std.mem.Allocator, name: []const u8, register: bool) !Bench {
         const tmp = try BenchTmp.create(io, alloc);
@@ -203,14 +183,6 @@ const Bench = struct {
 
 fn fmtUs(ns: u64, buf: []u8) []const u8 {
     return std.fmt.bufPrint(buf, "{d:>9}.{d:0>1}", .{ ns / 1000, (ns % 1000) / 100 }) catch "?";
-}
-
-fn fmtNum(v: u64, buf: []u8) []const u8 {
-    return std.fmt.bufPrint(buf, "{d:>9}", .{v}) catch "?";
-}
-
-fn fmtMb(bytes: u64, buf: []u8) []const u8 {
-    return std.fmt.bufPrint(buf, "{d:>6}.{d:>1}M", .{ bytes / (1024 * 1024), (bytes % (1024 * 1024)) / (1024 * 102) }) catch "?";
 }
 
 var line_buf: [256]u8 = undefined;
@@ -264,7 +236,7 @@ fn benchRepeatedReads(io: Io, alloc: std.mem.Allocator, w: *Io.Writer) !void {
         while (i < n_objects) : (i += 1) {
             _ = try tx.create(Customer, .{ .name = "customer", .credit_limit = i });
         }
-        _ = tx.commit() catch {};
+        b.commitTx(&tx);
     }
     const size_before = b.fileSize("");
 
@@ -280,7 +252,7 @@ fn benchRepeatedReads(io: Io, alloc: std.mem.Allocator, w: *Io.Writer) !void {
             const r = try tx.readRaw(i);
             _ = r;
         }
-        _ = tx.commit() catch {};
+        b.commitTx(&tx);
         b.samples.record(alloc, now() - s);
     }
     const total_ns = now() - t0;
@@ -294,6 +266,7 @@ fn benchRepeatedReads(io: Io, alloc: std.mem.Allocator, w: *Io.Writer) !void {
         @as(u64, n_txns * n_objects) * std.time.ns_per_s / @max(total_ns, 1),
     });
     try w.print("  db_growth={d}B dataset={d} objects\n\n", .{ b.fileSize("") - size_before, n_objects });
+    try b.assertNoFailures(w, "repeated_reads");
 }
 
 fn benchTraversal(io: Io, alloc: std.mem.Allocator, w: *Io.Writer) !void {
@@ -311,7 +284,7 @@ fn benchTraversal(io: Io, alloc: std.mem.Allocator, w: *Io.Writer) !void {
         while (i < orders_per) : (i += 1) {
             _ = try tx.create(Order, .{ .order_number = i, .amount = 1, .customer = c });
         }
-        _ = tx.commit() catch {};
+        b.commitTx(&tx);
     }
 
     var round: u64 = 0;
@@ -321,16 +294,18 @@ fn benchTraversal(io: Io, alloc: std.mem.Allocator, w: *Io.Writer) !void {
         defer tx.deinit();
         const members = try tx.inverseOf(Ref(Customer).fromOid(c_oid), Order, .customer);
         b.ops += members.members.len;
-        _ = tx.commit() catch {};
+        b.commitTx(&tx);
         b.samples.record(alloc, now() - s);
     }
     var p50: [16]u8 = undefined;
-    try w.print("{s:<28} {d:>7} {s} per_inverse_of({d} members)\n\n", .{
+    try w.print("{s:<28} {d:>7} {s} per_inverse_of({d} members) traversed={d}\n\n", .{
         "reference_traversal",
         b.samples.samples.items.len,
         fmtUs(b.samples.percentile(0.50), &p50),
         orders_per,
+        b.ops,
     });
+    try b.assertNoFailures(w, "reference_traversal");
 }
 
 fn benchIndependentUpdates(io: Io, alloc: std.mem.Allocator, w: *Io.Writer) !void {
@@ -345,7 +320,7 @@ fn benchIndependentUpdates(io: Io, alloc: std.mem.Allocator, w: *Io.Writer) !voi
         while (i < n_objects) : (i += 1) {
             _ = try tx.create(Customer, .{ .name = "x", .credit_limit = i });
         }
-        _ = tx.commit() catch {};
+        b.commitTx(&tx);
     }
 
     var round: u64 = 0;
@@ -359,7 +334,7 @@ fn benchIndependentUpdates(io: Io, alloc: std.mem.Allocator, w: *Io.Writer) !voi
         try zom.codec.encode(Customer, alloc, &value, &payload);
         _ = r;
         try tx.updateRaw(round + 1, 10001, 1, payload.items);
-        _ = tx.commit() catch {};
+        b.commitTx(&tx);
         b.samples.record(alloc, now() - s);
     }
     var p50: [16]u8 = undefined;
@@ -369,6 +344,7 @@ fn benchIndependentUpdates(io: Io, alloc: std.mem.Allocator, w: *Io.Writer) !voi
         fmtUs(b.samples.percentile(0.50), &p50),
         b.samples.samples.items.len * std.time.ns_per_s / @max(b.samples.total(), 1),
     });
+    try b.assertNoFailures(w, "independent_updates");
 }
 
 fn benchSharedCollectionInserts(io: Io, alloc: std.mem.Allocator, w: *Io.Writer) !void {
@@ -381,7 +357,7 @@ fn benchSharedCollectionInserts(io: Io, alloc: std.mem.Allocator, w: *Io.Writer)
         var tx = try b.session.begin(.read_write);
         defer tx.deinit();
         dict_oid = (try tx.createDict(Order, i64)).oid;
-        _ = tx.commit() catch {};
+        b.commitTx(&tx);
     }
 
     // Contention-free inserts into one shared dictionary; the paired
@@ -394,7 +370,7 @@ fn benchSharedCollectionInserts(io: Io, alloc: std.mem.Allocator, w: *Io.Writer)
         const key: i64 = @intCast(round);
         const o = try tx.create(Order, .{ .order_number = key, .amount = 1, .customer = null });
         try tx.dictPut(zom.DictRef(Order, i64).fromOid(dict_oid), key, o);
-        _ = tx.commit() catch {};
+        b.commitTx(&tx);
         b.samples.record(alloc, now() - s);
     }
 
@@ -443,6 +419,7 @@ fn benchSharedCollectionInserts(io: Io, alloc: std.mem.Allocator, w: *Io.Writer)
         conflicts,
         @as(u64, 50),
     });
+    try b.assertNoFailures(w, "shared_collection_inserts");
 }
 
 fn benchSeqInPlaceStorm(io: Io, alloc: std.mem.Allocator, w: *Io.Writer) !void {
@@ -466,7 +443,7 @@ fn benchSeqInPlaceStorm(io: Io, alloc: std.mem.Allocator, w: *Io.Writer) !void {
             try tx.seqAppend(seq, o);
         }
         seq_oid = seq.oid;
-        _ = tx.commit() catch {};
+        b.commitTx(&tx);
     }
 
     const seq = zom.SeqRef(Order).fromOid(seq_oid);
@@ -481,10 +458,11 @@ fn benchSeqInPlaceStorm(io: Io, alloc: std.mem.Allocator, w: *Io.Writer) !void {
             try tx.seqRemoveAt(seq, j);
             try tx.seqInsertAt(seq, @as(u64, zom.randomBelow(@intCast(i))), member);
         }
-        _ = tx.commit() catch {};
+        b.commitTx(&tx);
     }
     const dt = now() - t0;
     try w.print("seq_inplace_storm: {d} in-place ops on {d} entries: {d} us total\n", .{ n, n, dt / 1000 });
+    try b.assertNoFailures(w, "seq_inplace_storm");
 }
 
 fn benchMemberKeyUpdates(io: Io, alloc: std.mem.Allocator, w: *Io.Writer) !void {
@@ -504,7 +482,7 @@ fn benchMemberKeyUpdates(io: Io, alloc: std.mem.Allocator, w: *Io.Writer) !void 
             const o = try tx.create(Order, .{ .order_number = i, .amount = 1, .customer = c });
             try order_oids.append(alloc, o.oid);
         }
-        _ = tx.commit() catch {};
+        b.commitTx(&tx);
     }
 
     // Rekey every order (member-key + edge + version maintenance per commit).
@@ -514,7 +492,7 @@ fn benchMemberKeyUpdates(io: Io, alloc: std.mem.Allocator, w: *Io.Writer) !void 
         var tx = try b.session.begin(.read_write);
         defer tx.deinit();
         try tx.set(Ref(Order).fromOid(order_oids.items[round]), .order_number, @as(i64, @intCast(round)) + 100_000);
-        _ = tx.commit() catch {};
+        b.commitTx(&tx);
         b.samples.record(alloc, now() - s);
     }
 
@@ -522,7 +500,7 @@ fn benchMemberKeyUpdates(io: Io, alloc: std.mem.Allocator, w: *Io.Writer) !void 
     var tx = try b.session.begin(.read_only);
     defer tx.deinit();
     const count = try tx.mkCount(Ref(Customer).fromOid(c_oid), Order, .customer);
-    _ = tx.commit() catch {};
+    b.commitTx(&tx);
     if (count != n) {
         try w.print("  member_key MISMATCH: {d} != {d}\n", .{ count, n });
         return error.BenchMismatch;
@@ -535,6 +513,7 @@ fn benchMemberKeyUpdates(io: Io, alloc: std.mem.Allocator, w: *Io.Writer) !void 
         fmtUs(b.samples.percentile(0.50), &p50),
         b.samples.samples.items.len * std.time.ns_per_s / @max(b.samples.total(), 1),
     });
+    try b.assertNoFailures(w, "member_key_updates");
 }
 
 fn benchCascadeDeletes(io: Io, alloc: std.mem.Allocator, w: *Io.Writer) !void {
@@ -556,7 +535,7 @@ fn benchCascadeDeletes(io: Io, alloc: std.mem.Allocator, w: *Io.Writer) !void {
                 _ = try tx.create(Order, .{ .order_number = k, .amount = 1, .customer = c });
             }
         }
-        _ = tx.commit() catch {};
+        b.commitTx(&tx);
     }
 
     var round: u64 = 0;
@@ -565,7 +544,7 @@ fn benchCascadeDeletes(io: Io, alloc: std.mem.Allocator, w: *Io.Writer) !void {
         var tx = try b.session.begin(.read_write);
         defer tx.deinit();
         try tx.delete(Ref(Customer).fromOid(parent_oids.items[round]));
-        _ = tx.commit() catch {};
+        b.commitTx(&tx);
         b.samples.record(alloc, now() - s);
     }
 
@@ -577,6 +556,7 @@ fn benchCascadeDeletes(io: Io, alloc: std.mem.Allocator, w: *Io.Writer) !void {
         @as(u64, children_per) + 1,
         b.fileSize(""),
     });
+    try b.assertNoFailures(w, "parent_child_deletion");
 }
 
 fn benchRemoteReads(io: Io, alloc: std.mem.Allocator, w: *Io.Writer) !void {
@@ -592,7 +572,7 @@ fn benchRemoteReads(io: Io, alloc: std.mem.Allocator, w: *Io.Writer) !void {
         while (i < n_objects) : (i += 1) {
             _ = try tx.create(Customer, .{ .name = "r", .credit_limit = i });
         }
-        _ = tx.commit() catch {};
+        b.commitTx(&tx);
     }
 
     const server = try zom.Server.start(std.heap.page_allocator, b.db, @splat(7));
@@ -627,6 +607,7 @@ fn benchRemoteReads(io: Io, alloc: std.mem.Allocator, w: *Io.Writer) !void {
         per_batch_bytes,
         @as(u64, 100) - per_batch_bytes * 100 / @max(cold_bytes, 1),
     });
+    try b.assertNoFailures(w, "remote_batched_reads");
 }
 
 const FanCollector = struct {
@@ -657,7 +638,7 @@ fn benchNotifications(io: Io, alloc: std.mem.Allocator, w: *Io.Writer) !void {
         while (i < changed_per_commit) : (i += 1) {
             _ = try tx.create(Customer, .{ .name = "n", .credit_limit = 0 });
         }
-        _ = tx.commit() catch {};
+        b.commitTx(&tx);
         b.samples.record(alloc, now() - s);
     }
 
@@ -677,6 +658,11 @@ fn benchNotifications(io: Io, alloc: std.mem.Allocator, w: *Io.Writer) !void {
         @as(u64, commits * changed_per_commit * 8),
         @as(u64, changed_per_commit),
     });
+    if (total != commits * changed_per_commit * 8) {
+        try w.print("  notification_fanout MISMATCH: delivered {d} != expected {d}\n", .{ total, commits * changed_per_commit * 8 });
+        return error.BenchMismatch;
+    }
+    try b.assertNoFailures(w, "notification_fanout");
 }
 
 fn benchLongReaders(io: Io, alloc: std.mem.Allocator, w: *Io.Writer) !void {
@@ -690,7 +676,7 @@ fn benchLongReaders(io: Io, alloc: std.mem.Allocator, w: *Io.Writer) !void {
         while (i < 100) : (i += 1) {
             _ = try tx.create(Customer, .{ .name = "w", .credit_limit = i });
         }
-        _ = tx.commit() catch {};
+        b.commitTx(&tx);
     }
 
     // Hold a read snapshot open while the writer commits repeatedly; the
@@ -705,7 +691,7 @@ fn benchLongReaders(io: Io, alloc: std.mem.Allocator, w: *Io.Writer) !void {
         var tx = try b.session.begin(.read_write);
         defer tx.deinit();
         try tx.set(Ref(Customer).fromOid(.{ .database_id = b.db.db_id, .serial = 1 }), .credit_limit, @as(i64, @intCast(round)));
-        _ = tx.commit() catch {};
+        b.commitTx(&tx);
         b.samples.record(alloc, now() - s);
     }
 
@@ -717,6 +703,7 @@ fn benchLongReaders(io: Io, alloc: std.mem.Allocator, w: *Io.Writer) !void {
         @as(u64, 200),
         fmtUs(b.samples.percentile(0.50), &line_buf),
     });
+    try b.assertNoFailures(w, "long_running_readers");
 }
 
 fn benchMigration(io: Io, alloc: std.mem.Allocator, w: *Io.Writer) !void {
@@ -731,7 +718,7 @@ fn benchMigration(io: Io, alloc: std.mem.Allocator, w: *Io.Writer) !void {
         while (i < n) : (i += 1) {
             _ = try tx.create(ItemV1, .{ .a = i });
         }
-        _ = tx.commit() catch {};
+        b.commitTx(&tx);
     }
 
     const plan = zom.MigrationPlan{
@@ -750,6 +737,7 @@ fn benchMigration(io: Io, alloc: std.mem.Allocator, w: *Io.Writer) !void {
             @as(u64, n),
             @as(u64, n) * std.time.ns_per_s / @max(offline, 1),
         });
+        try b.assertNoFailures(w, "schema_migration/offline");
     }
 
     // Online: shadow in batches of 500 while transactions keep committing,
@@ -765,7 +753,9 @@ fn benchMigration(io: Io, alloc: std.mem.Allocator, w: *Io.Writer) !void {
         while (i < 200) : (i += 1) {
             _ = try tx2.create(ItemV1, .{ .a = i });
         }
-        _ = tx2.commit() catch {};
+        _ = tx2.commit() catch {
+            b.failed_commits += 1;
+        };
 
         const s = now();
         var shadowed: u64 = 0;
@@ -783,5 +773,6 @@ fn benchMigration(io: Io, alloc: std.mem.Allocator, w: *Io.Writer) !void {
             @as(u64, n + 200),
             @as(u64, n + 200) * std.time.ns_per_s / @max(online, 1),
         });
+        try b.assertNoFailures(w, "schema_migration/online");
     }
 }

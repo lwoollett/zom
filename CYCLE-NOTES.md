@@ -8,6 +8,203 @@ C) Build a small example project in examples/
 Read the dated entries below before starting — don't repeat, and check what
 the last cycle flagged for follow-up.
 
+## 2026-12-12 (cycle 16) — ReleaseFast full-suite re-proof (standing fallback); queue verified empty
+
+**What**: Queue verified empty before the re-proof: zigharness items (a)
+MCP client (v2-only, stdio) and (b) Skills are LANDED and merged to
+zigharness main (bde02ad, includes the dead-code cleanup); suite re-run
+green there (29/29, cached replay — no content changed since last
+proof). zom queue: (c) README quick-start and (d) bench dead-commit
+guards sit on unmerged branches (cycles 10/14), (e) parked by Luke,
+repair --json shipped as 1.0.1. So the standing fallback fired: full
+suite under `-Doptimize=ReleaseFast` on main c8d5a49, the first RF
+re-proof since cycle 13. GREEN and real: fresh
+`ZIG_LOCAL_CACHE_DIR=/tmp/zigcache-cycle16` (content-keyed cache cannot
+replay), **45/45 steps succeeded, exit 0**, ~15 min on the pi. The 3
+`failed command:` lines are the documented benign fault-injection noise
+(kill-writer x1 + race probe). No code changed; this entry is the only
+commit.
+
+**Learned**: the cycle runner cannot re-derive pass counts from a
+redirected build log — `zig build test` prints nothing per-suite unless
+`--summary all` is passed at RUN time, and the summary line lands on
+stdout after the run. If a log lacks counts, a cached `--summary all`
+re-run replays the proof legitimately (cached runs still print
+"45/45 steps succeeded" from real prior execution).
+
+**Next-cycle candidates**: nothing new — all six zom cycle branches
+(9–14 + readme/bench) remain unmerged awaiting Luke's "merge" sweep;
+zigharness is feature-complete per Luke's list. If the tree stays
+untouched, keep the RF re-proof cadence (every ~5 cycles).
+
+## 2026-12-11 (cycle 15) — ReleaseFast bench re-proof of the cycle-14 guards (standing fallback)
+
+**What**: Cycle 14 landed the bench commit-failure guards
+(`Bench.commitTx`/`assertNoFailures`, branch
+`dev/bench-dead-commit-guards`) gated in Debug + ReleaseSafe only —
+matching CI's bench-smoke, but the new alarm path had never executed at
+opt level. Per the standing fallback for a quiet queue (items (a)/(b)
+are zigharness work, (e) parked by Luke, (c)/(d) landed unmerged), ran
+`zig build bench -Doptimize=ReleaseFast` on the bench branch b592ca4
+with a FRESH cache (`ZIG_LOCAL_CACHE_DIR=/tmp/zigcache-cycle15`, the
+content-keyed cache cannot replay). GREEN and real: 4/4 steps, exit 0,
+all 11 workloads executed with live numbers, **zero COMMIT(S) FAILED
+alarms** — shared_collection_inserts 130 commits/s, member_key_updates
+123 commits/s, no dead loops. No code changed; nothing to commit beyond
+this entry.
+
+**Gates**: RF bench as above. Debug + ReleaseSafe suites were proven
+green on this exact tree in cycle 14 and no code has changed since.
+
+**Next-cycle candidates**: zom queue still empty — (e) parked, (c)/(d)
+sit on unmerged branches. All six cycle branches (9–14) remain unmerged
+awaiting Luke; when he says merge, sweep all of them per the standing
+rule. Zigharness items (a) MCP client and (b) Skills are landed there
+(cycle-11/12 branches); next zigharness slice only per Luke's call.
+
+## 2026-12-11 (cycle 14) — bench audit: silent-commit-swallow guards + dead-code removal (queue item d)
+
+**What**: Audited all 11 `zig build bench` workloads for the
+silently-dead-loop pattern (the shared_collection_inserts catch-pattern
+precedent). No workload's loop was fully dead — every number moved and
+reflected real work — but the generalized hazard was live: 21 measurement
+commit sites did `_ = tx.commit() catch {}`, so a systematically failing
+commit would still record a sample and report *fast* commits/s. Only
+member_key_updates had a verify-backstop. Fix: `Bench.commitTx` (counts
+failures) + `Bench.assertNoFailures` (loud error + printed alarm at every
+workload's end); remote client commits already surfaced errors. Also
+removed dead code: `Counting` allocator wrapper + `counting` field (never
+used), `fmtNum`/`fmtMb` helpers, `Bench.conflicts`; traversal's `b.ops`
+is now printed (`traversed=10000`) instead of accumulated-into-void; the
+file header no longer promises p95/p99 + allocation counts it never
+reported. Negative-verified: forced `failed_commits=1` produced
+`repeated_reads: 1 COMMIT(S) FAILED — numbers above are NOT throughput`
+and aborted the workload; reverted.
+
+**Gates**: bench green Debug + ReleaseSafe (0 failure alarms, numbers
+consistent with pre-change); negative-verify above; `zig build test`
+Debug AND ReleaseSafe exit 0. Test binaries are unaffected by bench.zig
+(content-keyed cache replays them — legs cached, which is correct: no
+test input changed). Branch: `dev/bench-dead-commit-guards`.
+
+**Next-cycle candidates**: zom queue still empty otherwise; (e) parked
+per Luke. zigharness cycle-11/12 branches still unmerged awaiting Luke.
+
+## 2026-12-11 (cycle 13) — ReleaseFast full-suite re-proof (standing fallback); zom tree otherwise untouched
+
+**What**: Queue empty since cycle 10 (cycles 11–12 were zigharness gate
+work, pushed but unmerged awaiting Luke). Per the standing fallback for
+several quiet cycles: ran the full suite under
+`-Doptimize=ReleaseFast` on main ccd1057 — the first RF re-proof since
+cycle 8, five cycles back. GREEN and real: fresh
+`ZIG_LOCAL_CACHE_DIR=/tmp/zigcache-cycle13` (content-keyed cache cannot
+replay), **45/45 steps succeeded, 408/408 tests passed**, exit 0,
+~17 min on the pi. The 3 `failed command:` lines are the documented
+benign fault-injection noise. No runtime code touched; nothing to
+re-prove flagged.
+
+**Learned**: `terminal(background=true, notify=...)` in this session
+cannot notify on completion (cron runner is stateless) — poll/wait via
+process_manage instead; wait windows clamp to 180s per call.
+
+**Gates**: RF as above (fresh cache). Debug + ReleaseSafe were last
+proven green cycle 8 and no code has changed since (git log ccd1057 is
+the last zom commit). Next-cycle candidates: still nothing on the zom
+queue; zigharness branches (cycle 11/12) sit unmerged — Luke's call per
+the standing merge rule. Item (e) remains parked.
+
+
+
+**What**: The cycle-11 flagged follow-up, done in ~/repos/zigharness
+(zig 0.17.1, main 469438b, tree clean): `zig build test -Dtarget=<t>` for
+x86_64-linux-gnu, aarch64-linux-gnu, aarch64-macos, x86_64-macos. All four
+compile CLEAN — the only error lines are the expected foreign-binary spawn
+refusals (compile-before-spawn = compile PASSED, the zom precedent).
+aarch64-linux additionally ran the full suite for real: exit 0, green.
+The zom tree is untouched (queue empty since cycle 10; (e) parked).
+
+**Learned**: (1) On foreign targets the harness build summary reads
+`7/10 steps succeeded` with both failures being run steps — judge a
+cross-compile leg by the error lines, not the summary percentage.
+(2) A foreground command over 600s is promoted to a tracked background
+process — results still recoverable via process poll, don't re-run it.
+(3) The harness's aarch64-linux run prints a benign `llm: api error
+BadRequest` noise line yet exits 0 — exit code governs (same rule as zom's
+fault-injection `failed command:` noise). (4) zigharness now has its own
+CYCLE-NOTES.md (landed in this cycle's branch there) so its gates stop
+riding this file — but this entry stays as the cross-repo pointer.
+
+**Gates**: harness Debug 37/37 proven cycle 11; RS + RF proven cycle 11;
+cross-compile legs above this cycle. Branch:
+zigharness `dev/cycle12-crosscompile-gates` (commit f742a3b, pushed).
+Next-cycle candidates: zom queue empty; nothing pending on the harness
+per Luke's minimal direction — likely another re-proof cycle unless a
+new queue arrives.
+
+## 2026-12-11 (cycle 11) — zigharness release-mode gates proven; zom queue empty
+
+**What**: zigharness (~/repos/zigharness) had only ever been gated in
+Debug; per the zom house rule the release modes must be proven too.
+Ran its full suite in ReleaseSafe AND ReleaseFast — both green,
+37/37 tests, real runs (fresh `ZIG_LOCAL_CACHE_DIR` so the
+content-keyed cache couldn't replay a cached green; the first
+ReleaseSafe attempt said `run test cached` and was discarded).
+Baseline: `zig version` 0.17.1, main at 469438b (trim tool), tree
+clean. Both standing features (MCP v2 client, Skills) shipped through
+cycle 9 — the harness feature list remains complete, nothing added
+per Luke's minimal-harness direction.
+
+**Learned**: zigharness has no CI and no CYCLE-NOTES.md of its own —
+release-mode gates for it have to ride this file (same pattern as the
+cycle-9 entry). No `-Dtarget=` cross-compile checks run for the
+harness yet; candidate follow-up if zom stays quiet.
+
+**Gates**: zigharness Debug exit 0 (fresh `touch src/tests.zig`,
+37/37 confirmed via cached binary), ReleaseSafe exit 0
+(37 pass / 37 total, fresh cache), ReleaseFast exit 0 (37 pass /
+37 total, fresh cache). zom itself untouched this cycle — work queue
+empty since cycle 10 (a) done, (d) done cycle 7, (e) parked.
+
+## 2026-12-10 (cycle 10) — README repair-CLI quick-start (queue item c)
+
+**What**: The last open zom-queue item: the README Quick start now
+shows the repair CLI end-to-end. New subsection
+"Repairing a database with `zom-repair`" right after the embedded
+demo output: why derived state can diverge (out-of-band damage), the
+two commands (plan dry run / apply, gate = `allow_remote_repair`,
+default CLOSED), a REAL captured session (edge rows deleted out-of-band
+on a two-order database → plan shows 2 insert_edge actions → apply
+writes the backup and replays them → a second plan is clean), the
+`--json` face, and a pointer to the Remote-access section for the
+protocol face. Docs-only — no runtime code touched.
+
+**How the capture was done**: a throwaway serve-probe
+(`probe_repair_demo.zig` + a `probe-repair` build step, both DELETED
+before commit; the pattern is the MCP handoff precedent) seeded the
+demo DB, damaged `reference_edges` exactly like
+`tests/remote_repair_test.zig`, served on a fixed port with the gate
+open, then `zom-repair plan`/`apply`/`plan` were run live and their
+stdout pasted verbatim into the README. The post-apply plan returning
+`0 action(s)` is the convergence proof, not a staged output.
+
+**Learned**: (1) The stale-`options.zig` cache failure struck again
+(`unable to load options.zig` for an o/<hash> path right after a
+build) — `rm -rf .zig-cache/h` + rebuild fixed it instantly, exactly
+as recorded for 2026-12-06. (2) Raw `zig build-exe` with the vendored
+sqlite C file fights the module wiring (`C source file has no parent
+module` with any -M flag arrangement tried) — adding a temporary
+build.zig step that imports the `mod` module is the 30-second path
+for throwaway probes. (3) 0.17: `std.Thread.sleep` does not exist on
+the process main face — `Io.sleep(io, .fromMilliseconds(n), .awake)`
+is the wait primitive.
+
+**Gates**: `zig build test` Debug exit 0 AND ReleaseSafe exit 0
+(re-ran RS after a tool timeout killed the first attempt mid-build;
+the second run completed clean — `RS_EXIT=0`). Docs-only — no runtime
+code touched, suites are a re-proof of an unchanged tree.
+Work queue now EMPTY again: (c) done; (d) bench audit and everything
+else landed in cycles 7–9; (e) stays parked per Luke.
+
 ## 2026-12-07 (later cycle) — CHANGELOG.md + prune-script lock (the flagged trio)
 
 **What**: (1) **CHANGELOG.md** — the last cycle's candidate (a): the
