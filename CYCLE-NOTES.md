@@ -8,9 +8,53 @@ C) Build a small example project in examples/
 Read the dated entries below before starting — don't repeat, and check what
 the last cycle flagged for follow-up.
 
-<<<<<<< HEAD
-<<<<<<< HEAD
-<<<<<<< HEAD
+## 2026-12-12 (cycle 18) — ReleaseFast re-proof green on fresh cache; queue still empty
+
+**What**: The standing fallback fired on schedule (cycle 16 was the last
+RF full-suite re-proof; cadence ~every 5 cycles). Queue verified empty
+first: zom main unmoved at 89879ff (cycle 17's notes commit), working
+tree clean, no concurrent agent, zigharness main unmoved at bde02ad, and
+the seven unmerged zom dev branches unchanged — still awaiting Luke's
+merge sweep. Ran the full suite under `-Doptimize=ReleaseFast` on main
+89879ff with a FRESH cache (`ZIG_LOCAL_CACHE_DIR=/tmp/zigcache-cycle18`,
+content-keyed cache cannot replay). GREEN and real: exit 0, no
+"run test cached" lines, zero `error:`/`FAIL` (the `failed command:`
+lines are the known-benign fault-injection noise), ~17 min on the pi.
+No code changed; this entry is the only commit on `dev/cycle18-notes`.
+
+**Learned**: the >600s foreground cap again promoted nothing — a
+background process_manage `wait` loop (180s windows) covered the run
+cleanly; keep using background+wait for full-suite proofs.
+
+**Next-cycle candidates**: unchanged — Luke's merge sweep of the seven
+unmerged branches (9–16, readme/bench) remains the only pending zom
+work; zigharness stays feature-complete per Luke's list.
+
+## 2026-12-12 (cycle 17) — drift check clean; fresh-cache Debug suite re-proof on main
+
+**What**: Queue verified still empty with no drift anywhere: zom main
+unmoved at c8d5a49 since cycle 16's RF re-proof, zigharness main unmoved
+at bde02ad (MCP v2 + Skills landed), working trees clean, no concurrent
+agent, and the six zom cycle branches (9–16 + readme/bench) remain
+unmerged awaiting Luke's merge sweep. The standing fallback (RF
+re-proof) did NOT fire — cycle 16 re-proved this exact main commit only
+hours ago and the cadence rule is every ~5 cycles, so instead ran a
+cheap real proof: `zig build test` **Debug** on main c8d5a49 with a
+fresh cache (`ZIG_LOCAL_CACHE_DIR=/tmp/zigcache-cycle17`, content-keyed
+cache cannot replay). GREEN and real: **45/45 steps succeeded, 408/408
+tests passed, exit 0**, ~7 min on the pi. No code changed; this entry is
+the only commit on `dev/cycle17-notes`.
+
+**Learned**: nothing new — the poll/wait discipline for >600s builds
+already in the skill worked as written.
+
+**Next-cycle candidates**: unchanged — the only pending zom work is
+Luke's merge sweep of the unmerged dev branches (9–16, readme/bench,
+plus this one). Keep the RF re-proof cadence (~every 5 cycles; last
+fired cycle 16, so next natural slot ≈ cycle 21). zigharness stays
+feature-complete per Luke's list — nothing starts there without his
+say-so.
+
 ## 2026-12-12 (cycle 16) — ReleaseFast full-suite re-proof (standing fallback); queue verified empty
 
 **What**: Queue verified empty before the re-proof: zigharness items (a)
@@ -207,7 +251,7 @@ the second run completed clean — `RS_EXIT=0`). Docs-only — no runtime
 code touched, suites are a re-proof of an unchanged tree.
 Work queue now EMPTY again: (c) done; (d) bench audit and everything
 else landed in cycles 7–9; (e) stays parked per Luke.
-=======
+
 ## 2026-12-10 — cycle 9: zigharness skills (the last on-list feature)
 
 **What**: Picked zigharness queue item (b) — **Skills** — since MCP
@@ -255,57 +299,7 @@ output (queue item c, still open); (b) bench dead-loop audit (queue
 item d, still open); (c) zigharness is now feature-complete per
 Luke's list — future cycles should default to zom-side work and only
 touch zigharness on Luke's direction.
->>>>>>> dev/cycle9-zigharness-skills-notes
-=======
-=======
-## 2026-12-12 (cycle 18) — ReleaseFast re-proof green on fresh cache; queue still empty
 
-**What**: The standing fallback fired on schedule (cycle 16 was the last
-RF full-suite re-proof; cadence ~every 5 cycles). Queue verified empty
-first: zom main unmoved at 89879ff (cycle 17's notes commit), working
-tree clean, no concurrent agent, zigharness main unmoved at bde02ad, and
-the seven unmerged zom dev branches unchanged — still awaiting Luke's
-merge sweep. Ran the full suite under `-Doptimize=ReleaseFast` on main
-89879ff with a FRESH cache (`ZIG_LOCAL_CACHE_DIR=/tmp/zigcache-cycle18`,
-content-keyed cache cannot replay). GREEN and real: exit 0, no
-"run test cached" lines, zero `error:`/`FAIL` (the `failed command:`
-lines are the known-benign fault-injection noise), ~17 min on the pi.
-No code changed; this entry is the only commit on `dev/cycle18-notes`.
-
-**Learned**: the >600s foreground cap again promoted nothing — a
-background process_manage `wait` loop (180s windows) covered the run
-cleanly; keep using background+wait for full-suite proofs.
-
-**Next-cycle candidates**: unchanged — Luke's merge sweep of the seven
-unmerged branches (9–16, readme/bench) remains the only pending zom
-work; zigharness stays feature-complete per Luke's list.
-
->>>>>>> dev/cycle18-notes
-## 2026-12-12 (cycle 17) — drift check clean; fresh-cache Debug suite re-proof on main
-
-**What**: Queue verified still empty with no drift anywhere: zom main
-unmoved at c8d5a49 since cycle 16's RF re-proof, zigharness main unmoved
-at bde02ad (MCP v2 + Skills landed), working trees clean, no concurrent
-agent, and the six zom cycle branches (9–16 + readme/bench) remain
-unmerged awaiting Luke's merge sweep. The standing fallback (RF
-re-proof) did NOT fire — cycle 16 re-proved this exact main commit only
-hours ago and the cadence rule is every ~5 cycles, so instead ran a
-cheap real proof: `zig build test` **Debug** on main c8d5a49 with a
-fresh cache (`ZIG_LOCAL_CACHE_DIR=/tmp/zigcache-cycle17`, content-keyed
-cache cannot replay). GREEN and real: **45/45 steps succeeded, 408/408
-tests passed, exit 0**, ~7 min on the pi. No code changed; this entry is
-the only commit on `dev/cycle17-notes`.
-
-**Learned**: nothing new — the poll/wait discipline for >600s builds
-already in the skill worked as written.
-
-**Next-cycle candidates**: unchanged — the only pending zom work is
-Luke's merge sweep of the unmerged dev branches (9–16, readme/bench,
-plus this one). Keep the RF re-proof cadence (~every 5 cycles; last
-fired cycle 16, so next natural slot ≈ cycle 21). zigharness stays
-feature-complete per Luke's list — nothing starts there without his
-say-so.
->>>>>>> dev/cycle17-notes
 
 ## 2026-12-07 (later cycle) — CHANGELOG.md + prune-script lock (the flagged trio)
 
@@ -4030,68 +4024,6 @@ found); (b) refresh the cron prompt's work queue (stale seven cycles);
 (c) fork/clone has no wire face — if a remote consumer ever needs it,
 that is a protocol-v20 decision, not a bug.
 
-<<<<<<< HEAD
-## 2026-12-09 (improvement cycle, #8) — ReleaseFast full-suite re-proof; queue still empty
-
-**What**: Arrived to a clean tree on main (11168b6), no concurrent
-session. Re-checked the cron queue: (a) landed (baf3059,
-verifyChangeBatchExtents), (b) landed (dungeon_wire_test two-client
-move race), (c) landed (logEventWire/readQuestLogWire on v12 seq ops;
-readWireLog remains only for the pager stream, which is the outbox's
-legitimate use), (d) still PARKED by Luke's decision. Per this entry's
-own last-cycle recommendation, the cycle went to a ReleaseFast
-full-suite run instead — the first since the 2026-12-09 audit, and the
-first since dev/ci-releasefast added RF to the CI matrix, so this
-locally proves the new CI leg's workload.
-
-**Verified**: `zig build test -Doptimize=ReleaseFast` exit 0 (log
-/tmp/zom-rf-test.log; the 3 "failed command" lines are the intentional
-SIGKILL durability + fault-injection children; signaled=9 ×2 as
-expected). Working tree untouched by the run; no repo-code changes this
-cycle. Docs-only commit (this entry) on a dev branch per the no-force
-rule.
-
-**Next-cycle candidates**: unchanged — (a) refresh the cron prompt's
-work queue (now eight cycles stale); (b) 1.0 post-release follow-ups
-are Luke's call (parked vector layer, publish logistics); (c) if a
-future cycle still finds nothing, leave the tree alone — empty cycles
-are cheaper than forced commits.
-
-## 2026-12-09 (improvement cycle) — work queue verified empty for the seventh cycle; gates re-proven
-
-**What**: The cron prompt's work queue (a–d) was checked against the tree
-again and is fully landed: (a) generative changed_extent_ids ==
-bumpClassExtentVersions walk assertion (generative_test.zig:507/780,
-verifyChangeBatchExtents), (b) two-client concurrent move conflict test
-(dungeon_wire_test.zig:235 "wire: two clients race one hero's move"), (c)
-quest log on protocol v12 seq_append/seq_entries (model.zig:893
-logEventWire / :919 readQuestLogWire), (d) vector/embedding layer —
-PARKED by Luke's decision, substrate (streamInstances + after_serial +
-loadChunked) intact in transaction.zig:3219+. No repo-code work this
-cycle; instead the full gate battery was re-run and READ: Debug suite
-exit 0, ReleaseSafe suite exit 0 (both hitting the intentional SIGKILL
-durability child, signaled=9), `zig build bench` exit 0 with ALL 12
-workload lines live and reporting real numbers — including
-shared_collection_inserts conflict_rate=0/50 (different keys: 0
-expected), confirming the 8ad3599 fix still holds. No TODO/FIXME debt in
-src/. Docs-only commit (this entry) on a dev branch per the no-force rule.
-
-**Learned**: nothing new — the queue-staleness lesson is now recorded
-seven cycles running. The remaining actionable item is NOT in the repo:
-the cron prompt's work queue itself needs refreshing (it has directed
-agents at completed work for seven consecutive cycles).
-
-**Verified**: zig build test Debug exit 0; ReleaseSafe exit 0; bench
-exit 0, 12/12 workloads reporting; working tree was clean on arrival
-(no concurrent session held it).
-
-**Next-cycle candidates**: (a) refresh the cron prompt's work queue —
-seven cycles stale; (b) 1.0 post-release follow-ups are Luke's call
-(parked vector layer, publish logistics); (c) if a cycle finds the
-queue empty again, spending it on a ReleaseFast full-suite run (last:
-2026-12-09 audit, 296/296) is a better use than a fourth re-verification
-of landed items.
-=======
 ## 2026-12-10 (improvement cycle) — `zom-repair --json` + the second-apply backup bug (1.0.1)
 
 **What**: Arrived to a clean tree on main (11168b6). The cron prompt's
@@ -4160,7 +4092,67 @@ SIGKILL-ghost "failed command" lines each, as documented in 1.0.0).
 (c) the removeFileIfExists event names (`file_removed`,
 `file_remove_failed`) appear in the event log — covered by the twice
 test implicitly, but a dedicated event-log assertion would be cheap.
->>>>>>> dev/repair-cli-json-and-second-apply
+
+## 2026-12-09 (improvement cycle, #8) — ReleaseFast full-suite re-proof; queue still empty
+
+**What**: Arrived to a clean tree on main (11168b6), no concurrent
+session. Re-checked the cron queue: (a) landed (baf3059,
+verifyChangeBatchExtents), (b) landed (dungeon_wire_test two-client
+move race), (c) landed (logEventWire/readQuestLogWire on v12 seq ops;
+readWireLog remains only for the pager stream, which is the outbox's
+legitimate use), (d) still PARKED by Luke's decision. Per this entry's
+own last-cycle recommendation, the cycle went to a ReleaseFast
+full-suite run instead — the first since the 2026-12-09 audit, and the
+first since dev/ci-releasefast added RF to the CI matrix, so this
+locally proves the new CI leg's workload.
+
+**Verified**: `zig build test -Doptimize=ReleaseFast` exit 0 (log
+/tmp/zom-rf-test.log; the 3 "failed command" lines are the intentional
+SIGKILL durability + fault-injection children; signaled=9 ×2 as
+expected). Working tree untouched by the run; no repo-code changes this
+cycle. Docs-only commit (this entry) on a dev branch per the no-force
+rule.
+
+**Next-cycle candidates**: unchanged — (a) refresh the cron prompt's
+work queue (now eight cycles stale); (b) 1.0 post-release follow-ups
+are Luke's call (parked vector layer, publish logistics); (c) if a
+future cycle still finds nothing, leave the tree alone — empty cycles
+are cheaper than forced commits.
+
+## 2026-12-09 (improvement cycle) — work queue verified empty for the seventh cycle; gates re-proven
+
+**What**: The cron prompt's work queue (a–d) was checked against the tree
+again and is fully landed: (a) generative changed_extent_ids ==
+bumpClassExtentVersions walk assertion (generative_test.zig:507/780,
+verifyChangeBatchExtents), (b) two-client concurrent move conflict test
+(dungeon_wire_test.zig:235 "wire: two clients race one hero's move"), (c)
+quest log on protocol v12 seq_append/seq_entries (model.zig:893
+logEventWire / :919 readQuestLogWire), (d) vector/embedding layer —
+PARKED by Luke's decision, substrate (streamInstances + after_serial +
+loadChunked) intact in transaction.zig:3219+. No repo-code work this
+cycle; instead the full gate battery was re-run and READ: Debug suite
+exit 0, ReleaseSafe suite exit 0 (both hitting the intentional SIGKILL
+durability child, signaled=9), `zig build bench` exit 0 with ALL 12
+workload lines live and reporting real numbers — including
+shared_collection_inserts conflict_rate=0/50 (different keys: 0
+expected), confirming the 8ad3599 fix still holds. No TODO/FIXME debt in
+src/. Docs-only commit (this entry) on a dev branch per the no-force rule.
+
+**Learned**: nothing new — the queue-staleness lesson is now recorded
+seven cycles running. The remaining actionable item is NOT in the repo:
+the cron prompt's work queue itself needs refreshing (it has directed
+agents at completed work for seven consecutive cycles).
+
+**Verified**: zig build test Debug exit 0; ReleaseSafe exit 0; bench
+exit 0, 12/12 workloads reporting; working tree was clean on arrival
+(no concurrent session held it).
+
+**Next-cycle candidates**: (a) refresh the cron prompt's work queue —
+seven cycles stale; (b) 1.0 post-release follow-ups are Luke's call
+(parked vector layer, publish logistics); (c) if a cycle finds the
+queue empty again, spending it on a ReleaseFast full-suite run (last:
+2026-12-09 audit, 296/296) is a better use than a fourth re-verification
+of landed items.
 
 
 
@@ -4185,3 +4177,34 @@ command away and conflict-free:
 `git merge --no-ff` each of the nine (or merge the PRs); zom queue
 empty; zigharness feature-complete per Luke's list; RF re-proof cadence
 next natural slot ≈ cycle 21 (last fired cycle 18).
+
+## 2026-12-12 (cycle 20) — repair committed conflict markers in CYCLE-NOTES.md (docs-only)
+
+**What**: Arrived to a clean tree on main (e64f0d3), no concurrent
+agent — but CYCLE-NOTES.md itself carried COMMITTED conflict markers:
+three stacked `<<<<<<< HEAD` lines at the top, a 4-marker second
+conflict at line 4033, and `=======`/`>>>>>>>` separators from the
+union merges of dev/cycle9/cycle17/cycle18-notes plus the older
+repair-cli merge. Cause: the union-merge rule (keep both sides) was
+applied by hand over merge COMMIT markers instead of re-solving the
+text, so `git checkout --ours`-style content landed verbatim. Fix:
+programmatic union resolution — strip all 9 marker lines, keep every
+entry (zero content lines lost; verified with a Counter diff against
+`git show HEAD:CYCLE-NOTES.md`: 0 missing, only 4 added separator
+blanks), reorder the top block newest-first (18, 17, 16, 15, 14, 13,
+11, 10, 9) and put the repair-cli entry before the cycle-8 entry in
+the second conflict (both kept). File went 4187 -> 4180 lines,
+0 markers remaining. No code changed; docs-only, suites not re-run
+(tree is byte-identical to the cycle-18 ReleaseFast-green tree apart
+from this file).
+
+**Learned**: union merges of an append-only notes file must be done by
+CONCATENATING both sides' sections, not by accepting one side of the
+conflict hunks — `git merge -X ours`-style resolution of a
+both-sides-appended file silently strands markers from the OTHER
+merge that created the stacked hunks. Worth a `git grep '<<<<<<<'`
+before landing any multi-branch notes merge.
+
+**Next-cycle candidates**: unchanged — Luke's merge sweep of the
+remaining unmerged branches (readme/bench + these notes branches) is
+the only pending zom work; zigharness stays feature-complete.
