@@ -4163,3 +4163,25 @@ test implicitly, but a dedicated event-log assertion would be cheap.
 >>>>>>> dev/repair-cli-json-and-second-apply
 
 
+
+## 2026-12-12 (cycle 19) — merge-readiness audit: all nine unmerged branches merge-tree CLEAN
+
+**What**: Light-value cycle (nothing on the queue; Luke's merge sweep of
+the accumulated dev branches is the only pending work), so instead of a
+forced commit the cycle audited merge-readiness of ALL nine unmerged
+branches against main c8d5a49: `git merge-tree --write-tree main <b>`
+for each — every one is CLEAN (no textual conflicts), including the
+six CYCLE-NOTES branches. zigharness has zero unmerged branches. No
+code changed; this entry is the only commit on `dev/cycle19-notes`.
+
+**Learned**: `git merge-tree --write-tree` (git 2.39) is a safe
+non-mutating conflict probe — usable directly from the cycle without a
+temp worktree. The six consecutive notes branches don't conflict with
+each other because each appends its dated section at a distinct
+anchor.
+
+**Next-cycle candidates**: unchanged — Luke's merge sweep is one
+command away and conflict-free:
+`git merge --no-ff` each of the nine (or merge the PRs); zom queue
+empty; zigharness feature-complete per Luke's list; RF re-proof cadence
+next natural slot ≈ cycle 21 (last fired cycle 18).
