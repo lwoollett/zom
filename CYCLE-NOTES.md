@@ -8,6 +8,31 @@ C) Build a small example project in examples/
 Read the dated entries below before starting — don't repeat, and check what
 the last cycle flagged for follow-up.
 
+## 2026-12-12 (cycle 17) — drift check clean; fresh-cache Debug suite re-proof on main
+
+**What**: Queue verified still empty with no drift anywhere: zom main
+unmoved at c8d5a49 since cycle 16's RF re-proof, zigharness main unmoved
+at bde02ad (MCP v2 + Skills landed), working trees clean, no concurrent
+agent, and the six zom cycle branches (9–16 + readme/bench) remain
+unmerged awaiting Luke's merge sweep. The standing fallback (RF
+re-proof) did NOT fire — cycle 16 re-proved this exact main commit only
+hours ago and the cadence rule is every ~5 cycles, so instead ran a
+cheap real proof: `zig build test` **Debug** on main c8d5a49 with a
+fresh cache (`ZIG_LOCAL_CACHE_DIR=/tmp/zigcache-cycle17`, content-keyed
+cache cannot replay). GREEN and real: **45/45 steps succeeded, 408/408
+tests passed, exit 0**, ~7 min on the pi. No code changed; this entry is
+the only commit on `dev/cycle17-notes`.
+
+**Learned**: nothing new — the poll/wait discipline for >600s builds
+already in the skill worked as written.
+
+**Next-cycle candidates**: unchanged — the only pending zom work is
+Luke's merge sweep of the unmerged dev branches (9–16, readme/bench,
+plus this one). Keep the RF re-proof cadence (~every 5 cycles; last
+fired cycle 16, so next natural slot ≈ cycle 21). zigharness stays
+feature-complete per Luke's list — nothing starts there without his
+say-so.
+
 ## 2026-12-07 (later cycle) — CHANGELOG.md + prune-script lock (the flagged trio)
 
 **What**: (1) **CHANGELOG.md** — the last cycle's candidate (a): the
