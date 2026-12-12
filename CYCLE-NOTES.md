@@ -8,6 +8,28 @@ C) Build a small example project in examples/
 Read the dated entries below before starting — don't repeat, and check what
 the last cycle flagged for follow-up.
 
+## 2026-12-12 (cycle 18) — ReleaseFast re-proof green on fresh cache; queue still empty
+
+**What**: The standing fallback fired on schedule (cycle 16 was the last
+RF full-suite re-proof; cadence ~every 5 cycles). Queue verified empty
+first: zom main unmoved at 89879ff (cycle 17's notes commit), working
+tree clean, no concurrent agent, zigharness main unmoved at bde02ad, and
+the seven unmerged zom dev branches unchanged — still awaiting Luke's
+merge sweep. Ran the full suite under `-Doptimize=ReleaseFast` on main
+89879ff with a FRESH cache (`ZIG_LOCAL_CACHE_DIR=/tmp/zigcache-cycle18`,
+content-keyed cache cannot replay). GREEN and real: exit 0, no
+"run test cached" lines, zero `error:`/`FAIL` (the `failed command:`
+lines are the known-benign fault-injection noise), ~17 min on the pi.
+No code changed; this entry is the only commit on `dev/cycle18-notes`.
+
+**Learned**: the >600s foreground cap again promoted nothing — a
+background process_manage `wait` loop (180s windows) covered the run
+cleanly; keep using background+wait for full-suite proofs.
+
+**Next-cycle candidates**: unchanged — Luke's merge sweep of the seven
+unmerged branches (9–16, readme/bench) remains the only pending zom
+work; zigharness stays feature-complete per Luke's list.
+
 ## 2026-12-12 (cycle 17) — drift check clean; fresh-cache Debug suite re-proof on main
 
 **What**: Queue verified still empty with no drift anywhere: zom main
