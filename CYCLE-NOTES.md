@@ -8,6 +8,37 @@ C) Build a small example project in examples/
 Read the dated entries below before starting — don't repeat, and check what
 the last cycle flagged for follow-up.
 
+## 2026-12-13 (cycle 21) — ReleaseFast full-suite re-proof green on fresh cache (cadence slot due)
+
+**What**: Queue verified empty first: main unmoved at e64f0d3 (cycle
+20's marker-fix notes commit), working tree clean, no concurrent agent,
+zigharness main unmoved at bde02ad with zero unmerged branches, and the
+only unmerged zom branch was `dev/fix-cycle-notes-conflict-markers`
+(cycle 20's docs-only marker fix). Queue items re-checked: (c) README
+repair-CLI session already shipped on main, (d) bench dead-commit
+guards landed in cycle 16, (e) parked. This branch is based ON that
+marker-fix branch (not main) so Luke merges one branch, not two
+resolvable-against-each-other notes commits. The standing fallback
+fired on cadence (last RF re-proof was cycle 18; rule is ~every 5
+cycles): full suite under `-Doptimize=ReleaseFast` on main e64f0d3
+with a FRESH cache (`ZIG_LOCAL_CACHE_DIR=/tmp/zigcache-cycle21` —
+content-keyed cache cannot replay). GREEN and real: **45/45 steps
+succeeded, 408/408 tests passed, EXIT=0, zero `cached` lines**, ~16
+min on the pi. The 3 `failed command:` lines are the documented benign
+fault-injection noise (kill-writer + race probe). No code changed;
+this entry is the only new commit on `dev/cycle21-notes`.
+
+**Learned**: nothing new — background process_manage `wait` windows
+(180s) again covered the >600s run cleanly. Base follow-up notes
+branches on the pending notes branch when main carries an unmerged
+notes fix — avoids self-conflicting merges.
+
+**Next-cycle candidates**: unchanged — Luke's merge sweep (now just
+this one branch, which carries both the cycle-20 marker fix and this
+entry) is the only pending zom work. zom queue empty; zigharness
+feature-complete per Luke's list. Next RF re-proof natural slot ≈
+cycle 26.
+
 ## 2026-12-12 (cycle 18) — ReleaseFast re-proof green on fresh cache; queue still empty
 
 **What**: The standing fallback fired on schedule (cycle 16 was the last
