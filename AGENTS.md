@@ -19,7 +19,7 @@ zig build -Doptimize=ReleaseFast bench    # representative numbers
 ```
 
 Zig **0.17.0** is pinned. SQLite is the **vendored amalgamation** in
-`vendor/sqlite` (3.45.3): the expected version is injected as a build
+`vendor/sqlite` (3.55.0): the expected version is injected as a build
 option and cross-checked against `sqlite3_libversion()` at every
 `Database.open` — a vendor bump that skips updating `build.zig` fails
 loudly.
