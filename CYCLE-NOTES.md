@@ -8,6 +8,32 @@ C) Build a small example project in examples/
 Read the dated entries below before starting — don't repeat, and check what
 the last cycle flagged for follow-up.
 
+## 2026-12-13 (cycle 24) — post-upgrade re-proof: Debug + ReleaseSafe green on fresh cache (main 0d72c3d)
+
+**What**: Queue verified empty: zom main unmoved at 0d72c3d since cycle
+23's drift probe, working tree clean, no concurrent agent, no unmerged
+branches (origin/fix/windows-entropy is already an ancestor of main),
+zigharness main unmoved at bde02ad. Cycle 21's ReleaseFast proof ran on
+e64f0d3 — BEFORE the sqlite 3.55.0 vendor swap (53fc9f8) and the zig
+0.17.1 pin (c8b50e6, 0d72c3d) landed — so current main had no full-suite
+record. Filled the slot with both standard gates on main 0d72c3d with a
+FRESH cache (`ZIG_LOCAL_CACHE_DIR=/tmp/zigcache-c24`, content-keyed
+cache cannot replay): **Debug EXIT=0** (3 benign `failed command:` lines,
+the documented kill-writer/race noise) and **ReleaseSafe 45/45 steps,
+408/408 tests, EXIT=0**, ~13 min on the pi. Suite count 408 consistent
+with cycle 21. RF re-proof not due (cycle 21 ran it; next slot ≈ 26 —
+but note the vendored-sqlite audit rule says any vendor swap deserves a
+ReleaseFast look, so slotting the next RF proof one cycle early on this
+sqlite is a reasonable cycle-25 pick).
+
+**Learned**: nothing new — the 180s wait-window clamp just means polling
+repeatedly for the ~13-min suite; output-to-file + EXIT= capture worked
+as always.
+
+**Next-cycle candidates**: optional early ReleaseFast re-proof (vendor
+swap landed after the last one); otherwise Luke's merge sweep is still
+the only pending work — no unmerged branches exist right now.
+
 ## 2026-12-13 (cycle 22) — queue empty; zigharness fresh-cache suite re-proof green (37/37)
 
 **What**: Queue verified empty with zero drift: zom main unmoved at e64f0d3,
