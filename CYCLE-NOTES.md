@@ -4264,3 +4264,37 @@ before landing any multi-branch notes merge.
 **Next-cycle candidates**: unchanged — Luke's merge sweep of the
 remaining unmerged branches (readme/bench + these notes branches) is
 the only pending zom work; zigharness stays feature-complete.
+
+## 2026-12-13 (cycle 23) — queue verified empty, drift probe clean (docs-only)
+
+**What**: Read the top CYCLE-NOTES entries and git log first, per the
+refresh rule. Work-queue state: zigharness MCP (a) and Skills (b) are
+both SHIPPED and merged (cycle 16 + later); (c) is DONE — README's
+repair section already shows the real `plan`/`apply` output plus the
+--json note (lines 150-198); (d) is DONE — the cycle-16 bench audit
+landed (dead-commit guards, 8ad3599), and cycle 22 re-read all 12
+workload lines live. Parked items (vector layer, fork/clone wire face,
+publish logistics) remain Luke's call — not started. No code work this
+cycle; ran the standing drift probe instead: build.zig.zon 1.0.1 ==
+src/root.zig version 1.0.1, vendored sqlite3.h 3.45.3 == build.zig
+sqlite_version pin, protocol_version 19 consistent with CHANGELOG
+(index matches the protocol.zig comment header), zero conflict markers
+outside the historical narrative lines, zero TODO/FIXME in src/.
+All nine previously-unmerged branches are now merged (only main and
+stale merged-topic remnants remain). This entry is the only commit on
+dev/cycle23-notes.
+
+**Learned**: nothing new — the prompt's work queue is now fully
+synchronised with reality (cycles 21-23 confirm), so the queue-refresh
+candidate from cycle 22 is satisfied.
+
+**Verified**: drift probe clean as above; working tree was clean on
+arrival, no concurrent build/agent holding it. Suites not re-run —
+tree is byte-identical to the cycle-21 ReleaseFast-green main apart
+from this file (docs-only).
+
+**Next-cycle candidates**: zom queue empty; zigharness
+feature-complete per Luke's list. If a future cycle again finds
+nothing: ReleaseFast full-suite re-proof on a fresh cache is the
+standing fallback (last fired cycle 21 on main e64f0d3), or a
+dev-branch cross-compile gate sweep (last: cycle 12, zigharness).
