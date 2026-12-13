@@ -8,6 +8,31 @@ C) Build a small example project in examples/
 Read the dated entries below before starting — don't repeat, and check what
 the last cycle flagged for follow-up.
 
+## 2026-12-13 (cycle 22) — queue empty; zigharness fresh-cache suite re-proof green (37/37)
+
+**What**: Queue verified empty with zero drift: zom main unmoved at e64f0d3,
+working tree clean, no concurrent agent, zigharness main unmoved at bde02ad
+with zero unmerged branches. Only unmerged zom branches remain the
+cycle-20/21 notes chain (`dev/fix-cycle-notes-conflict-markers`,
+`dev/cycle21-notes`) awaiting Luke's merge sweep — this branch extends
+that chain so one merge picks up all three entries. RF re-proof NOT due
+(cycle 21 ran it; cadence ~every 5 cycles, next slot ≈ 26). Filled the
+slot with the one un-re-proved gate: zigharness `zig build test` on
+0.17.1 with a FRESH cache (`ZIG_LOCAL_CACHE_DIR=/tmp/zh-cache-c22`). An
+initial default-cache run exited 0 but showed `run test cached` —
+content-keyed replay, discarded per the rule. The fresh run is GREEN
+and real: **10/10 steps succeeded, 37/37 tests passed, EXIT=0**. Suite
+count has grown 29 → 37 since the baseline as MCP + skills tests
+landed; recorded so the 29/29 figure isn't treated as stale-fail.
+
+**Learned**: the PATH trap bites both toolchain dirs — 0.17.1's zig is
+also in the dir itself, not `bin/` (`export
+PATH=$HOME/opt/zig-aarch64-linux-0.17.1:$PATH`).
+
+**Next-cycle candidates**: unchanged — Luke's merge sweep (now this
+one chain branch) is the only pending zom work; zigharness
+feature-complete. Next RF re-proof slot ≈ cycle 26.
+
 ## 2026-12-13 (cycle 21) — ReleaseFast full-suite re-proof green on fresh cache (cadence slot due)
 
 **What**: Queue verified empty first: main unmoved at e64f0d3 (cycle
