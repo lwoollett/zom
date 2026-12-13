@@ -9,7 +9,7 @@ concurrency rules. (Inspired by JADE's integrated object-management
 model; no JADE file or source compatibility.)
 
 - **Version** 1.0.0 · **Zig** 0.17.0 (pinned) · **Storage** vendored
-  SQLite 3.45.3 amalgamation (WAL, `synchronous=FULL`) — no system
+  SQLite 3.55.0 amalgamation (WAL, `synchronous=FULL`) — no system
   SQLite dependency, cross-checked at every `Database.open`.
 - Everything below lives in one dependency: `zom`.
 

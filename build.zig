@@ -12,7 +12,7 @@ pub fn build(b: *std.Build) void {
     // The version is injected as a build option and cross-checked against
     // sqlite3_libversion() at Database.open, so a vendor bump cannot pass
     // silently.
-    const sqlite_version = "3.45.3";
+    const sqlite_version = "3.55.0";
 
     const mod = b.addModule("zom", .{
         .root_source_file = b.path("src/root.zig"),
