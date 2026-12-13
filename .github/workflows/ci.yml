@@ -15,7 +15,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install Zig 0.17.0 (from the official index)
+      - name: Install Zig 0.17.1 (from the official index)
         shell: bash
         run: |
           case "${RUNNER_OS}-$(uname -m)" in
@@ -25,7 +25,7 @@ jobs:
             macOS-x86_64)  key=x86_64-macos ;;
             *) echo "unsupported runner"; exit 1 ;;
           esac
-          url=$(curl -fsSL https://ziglang.org/download/index.json | python3 -c "import json,sys; print(json.load(sys.stdin)['0.17.0']['$key']['tarball'])")
+          url=$(curl -fsSL https://ziglang.org/download/index.json | python3 -c "import json,sys; print(json.load(sys.stdin)['0.17.1']['$key']['tarball'])")
           echo "zig tarball: $url"
           mkdir -p "$HOME/.zig"
           curl -fsSL "$url" -o /tmp/zig.tar.xz
@@ -41,7 +41,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install Zig 0.17.0 (from the official index)
+      - name: Install Zig 0.17.1 (from the official index)
         shell: bash
         run: |
           case "${RUNNER_OS}-$(uname -m)" in
@@ -51,7 +51,7 @@ jobs:
             macOS-x86_64)  key=x86_64-macos ;;
             *) echo "unsupported runner"; exit 1 ;;
           esac
-          url=$(curl -fsSL https://ziglang.org/download/index.json | python3 -c "import json,sys; print(json.load(sys.stdin)['0.17.0']['$key']['tarball'])")
+          url=$(curl -fsSL https://ziglang.org/download/index.json | python3 -c "import json,sys; print(json.load(sys.stdin)['0.17.1']['$key']['tarball'])")
           echo "zig tarball: $url"
           mkdir -p "$HOME/.zig"
           curl -fsSL "$url" -o /tmp/zig.tar.xz
