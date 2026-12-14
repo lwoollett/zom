@@ -1596,7 +1596,7 @@ test "wire get_status: diagnostic snapshot round-trips and counts move" {
     try std.testing.expectEqual(@as(u64, 0), s0.notification_backlog);
     try std.testing.expectEqual(@as(u64, 0), s0.migration_shadow_rows);
     // Conflict histogram arrives with the server's ConflictKind arity.
-    try std.testing.expectEqual(@as(usize, @intFromEnum(zom.ConflictKind.instance_conflict) + 1), s0.conflicts.len);
+    try std.testing.expectEqual(@as(usize, @backingInt(zom.ConflictKind.instance_conflict) + 1), s0.conflicts.len);
     for (s0.conflicts) |n| try std.testing.expectEqual(@as(u64, 0), n);
     const commits0 = s0.commits;
 
@@ -1770,7 +1770,7 @@ test "cache hints: capacity eviction obeys hint priority (hot first, pinned last
     var serials: [4]u64 = undefined;
     for (&serials, 0..) |*s, i| {
         const tx = try c.begin(.read_write);
-        s.* = (try tx.create(class_id, layout, try encodeCustomer(hint_alloc,  "x", @intCast(i)))).serial;
+        s.* = (try tx.create(class_id, layout, try encodeCustomer(hint_alloc, "x", @intCast(i)))).serial;
         _ = try expectCommittedSeq(try tx.commit(null));
     }
 
@@ -1823,7 +1823,7 @@ test "cache hints: invalidation ignores hints — a changed pinned object is pru
     defer b.close();
 
     const ctx = try a.begin(.read_write);
-    const serial = (try ctx.create(class_id, layout, try encodeCustomer(hint_alloc,  "v1", 1))).serial;
+    const serial = (try ctx.create(class_id, layout, try encodeCustomer(hint_alloc, "v1", 1))).serial;
     _ = try expectCommittedSeq(try ctx.commit(null));
 
     // A caches it as PINNED (evict last).
@@ -1837,7 +1837,7 @@ test "cache hints: invalidation ignores hints — a changed pinned object is pru
     {
         const btx = try b.begin(.read_write);
         _ = try btx.read(serial);
-        try btx.update(serial, class_id, layout, try encodeCustomer(hint_alloc,  "v2", 2));
+        try btx.update(serial, class_id, layout, try encodeCustomer(hint_alloc, "v2", 2));
         _ = try expectCommittedSeq(try btx.commit(null));
     }
     try a.refreshChanges();

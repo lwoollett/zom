@@ -5611,8 +5611,7 @@ pub const Interp = struct {
                     return self.fail("JadeRegex@{s}(str, pattern, …)", .{method});
                 const re = Regex.compile(args[1].text, self.arena) catch |e| switch (e) {
                     error.OutOfMemory => return error.OutOfMemory,
-                    error.UnsupportedConstruct =>
-                        return self.fail("JadeRegex@{s}: unsupported pattern construct in \"{s}\"", .{ method, args[1].text }),
+                    error.UnsupportedConstruct => return self.fail("JadeRegex@{s}: unsupported pattern construct in \"{s}\"", .{ method, args[1].text }),
                 };
                 const exact = std.mem.eql(u8, method, "isExactMatch");
                 return .{ .boolean = re.matches(args[0].text, exact) };

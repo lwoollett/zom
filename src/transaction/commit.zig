@@ -327,7 +327,7 @@ pub fn validateReadSet(tx: *Transaction, conn: sqlite.Conn) Error!?Conflict {
 pub fn rollbackConflict(tx: *Transaction, c: Conflict) Error!CommitResult {
     try tx.db.writer.exec("ROLLBACK;");
     tx.abort();
-    tx.db.diag.conflicts[@intFromEnum(c.kind)] += 1;
+    tx.db.diag.conflicts[@backingInt(c.kind)] += 1;
     tx.db.event_log.log("commit_conflict", "kind={s} serial={d} expected={d} found={d} rel={d} owner={d}", .{
         @tagName(c.kind), c.serial, c.expected_edition, c.found_edition, c.rel_id, c.owner_serial,
     });

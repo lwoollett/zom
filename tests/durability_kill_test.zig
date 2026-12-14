@@ -105,7 +105,7 @@ fn killTest(alloc: std.mem.Allocator, durability: zom.Durability) !void {
     // SIGKILL: no cleanup, no flush — the strongest process-death signal.
     // (Kill-and-reap EVEN when acked<6, so we always see how the child
     // died and never leave a zombie.)
-    _ = std.os.linux.kill(pid, @enumFromInt(9)); // SIGKILL (signal 9)
+    _ = std.os.linux.kill(pid, @fromBackingInt(@intCast(9))); // SIGKILL (signal 9)
     var wstatus: i32 = 0;
     _ = std.os.linux.waitpid(pid, &wstatus, 0);
     _ = std.os.linux.close(read_fd);

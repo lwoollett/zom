@@ -925,7 +925,6 @@ pub fn tryDecodeDynamicValueWire(dec: *protocol.Decoder) !transaction_mod.Transa
     };
 }
 
-
 pub fn encodeCommitResult(enc: *protocol.Encoder, a: std.mem.Allocator, result: transaction_mod.CommitResult) !void {
     switch (result) {
         .committed => |c| {

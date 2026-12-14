@@ -106,7 +106,6 @@ pub fn cookieHeader(buf: []u8, token: []const u8, clear: bool) []const u8 {
 }
 
 /// Minimal JSON string-field reader: finds "key":"value" and unescapes
-
 fn validPaddleName(name: []const u8) bool {
     if (name.len < 2 or name.len > 24) return false;
     for (name) |ch| {

@@ -198,14 +198,14 @@ fn dispatch(out: anytype, arena: std.mem.Allocator, db: *zom.Database, line: []c
                 var daybuf: [16]u8 = undefined;
                 var minbuf: [8]u8 = undefined;
                 try out.print("  {s}#{d}{s} {s} — {s} w/ {s} {s} {s} {s}CANCELLED{s}\n", .{
-                    ansi.dim,       v.serial,                        ansi.reset,
-                    model.fmtDay(&daybuf, v.day),                     v.patient,
-                    v.practitioner, model.fmtStartMin(&minbuf, v.start_min), model.fmtFee(&dbuf, v.fee),
-                    ansi.dim,       ansi.reset,
+                    ansi.dim,                                v.serial,                   ansi.reset,
+                    model.fmtDay(&daybuf, v.day),            v.patient,                  v.practitioner,
+                    model.fmtStartMin(&minbuf, v.start_min), model.fmtFee(&dbuf, v.fee), ansi.dim,
+                    ansi.reset,
                 });
             }
         }
-        if (n_cancelled == 0) try out.print("  {s}nothing cancelled — all appointments live{s}\n", .{ansi.dim, ansi.reset});
+        if (n_cancelled == 0) try out.print("  {s}nothing cancelled — all appointments live{s}\n", .{ ansi.dim, ansi.reset });
     } else if (eq(cmd, "stats")) {
         const info = try db.inspect();
         try out.print(
@@ -288,11 +288,11 @@ fn printAppt(out: anytype, v: model.AppointmentView) !void {
     var daybuf: [16]u8 = undefined;
     var minbuf: [8]u8 = undefined;
     try out.print("  {s}#{d}{s} {s} {s} — {s} w/ {s}, {d} min, {s}\n", .{
-        ansi.dim,    v.serial,
-        ansi.reset,  model.fmtDay(&daybuf, v.day),
-        model.fmtStartMin(&minbuf, v.start_min),
-        v.patient,   v.practitioner,
-        v.minutes,   model.fmtFee(&dbuf, v.fee),
+        ansi.dim,                                v.serial,
+        ansi.reset,                              model.fmtDay(&daybuf, v.day),
+        model.fmtStartMin(&minbuf, v.start_min), v.patient,
+        v.practitioner,                          v.minutes,
+        model.fmtFee(&dbuf, v.fee),
     });
 }
 

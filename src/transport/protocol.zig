@@ -439,7 +439,7 @@ pub fn encodeProblemRecord(
     serial: u64,
     detail: []const u8,
 ) !void {
-    try enc.u16v(alloc, @intCast(@intFromEnum(kind)));
+    try enc.u16v(alloc, @intCast(@backingInt(kind)));
     try enc.u64v(alloc, serial);
     try enc.bytes(alloc, detail);
 }
@@ -454,7 +454,7 @@ pub fn decodeProblemRecord(dec: *Decoder) !@import("../diagnostics/certifier.zig
     const max = @backingInt(CertProblemKind.owned_collection_mismatch);
     if (code > max) return error.ProtocolMismatch;
     return .{
-        .kind = @enumFromInt(code),
+        .kind = @fromBackingInt(@intCast(code)),
         .serial = try dec.u64v(),
         .detail = try dec.bytes(),
     };
@@ -523,7 +523,7 @@ pub fn decodeRepairActionRecord(dec: *Decoder) !@import("../diagnostics/repair.z
     {
         return error.ProtocolMismatch;
     }
-    const tag: RepairActionTag = @enumFromInt(tag_raw);
+    const tag: RepairActionTag = @fromBackingInt(@intCast(tag_raw));
     switch (tag) {
         .rebuild_membership => return .{ .rebuild_membership = try dec.u64v() },
         .rebuild_member_key => return .{ .rebuild_member_key = .{

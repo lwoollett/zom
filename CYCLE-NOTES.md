@@ -8,6 +8,133 @@ C) Build a small example project in examples/
 Read the dated entries below before starting — don't repeat, and check what
 the last cycle flagged for follow-up.
 
+## 2026-12-14 (cycle 31) — queue verified empty; fmt-branch leaf re-proof (fmt-check + embedded demo)
+
+**What**: No new code. Cycle 29's audit re-confirmed from scratch: every
+on-list queue item is done — zigharness MCP (v2-only, shipped) + Skills
+(shipped, 43/43); README repair quick-start already carries the real
+plan/apply transcript (README lines 169-191); bench dead-loop audit
+landed in cycle 26. Parked items untouched per Luke. The only pending
+work remains Luke's merge sweep: FOUR branches, each containing the
+previous — merge the leaf `dev/zig-fmt-0171` (e255549) once and the
+other three (cycle24-notes, cycle25-notes, bench-result-verification)
+come with it.
+
+This cycle added two proofs cycle 29's gates did not cover, both on the
+fmt branch tip: `zig fmt --check` over src/tests/examples/bench/build.zig
+EXIT=0 (the 21-file reformat is fmt-stable, not a one-off diff), and
+`zig build run` embedded demo EXIT=0 printing the seeded customer/orders
+output (the definition-of-done item the fmt pass never exercised).
+Debug suite EXIT=0 — full-cache replay of cycle 29's real 10-13 min runs
+(tree bit-identical since; content-keyed cache, nothing to re-prove).
+
+**Learned**: nothing new — repeat of known behavior only.
+
+**Next-cycle candidates**: Luke's merge sweep (leaf dev/zig-fmt-0171).
+Next RF re-proof natural slot ≈ cycle 33 (cycle 25 ran the last one;
+cycle 29's fmt commit is the newest code not yet RF-proved — worth
+considering pulling that slot earlier if the sweep waits that long).
+
+## 2026-12-14 (cycle 26) — dead-loop audit completed: result verification in the four unverified bench read paths
+
+**What**: Work-queue item (d), the bench dead-loop audit. Cycle 16 landed
+the commitTx/assertNoFailures guard (systematically failing commits can no
+longer report throughput), but the read-path workloads still discarded
+their results — a silently-empty read would time as a *fast* read and
+report meaningless numbers. Audited all 11 workloads in src/bench.zig;
+four had no result verification and now fail loudly via the established
+BenchMismatch pattern (member_key_updates / notification_fanout
+precedent):
+- repeated_reads: decodes every readRaw payload (Customer) and asserts
+  credit_limit == serial-1 (the seeded value) round-trips.
+- reference_traversal: walks inverseOf via the iterator (was just
+  members.len) and fails unless exactly orders_per (200) members come
+  back per round.
+- remote_batched_reads: readBatch results verified — len == serials,
+  every entry present, class_id == 10001 (Customer).
+- schema_migration (online): shadowed count must equal n+200 after
+  migrationActivate — a no-op shadow pass would report instant prepare.
+The remaining 7 workloads already verified or fail loudly (commitTx
+guards; cascade/seq/member-key/notify have post-checks; independent_updates
+and shared_collection re-key verify by construction + conflict counter).
+Live-run proof: `zig build bench -Doptimize=ReleaseSafe` EXIT=0 with all
+verifications exercised (traversed=10000, shadowed=2200, reads/s=136k,
+conflict_rate=0/50 unchanged). Gates: ReleaseSafe suite EXIT=0 real run
+(zero cached lines); Debug suite EXIT=0 on a FRESH cache (bench.zig is
+not in any test module, so the default-cache Debug run replayed — fresh
+cache made it real; run when the CHANGE hits test code is unaffected but
+the tree must still be proved).
+
+**Learned**: `inverseOf`'s SetIterator takes `*Self` — bind with `var`,
+`const` gives a const-qualifier compile error. Default-cache Debug runs
+replay when only bench/example files change (nothing in the test graph
+rehashes) — use ZIG_LOCAL_CACHE_DIR for the Debug proof in that case.
+
+**Next-cycle candidates**: zom queue empty again — Luke's merge sweep
+still pending (dev/cycle24-notes → cycle25 → this branch, one chain);
+zigharness minimal per Luke. Next RF re-proof natural slot ≈ cycle 31
+(cycle 25 ran it). Bench numbers are now trustworthy end-to-end.
+
+## 2026-12-14 (cycle 25) — ReleaseFast re-proof off-cadence: post-upgrade main green (0d72c3d); zigharness 43/43
+
+**What**: Cycle 24 re-proved Debug + ReleaseSafe after the sqlite 3.55.0
++ zig 0.17.1 upgrades, but the last ReleaseFast proof (cycle 21) predates
+BOTH upgrades — RF is the mode that historically surfaces opt-only
+failures (the garbled event-log reads precedent), so an off-cadence RF
+run was justified: two of the last three commits touched the toolchain
+and the vendored sqlite. Ran the full suite under
+`-Doptimize=ReleaseFast` on main 0d72c3d with a FRESH cache
+(ZIG_LOCAL_CACHE_DIR=/tmp/zigcache-cycle25): GREEN and real — EXIT=0,
+zero `cached` lines, only the 3 documented benign fault-injection
+`failed command:` noise lines (kill-writer + race probe), ~13 min on
+the pi. Also re-proved zigharness: its main MOVED after cycle 22's
+37/37 proof (installable merge: strip ReleaseFast binaries +
+install.sh + fmt of mcp.zig), so the proof was stale. Fresh in-repo
+cache run: **10/10 steps, 43/43 tests, EXIT=0** (was 37/37 — the count
+grew as expected). One environmental trap worth recording: with
+ZIG_LOCAL_CACHE_DIR=/tmp, `main.test.resolveSelfRepo: the binary sits
+inside this repo` FAILS by design — the test binary runs from
+/tmp/<cache>/o/<hash>, outside the repo, and resolveSelfRepo's
+walk-up-from-exe can never find the checkout; run the suite with the
+cache INSIDE the repo (or default) and it passes. Not a code bug; no
+fix wanted.
+
+**Learned**: zigharness suites must not use an out-of-repo
+ZIG_LOCAL_CACHE_DIR — resolveSelfRepo's test depends on the exe
+residing inside the checkout.
+
+**Next-cycle candidates**: unchanged — Luke's merge sweep (the
+dev/cycle24-notes + dev/cycle25-notes chain) is the only pending zom
+work; queue items (a)/(b) shipped in zigharness, (c)/(d) done, (e)
+parked. Next scheduled RF re-proof slot ≈ cycle 26 per cadence, though
+this cycle's run already covers the post-upgrade state.
+
+## 2026-12-13 (cycle 24) — post-upgrade re-proof: Debug + ReleaseSafe green on fresh cache (main 0d72c3d)
+
+**What**: Queue verified empty: zom main unmoved at 0d72c3d since cycle
+23's drift probe, working tree clean, no concurrent agent, no unmerged
+branches (origin/fix/windows-entropy is already an ancestor of main),
+zigharness main unmoved at bde02ad. Cycle 21's ReleaseFast proof ran on
+e64f0d3 — BEFORE the sqlite 3.55.0 vendor swap (53fc9f8) and the zig
+0.17.1 pin (c8b50e6, 0d72c3d) landed — so current main had no full-suite
+record. Filled the slot with both standard gates on main 0d72c3d with a
+FRESH cache (`ZIG_LOCAL_CACHE_DIR=/tmp/zigcache-c24`, content-keyed
+cache cannot replay): **Debug EXIT=0** (3 benign `failed command:` lines,
+the documented kill-writer/race noise) and **ReleaseSafe 45/45 steps,
+408/408 tests, EXIT=0**, ~13 min on the pi. Suite count 408 consistent
+with cycle 21. RF re-proof not due (cycle 21 ran it; next slot ≈ 26 —
+but note the vendored-sqlite audit rule says any vendor swap deserves a
+ReleaseFast look, so slotting the next RF proof one cycle early on this
+sqlite is a reasonable cycle-25 pick).
+
+**Learned**: nothing new — the 180s wait-window clamp just means polling
+repeatedly for the ~13-min suite; output-to-file + EXIT= capture worked
+as always.
+
+**Next-cycle candidates**: optional early ReleaseFast re-proof (vendor
+swap landed after the last one); otherwise Luke's merge sweep is still
+the only pending work — no unmerged branches exist right now.
+
 ## 2026-12-13 (cycle 22) — queue empty; zigharness fresh-cache suite re-proof green (37/37)
 
 **What**: Queue verified empty with zero drift: zom main unmoved at e64f0d3,
@@ -4298,3 +4425,38 @@ feature-complete per Luke's list. If a future cycle again finds
 nothing: ReleaseFast full-suite re-proof on a fresh cache is the
 standing fallback (last fired cycle 21 on main e64f0d3), or a
 dev-branch cross-compile gate sweep (last: cycle 12, zigharness).
+
+## 2026-12-14 (cycle 29) — zig fmt: apply the 0.17.1 formatter (21 files); audit found nothing else to do
+
+**What**: Hygiene pass. `zig fmt --check` flagged 21 files on main — the
+0.17.1 formatter (post-upgrade drift; nothing has run fmt since) both
+re-layouts and MIGRATES: it rewrote all 11 runtime `@intFromEnum` /
+`@enumFromInt` sites to the 0.17.1 spellings `@backingInt` /
+`@fromBackingInt`, re-indented `Transaction` doc comments that had
+slipped to column 0, and split multi-line struct literals. Only 3 old
+spelling mentions remain in the tree — all inside comments (protocol.zig
+encoding notes, the 0.17 intToEnum migration note in till). Gated with
+real runs: Debug EXIT=0 and ReleaseSafe EXIT=0 (10-13 min each on the
+pi), only the documented benign fault-injection noise lines.
+
+**Queue audit this cycle**: (a)+(b) zigharness MCP + Skills — already
+shipped and pushed (see skill notes + zigharness git log, 43/43);
+(c) README repair quick-start — ALREADY shows the real plan/apply
+transcript (README lines 174-191), nothing to add; (d) bench dead-loop
+audit — done by cycle 26 on dev/bench-result-verification (awaiting
+Luke's merge sweep: cycle24-notes → cycle25-notes → bench-result-
+verification chain, all contained in the leaf). Parked items (vector
+layer, fork/clone wire face, publish logistics) stay parked per Luke.
+zigharness main has moved since (cycles 27-28: TUI prompt/cursor fixes,
+pty EIO test fix) — its suite should be re-proved next time it's
+touched, not by zom cycles.
+
+**Learned**: 0.17.1's `zig fmt` is a semantic migration pass, not just
+whitespace — treat its output like a code change and gate it with the
+full suites, not eyeballs. It also left ONE deliberate exception:
+`std.os.linux.kill` SIGKILL now spells `@fromBackingInt(@intCast(9))`.
+
+**Next-cycle candidates**: Luke's merge sweep is now FOUR branches deep
+(cycle24-notes, cycle25-notes, bench-result-verification, this one —
+each contains the previous, merge the leaf `dev/zig-fmt-0171` once).
+Next RF re-proof natural slot ≈ cycle 31. Nothing else pending.

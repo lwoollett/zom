@@ -99,7 +99,7 @@ pub const CacheHint = enum(u8) {
 
     /// Eviction priority band (lower evicts first).
     fn rank(self: CacheHint) u8 {
-        return @intFromEnum(self);
+        return @backingInt(self);
     }
 };
 

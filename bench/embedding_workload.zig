@@ -76,7 +76,7 @@ pub fn main(init: std.process.Init) !void {
         }
         const ms = @as(f64, @floatFromInt(zom.monotonicNanos() - t0)) / 1e6;
         try out.print("stream: {d} rows in {d:.1} ms ({d:.0} rows/s, {d} MiB payloads) {s}\n", .{
-            n, ms, @as(f64, @floatFromInt(n)) / (ms / 1000.0), bytes >> 20,
+            n,                                                                                    ms, @as(f64, @floatFromInt(n)) / (ms / 1000.0), bytes >> 20,
             if (ms < 60) "[doc bar met: <60ms]" else "[doc bar: <60ms NOT met on this hardware]",
         });
     }
@@ -100,7 +100,7 @@ pub fn main(init: std.process.Init) !void {
         }
         const ms = @as(f64, @floatFromInt(zom.monotonicNanos() - t0)) / 1e6;
         try out.print("get   : {d} rows in {d:.1} ms ({d:.0} rows/s, {d} KiB) — extrapolated full scan {d:.1} s\n", .{
-            n, ms, @as(f64, @floatFromInt(n)) / (ms / 1000.0), bytes >> 10,
+            n,                                                                        ms, @as(f64, @floatFromInt(n)) / (ms / 1000.0), bytes >> 10,
             ms / 1000.0 * @as(f64, @floatFromInt(ROWS)) / @as(f64, @floatFromInt(n)),
         });
     }

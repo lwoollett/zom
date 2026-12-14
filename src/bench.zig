@@ -250,7 +250,11 @@ fn benchRepeatedReads(io: Io, alloc: std.mem.Allocator, w: *Io.Writer) !void {
         var i: u64 = 1;
         while (i <= n_objects) : (i += 1) {
             const r = try tx.readRaw(i);
-            _ = r;
+            // Result verification (dead-bench audit): an empty/foreign
+            // payload would still time as a fast read. The seed wrote
+            // credit_limit = serial - 1; decode and assert it round-trips.
+            const c = try zom.codec.decode(Customer, r.payload, alloc);
+            if (c.credit_limit != @as(i64, @intCast(i - 1))) return error.BenchMismatch;
         }
         b.commitTx(&tx);
         b.samples.record(alloc, now() - s);
@@ -292,8 +296,13 @@ fn benchTraversal(io: Io, alloc: std.mem.Allocator, w: *Io.Writer) !void {
         const s = now();
         var tx = try b.session.begin(.read_only);
         defer tx.deinit();
-        const members = try tx.inverseOf(Ref(Customer).fromOid(c_oid), Order, .customer);
-        b.ops += members.members.len;
+        var members = try tx.inverseOf(Ref(Customer).fromOid(c_oid), Order, .customer);
+        var seen: u64 = 0;
+        while (members.next()) |_| seen += 1;
+        // Result verification: a silently-empty inverse index would time
+        // as a fast traversal; fail loudly instead of reporting it.
+        if (seen != orders_per) return error.BenchMismatch;
+        b.ops += seen;
         b.commitTx(&tx);
         b.samples.record(alloc, now() - s);
     }
@@ -591,7 +600,14 @@ fn benchRemoteReads(io: Io, alloc: std.mem.Allocator, w: *Io.Writer) !void {
         const s = now();
         const tx = try client.begin(.read_only);
         const entries = try tx.readBatch(serials.items);
-        _ = entries;
+        // Result verification: every serial must come back present with
+        // the right class id — an empty batch would still report fast
+        // round-trip numbers.
+        if (entries.len != serials.items.len) return error.BenchMismatch;
+        for (entries) |e| {
+            if (!e.present) return error.BenchMismatch;
+            if (e.class_id != 10001) return error.BenchMismatch; // Customer
+        }
         _ = try tx.commit(null);
         b.samples.record(alloc, now() - s);
         if (round == 0) cold_bytes = client.stats.bytes_received;
@@ -766,6 +782,9 @@ fn benchMigration(io: Io, alloc: std.mem.Allocator, w: *Io.Writer) !void {
         }
         try b.db.migrationActivate(online_plan);
         const online = now() - s;
+        // Result verification: shadowing must have covered every row —
+        // a no-op shadow pass would report instant prepare time.
+        if (shadowed != n + 200) return error.BenchMismatch;
         try w.print("{s:<28} online_prepare={d}ms shadowed={d} total={d} objs/s={d}\n\n", .{
             "schema_migration",
             online / std.time.ns_per_ms,
