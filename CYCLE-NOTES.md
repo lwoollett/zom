@@ -8,6 +8,40 @@ C) Build a small example project in examples/
 Read the dated entries below before starting — don't repeat, and check what
 the last cycle flagged for follow-up.
 
+## 2026-12-14 (cycle 25) — ReleaseFast re-proof off-cadence: post-upgrade main green (0d72c3d); zigharness 43/43
+
+**What**: Cycle 24 re-proved Debug + ReleaseSafe after the sqlite 3.55.0
++ zig 0.17.1 upgrades, but the last ReleaseFast proof (cycle 21) predates
+BOTH upgrades — RF is the mode that historically surfaces opt-only
+failures (the garbled event-log reads precedent), so an off-cadence RF
+run was justified: two of the last three commits touched the toolchain
+and the vendored sqlite. Ran the full suite under
+`-Doptimize=ReleaseFast` on main 0d72c3d with a FRESH cache
+(ZIG_LOCAL_CACHE_DIR=/tmp/zigcache-cycle25): GREEN and real — EXIT=0,
+zero `cached` lines, only the 3 documented benign fault-injection
+`failed command:` noise lines (kill-writer + race probe), ~13 min on
+the pi. Also re-proved zigharness: its main MOVED after cycle 22's
+37/37 proof (installable merge: strip ReleaseFast binaries +
+install.sh + fmt of mcp.zig), so the proof was stale. Fresh in-repo
+cache run: **10/10 steps, 43/43 tests, EXIT=0** (was 37/37 — the count
+grew as expected). One environmental trap worth recording: with
+ZIG_LOCAL_CACHE_DIR=/tmp, `main.test.resolveSelfRepo: the binary sits
+inside this repo` FAILS by design — the test binary runs from
+/tmp/<cache>/o/<hash>, outside the repo, and resolveSelfRepo's
+walk-up-from-exe can never find the checkout; run the suite with the
+cache INSIDE the repo (or default) and it passes. Not a code bug; no
+fix wanted.
+
+**Learned**: zigharness suites must not use an out-of-repo
+ZIG_LOCAL_CACHE_DIR — resolveSelfRepo's test depends on the exe
+residing inside the checkout.
+
+**Next-cycle candidates**: unchanged — Luke's merge sweep (the
+dev/cycle24-notes + dev/cycle25-notes chain) is the only pending zom
+work; queue items (a)/(b) shipped in zigharness, (c)/(d) done, (e)
+parked. Next scheduled RF re-proof slot ≈ cycle 26 per cadence, though
+this cycle's run already covers the post-upgrade state.
+
 ## 2026-12-13 (cycle 24) — post-upgrade re-proof: Debug + ReleaseSafe green on fresh cache (main 0d72c3d)
 
 **What**: Queue verified empty: zom main unmoved at 0d72c3d since cycle
