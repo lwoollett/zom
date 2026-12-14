@@ -8,6 +8,33 @@ C) Build a small example project in examples/
 Read the dated entries below before starting — don't repeat, and check what
 the last cycle flagged for follow-up.
 
+## 2026-12-14 (cycle 31) — queue verified empty; fmt-branch leaf re-proof (fmt-check + embedded demo)
+
+**What**: No new code. Cycle 29's audit re-confirmed from scratch: every
+on-list queue item is done — zigharness MCP (v2-only, shipped) + Skills
+(shipped, 43/43); README repair quick-start already carries the real
+plan/apply transcript (README lines 169-191); bench dead-loop audit
+landed in cycle 26. Parked items untouched per Luke. The only pending
+work remains Luke's merge sweep: FOUR branches, each containing the
+previous — merge the leaf `dev/zig-fmt-0171` (e255549) once and the
+other three (cycle24-notes, cycle25-notes, bench-result-verification)
+come with it.
+
+This cycle added two proofs cycle 29's gates did not cover, both on the
+fmt branch tip: `zig fmt --check` over src/tests/examples/bench/build.zig
+EXIT=0 (the 21-file reformat is fmt-stable, not a one-off diff), and
+`zig build run` embedded demo EXIT=0 printing the seeded customer/orders
+output (the definition-of-done item the fmt pass never exercised).
+Debug suite EXIT=0 — full-cache replay of cycle 29's real 10-13 min runs
+(tree bit-identical since; content-keyed cache, nothing to re-prove).
+
+**Learned**: nothing new — repeat of known behavior only.
+
+**Next-cycle candidates**: Luke's merge sweep (leaf dev/zig-fmt-0171).
+Next RF re-proof natural slot ≈ cycle 33 (cycle 25 ran the last one;
+cycle 29's fmt commit is the newest code not yet RF-proved — worth
+considering pulling that slot earlier if the sweep waits that long).
+
 ## 2026-12-14 (cycle 26) — dead-loop audit completed: result verification in the four unverified bench read paths
 
 **What**: Work-queue item (d), the bench dead-loop audit. Cycle 16 landed
