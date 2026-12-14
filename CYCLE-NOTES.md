@@ -4398,3 +4398,38 @@ feature-complete per Luke's list. If a future cycle again finds
 nothing: ReleaseFast full-suite re-proof on a fresh cache is the
 standing fallback (last fired cycle 21 on main e64f0d3), or a
 dev-branch cross-compile gate sweep (last: cycle 12, zigharness).
+
+## 2026-12-14 (cycle 29) — zig fmt: apply the 0.17.1 formatter (21 files); audit found nothing else to do
+
+**What**: Hygiene pass. `zig fmt --check` flagged 21 files on main — the
+0.17.1 formatter (post-upgrade drift; nothing has run fmt since) both
+re-layouts and MIGRATES: it rewrote all 11 runtime `@intFromEnum` /
+`@enumFromInt` sites to the 0.17.1 spellings `@backingInt` /
+`@fromBackingInt`, re-indented `Transaction` doc comments that had
+slipped to column 0, and split multi-line struct literals. Only 3 old
+spelling mentions remain in the tree — all inside comments (protocol.zig
+encoding notes, the 0.17 intToEnum migration note in till). Gated with
+real runs: Debug EXIT=0 and ReleaseSafe EXIT=0 (10-13 min each on the
+pi), only the documented benign fault-injection noise lines.
+
+**Queue audit this cycle**: (a)+(b) zigharness MCP + Skills — already
+shipped and pushed (see skill notes + zigharness git log, 43/43);
+(c) README repair quick-start — ALREADY shows the real plan/apply
+transcript (README lines 174-191), nothing to add; (d) bench dead-loop
+audit — done by cycle 26 on dev/bench-result-verification (awaiting
+Luke's merge sweep: cycle24-notes → cycle25-notes → bench-result-
+verification chain, all contained in the leaf). Parked items (vector
+layer, fork/clone wire face, publish logistics) stay parked per Luke.
+zigharness main has moved since (cycles 27-28: TUI prompt/cursor fixes,
+pty EIO test fix) — its suite should be re-proved next time it's
+touched, not by zom cycles.
+
+**Learned**: 0.17.1's `zig fmt` is a semantic migration pass, not just
+whitespace — treat its output like a code change and gate it with the
+full suites, not eyeballs. It also left ONE deliberate exception:
+`std.os.linux.kill` SIGKILL now spells `@fromBackingInt(@intCast(9))`.
+
+**Next-cycle candidates**: Luke's merge sweep is now FOUR branches deep
+(cycle24-notes, cycle25-notes, bench-result-verification, this one —
+each contains the previous, merge the leaf `dev/zig-fmt-0171` once).
+Next RF re-proof natural slot ≈ cycle 31. Nothing else pending.
