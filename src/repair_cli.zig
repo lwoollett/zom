@@ -72,7 +72,6 @@ fn fmtRefusal(arena: std.mem.Allocator, r: zom.RepairRefusal) ![]const u8 {
 /// so tests and any consumer emit the SAME bytes): `planJson`,
 /// `outcomeJson`, `actionJson`, `refusalJson`. The CLI owns I/O, exit
 /// codes, and the prose face only.
-
 pub fn main(init: std.process.Init) !void {
     const io = init.io;
     const arena: std.mem.Allocator = init.arena.allocator();

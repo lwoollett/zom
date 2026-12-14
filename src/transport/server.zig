@@ -91,7 +91,7 @@ pub const Method = struct {
     pub fn descriptorHash(m: Method) u64 {
         var h = std.hash.Wyhash.init(0x7a6f6d5f6d657468); // "zom_meth" constant seed
         h.update(std.mem.asBytes(&m.method_id));
-        h.update(std.mem.asBytes(&@intFromEnum(m.transaction_mode)));
+        h.update(std.mem.asBytes(&@backingInt(m.transaction_mode)));
         h.update(std.mem.asBytes(&m.max_input_bytes));
         h.update(std.mem.asBytes(&m.max_output_bytes));
         h.update(std.mem.asBytes(&m.max_duration_ms));

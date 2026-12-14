@@ -487,7 +487,8 @@ test "stress: truly concurrent same-amount bids race and retry (flake hunt 2)" {
         // a genuine optimistic-concurrency race, not sequential.
         const txa = try alice.begin(.read_write);
         const txb = try bob.begin(.read_write);
-        _ = txa; _ = txb; // both txns hold snapshots of the same pre-bid state
+        _ = txa;
+        _ = txb; // both txns hold snapshots of the same pre-bid state
         // Give alice the head start on odd rounds, bob on even ones.
         const first = if (round % 2 == 0)
             try model.placeBid(alice, a, "alice", 1, amt)

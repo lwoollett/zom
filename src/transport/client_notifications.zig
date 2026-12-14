@@ -78,7 +78,7 @@ pub fn pollNotifications(cl: *Client, timeout_ms: u32) !WireNotificationList {
 fn kindFromCode(code: u8) error{ProtocolMismatch}!notifications.Kind {
     const info = @typeInfo(notifications.Kind).@"enum";
     inline for (info.field_values) |v| {
-        if (v == code) return @enumFromInt(code);
+        if (v == code) return @fromBackingInt(@intCast(code));
     }
     return error.ProtocolMismatch;
 }

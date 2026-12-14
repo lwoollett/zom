@@ -82,7 +82,7 @@ pub fn run(io: Io, arena: std.mem.Allocator, args: []const []const u8) !void {
         \\  (the cache is pruned from every delivered batch; a read only
         \\   round-trips when the entry is absent — watch "miss" vs "hit")
         \\
-    \\
+        \\
     , .{
         ansi.bold,
         ansi.reset,

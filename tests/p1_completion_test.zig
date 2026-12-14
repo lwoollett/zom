@@ -918,7 +918,7 @@ test "inspection: conflict histogram buckets by ConflictKind" {
     try std.testing.expectEqual(zom.ConflictKind.edition_mismatch, result.conflict.kind);
 
     const info = try db.inspect();
-    const idx = @intFromEnum(zom.ConflictKind.edition_mismatch);
+    const idx = @backingInt(zom.ConflictKind.edition_mismatch);
     try std.testing.expectEqual(@as(u64, 1), info.conflicts[idx]);
     // All other buckets empty.
     for (info.conflicts, 0..) |n, i| {

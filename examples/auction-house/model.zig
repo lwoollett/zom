@@ -472,7 +472,6 @@ pub fn placeBid(
     return .conflict_exhausted;
 }
 
-
 pub fn findLotByNo(tx: anytype, arena: std.mem.Allocator, lot_no: i64) !?LotView {
     const lots = try listLots(tx, arena);
     for (lots) |l| {

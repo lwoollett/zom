@@ -279,7 +279,7 @@ pub const Database = struct {
         return true;
     }
 
-/// Open (or create) a database at `path`; registers schema, runs recovery.
+    /// Open (or create) a database at `path`; registers schema, runs recovery.
     pub fn open(allocator: std.mem.Allocator, path: [:0]const u8, options: OpenOptions) Error!*Database {
         // INV: pin a supported backend version; a vendor bump cannot pass
         // silently because build.zig injects the expected string.
@@ -368,7 +368,7 @@ pub const Database = struct {
         return stmt;
     }
 
-/// Flush and close all connections; idempotent.
+    /// Flush and close all connections; idempotent.
     pub fn close(self: *Database) void {
         if (self.closed) return;
         self.closed = true;
@@ -731,7 +731,7 @@ pub const Database = struct {
         return try self.createSharedTransient(T, init);
     }
 
-/// Read one field of a node-shared transient by ref + field selector.
+    /// Read one field of a node-shared transient by ref + field selector.
     pub fn getSharedTransient(self: *Database, ref: anytype, comptime field_sel: anytype) Error!@FieldType(
         @TypeOf(ref).zom_transient_target,
         schema.fieldName(field_sel),
@@ -745,7 +745,7 @@ pub const Database = struct {
         return @field(value, field_name);
     }
 
-/// Write one field of a node-shared transient (visibility: immediate, non-transactional).
+    /// Write one field of a node-shared transient (visibility: immediate, non-transactional).
     pub fn setSharedTransient(self: *Database, ref: anytype, comptime field_sel: anytype, value: anytype) Error!void {
         const T = @TypeOf(ref).zom_transient_target;
         const field_name = comptime schema.fieldName(field_sel);
@@ -818,7 +818,7 @@ pub const Database = struct {
         migration_shadow_rows: u64,
     };
 
-/// Introspection snapshot (counts, extents, registry state).
+    /// Introspection snapshot (counts, extents, registry state).
     pub fn inspect(self: *Database) Error!Inspection {
         self.mutex.lock();
         defer self.mutex.unlock();
@@ -895,9 +895,9 @@ pub const Database = struct {
         return @intCast(@max(stmt.columnInt(0), 0));
     }
 
-/// One migration step (offline DDL or online-prepared rewrite).
+    /// One migration step (offline DDL or online-prepared rewrite).
     pub const MigrationStep = migration_mod.MigrationStep;
-/// Ordered plan taking the schema to a target layout version.
+    /// Ordered plan taking the schema to a target layout version.
     pub const MigrationPlan = migration_mod.MigrationPlan;
 
     /// Offline schema migration; see migration.zig (logic); contract was
@@ -916,7 +916,7 @@ pub const Database = struct {
         return migration_mod.migrationActivate(self, plan);
     }
 
-/// Change-notification batch (stream consumer face).
+    /// Change-notification batch (stream consumer face).
     pub const ChangeBatch = struct {
         sequence: u64,
         incarnation: u64,
@@ -969,7 +969,7 @@ pub const Database = struct {
         return out;
     }
 
-/// One change-stream outbox record (ordered, durable).
+    /// One change-stream outbox record (ordered, durable).
     pub const OutboxEvent = struct {
         position: u64,
         commit_sequence: u64,
@@ -1167,7 +1167,7 @@ pub const Database = struct {
         if (c.unlink(z.ptr) == 0) {
             self.event_log.log("file_removed", "path={s}", .{path});
         } else if (c.errno(-1) != .NOENT) {
-            self.event_log.log("file_remove_failed", "path={s} errno={d}", .{ path, @intFromEnum(c.errno(-1)) });
+            self.event_log.log("file_remove_failed", "path={s} errno={d}", .{ path, @backingInt(c.errno(-1)) });
             return error.StorageError;
         }
     }
@@ -1253,7 +1253,6 @@ pub const Database = struct {
 
         self.event_log.log("fork", "dest={s}", .{dest_path});
     }
-
 
     /// Convenience: open a session bound to this database.
     /// Bulk-create helper (embedder fast path): create `count` new

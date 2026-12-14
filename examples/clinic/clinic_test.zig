@@ -350,14 +350,22 @@ test "conflict: concurrent booking of one slot — exactly one wins" {
     const mason = try model.findPractitioner(&tx_x, "Mason");
     const mason_y = try model.findPractitioner(&tx_y, "Mason");
     _ = try tx_x.create(model.Appointment, .{
-        .day = day_b, .start_min = t1400, .minutes = 30,
-        .patient = "Xena", .fee = zom.Decimal.fromUnits(4500),
-        .status = model.status_confirmed, .practitioner = mason.?,
+        .day = day_b,
+        .start_min = t1400,
+        .minutes = 30,
+        .patient = "Xena",
+        .fee = zom.Decimal.fromUnits(4500),
+        .status = model.status_confirmed,
+        .practitioner = mason.?,
     });
     _ = try tx_y.create(model.Appointment, .{
-        .day = day_b, .start_min = t1400, .minutes = 30,
-        .patient = "Yuri", .fee = zom.Decimal.fromUnits(4500),
-        .status = model.status_confirmed, .practitioner = mason_y.?,
+        .day = day_b,
+        .start_min = t1400,
+        .minutes = 30,
+        .patient = "Yuri",
+        .fee = zom.Decimal.fromUnits(4500),
+        .status = model.status_confirmed,
+        .practitioner = mason_y.?,
     });
 
     switch (try tx_x.commit()) {
