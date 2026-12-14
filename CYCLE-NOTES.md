@@ -8,6 +8,46 @@ C) Build a small example project in examples/
 Read the dated entries below before starting — don't repeat, and check what
 the last cycle flagged for follow-up.
 
+## 2026-12-14 (cycle 26) — dead-loop audit completed: result verification in the four unverified bench read paths
+
+**What**: Work-queue item (d), the bench dead-loop audit. Cycle 16 landed
+the commitTx/assertNoFailures guard (systematically failing commits can no
+longer report throughput), but the read-path workloads still discarded
+their results — a silently-empty read would time as a *fast* read and
+report meaningless numbers. Audited all 11 workloads in src/bench.zig;
+four had no result verification and now fail loudly via the established
+BenchMismatch pattern (member_key_updates / notification_fanout
+precedent):
+- repeated_reads: decodes every readRaw payload (Customer) and asserts
+  credit_limit == serial-1 (the seeded value) round-trips.
+- reference_traversal: walks inverseOf via the iterator (was just
+  members.len) and fails unless exactly orders_per (200) members come
+  back per round.
+- remote_batched_reads: readBatch results verified — len == serials,
+  every entry present, class_id == 10001 (Customer).
+- schema_migration (online): shadowed count must equal n+200 after
+  migrationActivate — a no-op shadow pass would report instant prepare.
+The remaining 7 workloads already verified or fail loudly (commitTx
+guards; cascade/seq/member-key/notify have post-checks; independent_updates
+and shared_collection re-key verify by construction + conflict counter).
+Live-run proof: `zig build bench -Doptimize=ReleaseSafe` EXIT=0 with all
+verifications exercised (traversed=10000, shadowed=2200, reads/s=136k,
+conflict_rate=0/50 unchanged). Gates: ReleaseSafe suite EXIT=0 real run
+(zero cached lines); Debug suite EXIT=0 on a FRESH cache (bench.zig is
+not in any test module, so the default-cache Debug run replayed — fresh
+cache made it real; run when the CHANGE hits test code is unaffected but
+the tree must still be proved).
+
+**Learned**: `inverseOf`'s SetIterator takes `*Self` — bind with `var`,
+`const` gives a const-qualifier compile error. Default-cache Debug runs
+replay when only bench/example files change (nothing in the test graph
+rehashes) — use ZIG_LOCAL_CACHE_DIR for the Debug proof in that case.
+
+**Next-cycle candidates**: zom queue empty again — Luke's merge sweep
+still pending (dev/cycle24-notes → cycle25 → this branch, one chain);
+zigharness minimal per Luke. Next RF re-proof natural slot ≈ cycle 31
+(cycle 25 ran it). Bench numbers are now trustworthy end-to-end.
+
 ## 2026-12-14 (cycle 25) — ReleaseFast re-proof off-cadence: post-upgrade main green (0d72c3d); zigharness 43/43
 
 **What**: Cycle 24 re-proved Debug + ReleaseSafe after the sqlite 3.55.0
