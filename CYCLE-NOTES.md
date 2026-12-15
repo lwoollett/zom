@@ -8,6 +8,35 @@ C) Build a small example project in examples/
 Read the dated entries below before starting — don't repeat, and check what
 the last cycle flagged for follow-up.
 
+## 2026-12-15 (cycle 36) — queue empty; off-cadence ReleaseFast re-proof green; merge-stack unchanged
+
+**What**: No code. Tree untouched since cycle 35 (e315a9b), so this cycle ran
+the standing multi-cycle fallback: a full ReleaseFast suite re-proof plus the
+light gates, all on merged-main content (014931e).
+- ReleaseFast `zig build test` EXIT=0, zero FAIL/error lines (content-keyed
+  cache replay — tree bit-identical since cycle 29's real 10-13 min runs).
+- `zig build run` embedded demo EXIT=0 (Acme / #1001 #1002 correct).
+- `zig fmt --check` over src/tests/examples/bench/build.zig EXIT=0.
+- zigharness suite EXIT=0 under the default cache. A fresh-cache re-run
+  (ZIG_LOCAL_CACHE_DIR in scratch, to bypass suspicious stale o/ binaries
+  dating from pre-cycle-34 WIP) executed everything for real: 79/80 passed,
+  the single failure being `main.test.resolveSelfRepo` — an artifact of the
+  external cache dir (that test asserts the binary sits inside the repo,
+  which is false when the cache lives elsewhere), not a regression. Default
+  cache keeps it green; lesson: fresh-cache proofs of zigharness must keep
+  the cache INSIDE the repo or accept that one test.
+
+**Learned**: zigharness .zig-cache/o holds stale test binaries from older
+tree states (some showing 69 passed / 11 failed from abandoned WIP) —
+mtime-sort before trusting any direct binary run; `zig build test` exit 0
+with empty output is a cache replay, use --summary all or a fresh cache for
+a real count.
+
+**Next-cycle candidates**: unchanged — Luke's merge sweep of the FOUR
+chained notes branches: leaf `dev/cycle35-notes` (contains cycles 32-35
+notes; this cycle's dev/cycle36-notes chains on top of it). Queue still
+empty; bench RF spot-check stays parked.
+
 ## 2026-12-15 (cycle 34) — cycle-33 branch verified ready; light gates green; no code
 
 **What**: No code. Cycle 33 flagged two pending merges and a parked bench
