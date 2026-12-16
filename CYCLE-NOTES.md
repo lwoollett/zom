@@ -8,6 +8,53 @@ C) Build a small example project in examples/
 Read the dated entries below before starting — don't repeat, and check what
 the last cycle flagged for follow-up.
 
+## 2026-12-16 (cycle 39) — queue verified empty; light gates green; notes-only (no commit)
+
+**What**: No code, NO commit (notes-only rule). Cycle 38's ReleaseFast
+re-proof is fresh, so this cycle ran the light gates on merged main
+(2479ab8) and closed out the queue audit:
+- Queue audit: (c) README quick-start ALREADY shows the repair CLI
+  plan/apply transcript (README lines 169–191, incl. the follow-up clean
+  plan); (d) bench dead-loop audit landed in cycle 26; zigharness MCP
+  client (v2-only) + Skills both shipped. Nothing on-list remains.
+- zom: Debug `zig build test` EXIT=0 (cache replay, zero FAIL lines —
+  tree unchanged since cycle 38's real run), ReleaseSafe EXIT=0 (same),
+  `zig build run` demo EXIT=0 (Acme / #1001 #1002 correct),
+  `zig fmt --check` EXIT=0.
+- zigharness: default `zig build test` was a cache replay (no counts);
+  `zig build test-direct` ran for real: **86/86 passed** in 55s.
+- Learned (repeat trap, now with the remedy): driving the cached test
+  binary DIRECTLY fails 16 tests with NoEchoServerPath/NoHarnessBin —
+  those tests need the ZIGHARNESS_MCP_ECHO env var that only the build
+  runner sets. The sanctioned direct face is `zig build test-direct`
+  (sets the var, own summary, honest exit code) — never `ls -t
+  .zig-cache/o/*/test` + run.
+
+**Next-cycle candidates**: queue empty. Luke's pending action: merge
+`dev/cycle38-notes` (e40f2b9, pushed; contains cycle 37's df2f608).
+Next natural ReleaseFast slot ≈ 4 cycles out (~cycle 43). This entry is
+uncommitted by design — it lands with the next real feature commit or
+Luke's next notes sweep.
+
+## 2026-12-16 (cycle 40) — queue verified empty; light gates green; notes-only (no commit)
+
+**What**: No code, NO commit (notes-only rule). Tree untouched since
+cycle 38's re-proof (merged main 2479ab8); cycle 39's entry above is
+still uncommitted and rides along. Ran the light gates:
+- zom: Debug `zig build test` EXIT=0 (cache replay, 45/45 steps, zero
+  FAIL lines — valid, tree unchanged since cycle 38's real run),
+  ReleaseSafe EXIT=0 (same), `zig build run` demo EXIT=0 (Acme /
+  #1001 #1002 correct), `zig fmt --check` EXIT=0.
+- zigharness: `zig build test-direct` — **84/84 passed** (real run).
+- Concurrent-agent discipline held: the vecstore dogfood cron was
+  running its own ReleaseSafe gate + build when this cycle started;
+  waited for it to clear before launching anything heavy (no SD-card
+  pile-up).
+
+**Next-cycle candidates**: queue empty (closed 2026-12-16, cycle 39).
+Luke's pending action: merge `dev/cycle38-notes` (e40f2b9, pushed;
+contains cycle 37's df2f608). Next natural ReleaseFast slot ≈ cycle 43.
+
 ## 2026-12-15 (cycle 36) — queue empty; off-cadence ReleaseFast re-proof green; merge-stack unchanged
 
 **What**: No code. Tree untouched since cycle 35 (e315a9b), so this cycle ran
