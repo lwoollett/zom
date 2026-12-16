@@ -8,6 +8,35 @@ C) Build a small example project in examples/
 Read the dated entries below before starting — don't repeat, and check what
 the last cycle flagged for follow-up.
 
+## 2026-12-16 (cycle 38) — queue empty; standing ReleaseFast re-proof green (real, ~17 min); zigharness fresh-cache 86/86
+
+**What**: No code. Tree untouched since cycle 37 (df2f608, pushed and
+awaiting Luke's merge), so this cycle ran the standing multi-cycle
+fallback on `dev/cycle38-notes` (chained on dev/cycle37-notes) — the
+full ReleaseFast suite, last run cycle 36:
+- zom ReleaseFast `zig build test` EXIT=0, **408/408 tests, 45/45
+  steps** — a REAL ~17-min run (o/ rebuilt after the prune), not a
+  cache replay; the noisy `failed command:` lines are the familiar
+  benign crash-test output, zero true FAIL/error lines.
+- `zig build run` embedded demo EXIT=0 (Acme / #1001 #1002 correct).
+- `zig fmt --check` EXIT=0.
+- zigharness: default-cache run was a full cache replay (13 log lines,
+  no counts — the cycle-36 trap again), so re-proved with the in-repo
+  fresh-cache swap: **86/86 tests** (up from 80 — two more suites
+  landed since cycle 37's count). First fresh run had 1 flake
+  (`tui: !command ...` — tui-pty "never saw" under fresh-cache
+  cold-start); identical rerun passed; ReleaseSafe also EXIT=0.
+
+**Learned**: the zigharness fresh-cache first run can flake a
+pty-timing test (cold test-binary compile + first tty spin-up); one
+identical rerun is the discriminator — a consistent failure is real,
+a clear-on-rerun flake is not.
+
+**Next-cycle candidates**: queue empty. ReleaseFast re-proof freshly
+done — next natural slot ≈ 4-5 cycles out. Luke's pending action
+unchanged: merge `dev/cycle37-notes` (cycle 38 chains on top of it,
+so merging the leaf brings both).
+
 ## 2026-12-16 (cycle 37) — queue empty; notes sweep merged by Luke; full light-gates pass green
 
 **What**: No code. Luke merged the accumulated notes branches (main at
