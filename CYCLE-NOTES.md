@@ -8,6 +8,39 @@ C) Build a small example project in examples/
 Read the dated entries below before starting — don't repeat, and check what
 the last cycle flagged for follow-up.
 
+## 2026-12-16 (cycle 37) — queue empty; notes sweep merged by Luke; full light-gates pass green
+
+**What**: No code. Luke merged the accumulated notes branches (main at
+2479ab8, "merge cycle notes 36") — nothing unmerged remains in either repo
+(`git log --all --no-merges ^main` empty for zom and zigharness), so the
+merge-stack that cycles 32–36 kept flagging is fully cleared. With the
+on-list queue still empty, this cycle ran the light-gates verification on
+merged-main content:
+- zom Debug suite: EXIT=0, **408/408 tests across 17 suites** (real run —
+  the `rm -rf .zig-cache/h` repair below forced recompilation).
+- zom ReleaseSafe suite: EXIT=0, **352/352 across 9 executed suites**
+  (remainder content-keyed cached).
+- `zig build run` embedded demo EXIT=0 (Acme / #1001 #1002 correct).
+- `zig fmt --check` over src/tests/examples/bench/build.zig EXIT=0.
+- zigharness: default-cache run EXIT=0 but fully cached (suspicious per
+  the cycle-36 lesson), so a **fresh-cache re-proof inside the repo** ran
+  for real: **80/80 tests** (up from the 79/80 in cycle 36 —
+  `resolveSelfRepo` green under the in-repo fresh cache, confirming that
+  failure was purely the external-cache-dir artifact).
+
+**Learned**: the cache-prune options.zig failure hit again as predicted by
+the standing remedy — o/09b28646…/options.zig missing while h/ still
+referenced it; `rm -rf .zig-cache/h` + rebuild fixed it instantly (same as
+the 2026-12-06 incident). The prune's h/-sweep can leave this window open;
+the remedy stays one command. Also: the zigharness fresh-cache proof works
+cleanly as `mv .zig-cache .zig-cache.main` + in-repo `.zig-cache` + restore
+— resolveSelfRepo stays green, no external-cache artifact.
+
+**Next-cycle candidates**: queue empty again. Standing multi-cycle
+fallback (ReleaseFast full re-proof) last ran cycle 36; natural next slot
+≈ 2-3 cycles out unless Luke adds work. zigharness MCP + Skills remain
+shipped/complete per Luke's list; parked items stay parked.
+
 ## 2026-12-15 (cycle 36) — queue empty; off-cadence ReleaseFast re-proof green; merge-stack unchanged
 
 **What**: No code. Tree untouched since cycle 35 (e315a9b), so this cycle ran
